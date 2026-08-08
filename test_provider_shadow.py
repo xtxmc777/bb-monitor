@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+"""Offline contract tests for provider_shadow.py."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+FIXTURES = ROOT / "fixtures" / "provider-shadow"
+
+
+def load_shadow_module():
+    path = ROOT / "provider_shadow.py"
+    spec = importlib.util.spec_from_file_location("provider_shadow", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("provider_shadow module could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+shadow = load_shadow_module()
+
+
+def canonical(document) -> str:
+    return json.dumps(
+        document,
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+        indent=2,
+    ) + "\n"
+
+
+def valid_snapshot(source, raw: bytes, fetched_at: str, *, records=None):
+    if records is None:
+        records = []
+    programs = [] if not records else [{"provider_program_key": "fixture:key"}]
+    asset_counts = {key: 0 for key in shadow.ASSET_TYPES}
+    scope_counts = {key: 0 for key in shadow.SCOPE_STATUSES}
+    for record in records:
+        asset_counts[record["asset_type"]] += 1
+        scope_counts[record["scope_status"]] += 1
+    snapshot = {
+        "asset_type_counts": asset_counts,
+        "fetched_at": fetched_at,
+        "normalizer_version": source.normalizer_version,
+        "partition": source.partition,
+        "program_count": len(programs),
+        "programs": programs,
+        "provider": source.provider,
+        "raw_sha256": hashlib.sha256(raw).hexdigest(),
+        "records": records,
+        "schema_variant": source.schema_variant,
+        "schema_version": 1,
+        "scope_record_count": len(records),
+        "scope_status_counts": scope_counts,
+        "semantics": source.semantics,
+        "source_id": source.source_id,
+        "trust_class": shadow.TRUST_CLASS,
+    }
+    semantic = {
+        key: snapshot[key]
+        for key in shadow.SEMANTIC_FIELDS
+    }
+    snapshot["semantic_sha256"] = hashlib.sha256(
+        canonical(semantic).encode("utf-8")
+    ).hexdigest()
+    return snapshot
+
+
+class FakeCurl:
+    def __init__(
+        self,
+        body=b'{"fixture":"provider-shadow"}',
+        *,
+        http_code=200,
+        returncode=0,
+        timed_out=False,
+        stdout_too_large=False,
+        stderr_too_large=False,
+        spawn_failed=False,
+        stderr=b"",
+    ):
+        self.body = body
+        self.http_code = http_code
+        self.returncode = returncode
+        self.timed_out = timed_out
+        self.stdout_too_large = stdout_too_large
+        self.stderr_too_large = stderr_too_large
+        self.spawn_failed = spawn_failed
+        self.stderr = stderr
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        argv = kwargs["argv"]
+        body_path = Path(argv[argv.index("--output") + 1])
+        call = dict(kwargs)
+        call["body_mode_before_transfer"] = stat_mode(body_path)
+        call["temp_dir_mode"] = stat_mode(Path(kwargs["cwd"]))
+        self.calls.append(call)
+        body_path.write_bytes(self.body)
+        kwargs["stdout_path"].write_text(str(self.http_code), encoding="ascii")
+        kwargs["stderr_path"].write_bytes(self.stderr)
+        return shadow.ProcessOutcome(
+            returncode=self.returncode,
+            timed_out=self.timed_out,
+            stdout_too_large=self.stdout_too_large,
+            stderr_too_large=self.stderr_too_large,
+            spawn_failed=self.spawn_failed,
+        )
+
+
+class FakeNormalizerProcess:
+    def __init__(
+        self,
+        payload=b"",
+        *,
+        stderr=b"",
+        returncode=0,
+        timed_out=False,
+        stdout_too_large=False,
+        stderr_too_large=False,
+        spawn_failed=False,
+    ):
+        self.payload = payload
+        self.stderr = stderr
+        self.returncode = returncode
+        self.timed_out = timed_out
+        self.stdout_too_large = stdout_too_large
+        self.stderr_too_large = stderr_too_large
+        self.spawn_failed = spawn_failed
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        kwargs["stdout_path"].write_bytes(self.payload)
+        kwargs["stderr_path"].write_bytes(self.stderr)
+        return shadow.ProcessOutcome(
+            returncode=self.returncode,
+            timed_out=self.timed_out,
+            stdout_too_large=self.stdout_too_large,
+            stderr_too_large=self.stderr_too_large,
+            spawn_failed=self.spawn_failed,
+        )
+
+
+def git(root: Path, *args: str) -> str:
+    result = subprocess.run(
+        [str(shadow.GIT), "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=shadow._minimal_environment(git=True),
+    )
+    return result.stdout.strip()
+
+
+def make_toolkit(parent: Path) -> tuple[Path, str]:
+    root = parent / "toolkit"
+    normalizer = root / shadow.NORMALIZER_RELATIVE
+    normalizer.parent.mkdir(parents=True)
+    normalizer.write_text("#!/usr/bin/python3\n", encoding="utf-8")
+    git(root.parent, "init", "-q", str(root))
+    git(root, "config", "user.name", "Fixture")
+    git(root, "config", "user.email", "fixture@example.test")
+    git(root, "add", ".")
+    git(root, "commit", "-q", "-m", "fixture")
+    return root, git(root, "rev-parse", "HEAD")
+
+
+def tree_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    for item in sorted(path.rglob("*")):
+        if item.is_file():
+            digest.update(item.relative_to(path).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(item.read_bytes())
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+class RegistryTests(unittest.TestCase):
+    def test_registry_is_exactly_the_six_reviewed_sources(self):
+        sources = shadow.load_registry()
+        identities = {(row.provider, row.partition) for row in sources}
+        self.assertEqual(len(sources), 6)
+        self.assertEqual(identities, set(shadow.EXPECTED_SOURCES))
+        self.assertEqual(len({row.source_id for row in sources}), 6)
+        self.assertTrue(all(row.endpoint.startswith("https://") for row in sources))
+        health_dimensions = {
+            row.partition: (row.upstream_id, row.logical_provider)
+            for row in sources
+        }
+        self.assertEqual(
+            health_dimensions,
+            {
+                "bugcrowd": ("arkadiyt", "bugcrowd"),
+                "catalog": ("projectdiscovery", "catalog"),
+                "federacy": ("arkadiyt", "federacy"),
+                "hackerone": ("arkadiyt", "hackerone"),
+                "intigriti": ("arkadiyt", "intigriti"),
+                "yeswehack": ("arkadiyt", "yeswehack"),
+            },
+        )
+
+    def test_arbitrary_url_is_impossible_through_cli_and_api(self):
+        options = {
+            option
+            for action in shadow.build_parser()._actions
+            for option in action.option_strings
+        }
+        self.assertNotIn("--url", options)
+        source = shadow.load_registry()[0]
+        unreviewed = dataclasses.replace(source, endpoint="https://example.test/data")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(shadow.ShadowError):
+                shadow.fetch_source(
+                    unreviewed,
+                    body_path=root / "body",
+                    spool=root,
+                    process_runner=FakeCurl(),
+                )
+
+    def test_https_is_enforced_before_process_execution(self):
+        source = shadow.load_registry()[0]
+        source = dataclasses.replace(source, endpoint=source.endpoint.replace("https:", "http:"))
+        runner = FakeCurl()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(shadow.ShadowError):
+                shadow.fetch_source(
+                    source,
+                    body_path=root / "body",
+                    spool=root,
+                    process_runner=runner,
+                )
+        self.assertEqual(runner.calls, [])
+
+    def test_run_api_rejects_a_substituted_source(self):
+        sources = list(shadow.load_registry())
+        sources[0] = dataclasses.replace(
+            sources[0], endpoint="https://example.test/substituted"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "evidence"
+            with self.assertRaises(shadow.ShadowError):
+                shadow.run_shadow(
+                    evidence_root=root,
+                    run_id="substituted",
+                    sources=tuple(sources),
+                )
+
+    def test_health_dimensions_are_fail_closed(self):
+        source = shadow.load_registry()[0]
+        for field, value in (
+            ("upstream_id", "unreviewed-upstream"),
+            ("logical_provider", "unreviewed-logical-provider"),
+        ):
+            runner = FakeCurl()
+            changed = dataclasses.replace(source, **{field: value})
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                with self.assertRaises(shadow.ShadowError):
+                    shadow.fetch_source(
+                        changed,
+                        body_path=root / "body",
+                        spool=root,
+                        process_runner=runner,
+                    )
+                self.assertEqual(runner.calls, [])
+
+                receipt = shadow._receipt_base(source)
+                receipt["transport_status"] = shadow.STATUS_SOURCE_UNAVAILABLE
+                receipt["reason_code"] = "transport_error"
+                receipt[field] = value
+                with self.assertRaisesRegex(shadow.ShadowError, "health dimension"):
+                    shadow.validate_receipt(receipt, source=source)
+
+
+class TransportTests(unittest.TestCase):
+    def run_fetch(self, runner, *, max_raw_bytes=shadow.MAX_RAW_BYTES):
+        source = shadow.load_registry()[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = shadow.fetch_source(
+                source,
+                body_path=root / "body",
+                spool=root,
+                process_runner=runner,
+                max_raw_bytes=max_raw_bytes,
+            )
+            calls = list(runner.calls)
+        return source, result, calls
+
+    def test_200_passes_transport_prevalidation_with_one_fixed_request(self):
+        runner = FakeCurl(body=(FIXTURES / "valid.json").read_bytes())
+        source, result, calls = self.run_fetch(runner)
+        self.assertEqual(result.status, shadow.STATUS_NORMALIZED)
+        self.assertEqual(result.http_code, 200)
+        self.assertEqual(result.byte_count, len(runner.body))
+        self.assertEqual(result.raw_sha256, hashlib.sha256(runner.body).hexdigest())
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]["argv"]
+        self.assertEqual(argv[0], "/usr/bin/curl")
+        self.assertEqual(argv.count(source.endpoint), 1)
+        self.assertNotIn("-L", argv)
+        self.assertNotIn("--location", argv)
+        self.assertNotIn("--retry", argv)
+        self.assertEqual(argv[argv.index("--max-redirs") + 1], "0")
+        self.assertEqual(argv[argv.index("--proto") + 1], "=https")
+        self.assertEqual(argv[argv.index("--request") + 1], "GET")
+        self.assertEqual(
+            set(calls[0]["environment"]), {"LANG", "LC_ALL", "PATH"}
+        )
+
+    def test_204_empty_and_whitespace_are_rejected(self):
+        for body in (b"", b" \t\r\n"):
+            with self.subTest(body=body):
+                _, result, _ = self.run_fetch(FakeCurl(body=body, http_code=204))
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.reason_code, "empty_body")
+
+    def test_redirects_and_non_2xx_are_source_unavailable(self):
+        for code, reason in (
+            (301, "http_redirect"),
+            (302, "http_redirect"),
+            (404, "http_non_2xx"),
+            (429, "http_non_2xx"),
+            (500, "http_non_2xx"),
+        ):
+            with self.subTest(code=code):
+                _, result, _ = self.run_fetch(FakeCurl(http_code=code))
+                self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+                self.assertEqual(result.reason_code, reason)
+                self.assertEqual(result.http_code, code)
+
+    def test_timeout_is_source_unavailable(self):
+        _, result, _ = self.run_fetch(
+            FakeCurl(returncode=None, timed_out=True, http_code=0)
+        )
+        self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+        self.assertEqual(result.reason_code, "transport_timeout")
+
+    def test_oversized_body_is_rejected(self):
+        _, result, _ = self.run_fetch(FakeCurl(body=b"x" * 17), max_raw_bytes=16)
+        self.assertEqual(result.status, shadow.STATUS_REJECT)
+        self.assertEqual(result.reason_code, "body_too_large")
+
+    def test_api_cannot_raise_transport_bounds(self):
+        source = shadow.load_registry()[0]
+        for kwargs in (
+            {"max_raw_bytes": shadow.MAX_RAW_BYTES + 1},
+            {"connect_timeout": shadow.CONNECT_TIMEOUT_SECONDS + 1},
+            {"total_timeout": shadow.TOTAL_TIMEOUT_SECONDS + 1},
+        ):
+            runner = FakeCurl()
+            with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                with self.assertRaises(shadow.ShadowError):
+                    shadow.fetch_source(
+                        source,
+                        body_path=root / "body",
+                        spool=root,
+                        process_runner=runner,
+                        **kwargs,
+                    )
+                self.assertEqual(runner.calls, [])
+
+    def test_interrupted_transfer_is_source_unavailable(self):
+        _, result, _ = self.run_fetch(FakeCurl(returncode=18, http_code=200))
+        self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+        self.assertEqual(result.reason_code, "transport_interrupted")
+
+    def test_invalid_utf8_and_html_are_rejected(self):
+        cases = (
+            (b"\xff\xfe", "invalid_utf8"),
+            ((FIXTURES / "html.txt").read_bytes(), "html_body"),
+        )
+        for body, reason in cases:
+            with self.subTest(reason=reason):
+                _, result, _ = self.run_fetch(FakeCurl(body=body))
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.reason_code, reason)
+
+    def test_invalid_transport_metadata_and_bounded_diagnostics_fail_closed(self):
+        invalid = FakeCurl()
+        invalid.http_code = "not-a-code"
+        _, result, _ = self.run_fetch(invalid)
+        self.assertEqual(result.reason_code, "transport_metadata_invalid")
+        for flag in ("stdout_too_large", "stderr_too_large"):
+            runner = FakeCurl(**{flag: True})
+            _, result, _ = self.run_fetch(runner)
+            self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+            self.assertEqual(result.reason_code, "transport_output_too_large")
+
+
+class ToolkitPinTests(unittest.TestCase):
+    def test_real_pin_is_exact_and_clean(self):
+        normalizer = shadow.verify_toolkit_pin()
+        self.assertEqual(normalizer, shadow.TOOLKIT_ROOT / shadow.NORMALIZER_RELATIVE)
+
+    def test_wrong_head_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = make_toolkit(Path(temporary))
+            with self.assertRaisesRegex(shadow.ToolkitError, "HEAD differs"):
+                shadow.verify_toolkit_pin(
+                    root,
+                    expected_root=root,
+                    expected_head="0" * 40,
+                )
+
+    def test_dirty_and_untracked_toolkit_are_rejected(self):
+        for kind in ("dirty", "untracked"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root, head = make_toolkit(Path(temporary))
+                if kind == "dirty":
+                    (root / shadow.NORMALIZER_RELATIVE).write_text("changed\n")
+                else:
+                    (root / "untracked.txt").write_text("untracked\n")
+                with self.assertRaisesRegex(shadow.ToolkitError, "not clean"):
+                    shadow.verify_toolkit_pin(
+                        root, expected_root=root, expected_head=head
+                    )
+
+    def test_normalizer_must_resolve_inside_pinned_repo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root, head = make_toolkit(parent)
+            outside = parent / "outside-normalizer"
+            outside.write_text("#!/usr/bin/python3\n")
+            with self.assertRaisesRegex(shadow.ToolkitError, "escaped"):
+                shadow.verify_toolkit_pin(
+                    root,
+                    expected_root=root,
+                    expected_head=head,
+                    normalizer_relative=Path("../outside-normalizer"),
+                )
+
+
+class ProcessBoundaryTests(unittest.TestCase):
+    def run_process(self, script, *, timeout=2, stdout_limit=4096, stderr_limit=4096):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            outcome = shadow.run_bounded_process(
+                argv=["/usr/bin/python3", "-I", "-c", script],
+                stdout_path=root / "stdout",
+                stderr_path=root / "stderr",
+                timeout_seconds=timeout,
+                stdout_limit=stdout_limit,
+                stderr_limit=stderr_limit,
+                environment=shadow._minimal_environment(python=True),
+                cwd=root,
+            )
+        return outcome
+
+    def test_process_timeout_is_actually_enforced(self):
+        started = time.monotonic()
+        outcome = self.run_process(
+            "import time; time.sleep(10)", timeout=0.1
+        )
+        self.assertTrue(outcome.timed_out)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_stdout_and_stderr_limits_are_actually_enforced(self):
+        stdout = self.run_process(
+            "import sys; sys.stdout.write('x' * 100000)", stdout_limit=128
+        )
+        stderr = self.run_process(
+            "import sys; sys.stderr.write('x' * 100000)", stderr_limit=128
+        )
+        self.assertTrue(stdout.stdout_too_large)
+        self.assertTrue(stderr.stderr_too_large)
+
+    def test_curl_capability_is_pinned_before_transport(self):
+        self.assertGreaterEqual(
+            shadow.verify_curl_capability(), shadow.MINIMUM_CURL_VERSION
+        )
+        calls = []
+
+        def old_curl(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=b"curl 8.3.0 fixture\n",
+                stderr=b"",
+            )
+
+        with self.assertRaisesRegex(shadow.ShadowError, "too old"):
+            shadow.verify_curl_capability(old_curl)
+        self.assertEqual(calls[0][0], ["/usr/bin/curl", "--version"])
+        self.assertEqual(
+            set(calls[0][1]["env"]), {"LANG", "LC_ALL", "PATH"}
+        )
+
+
+class NormalizerTests(unittest.TestCase):
+    def invoke(self, runner, *, mutate=None, body=None):
+        source = shadow.load_registry()[0]
+        fetched_at = "2026-08-08T10:00:00.000Z"
+        raw = body if body is not None else (FIXTURES / "valid.json").read_bytes()
+        if runner is None:
+            snapshot = valid_snapshot(source, raw, fetched_at)
+            if mutate is not None:
+                mutate(snapshot)
+            runner = FakeNormalizerProcess(canonical(snapshot).encode("utf-8"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            body_path = root / "body.json"
+            body_path.write_bytes(raw)
+            result = shadow.normalize_body(
+                source,
+                body_path,
+                fetched_at,
+                root,
+                process_runner=runner,
+            )
+            calls = list(runner.calls)
+        return result, calls
+
+    def test_isolated_fixed_python_and_sanitized_environment(self):
+        result, calls = self.invoke(None)
+        self.assertEqual(result.status, shadow.STATUS_NORMALIZED)
+        self.assertEqual(result.reason_code, "normalized_validation_only")
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]["argv"]
+        self.assertEqual(argv[:2], ["/usr/bin/python3", "-I"])
+        self.assertNotIn("--provider-revision", argv)
+        environment = calls[0]["environment"]
+        self.assertNotIn("PYTHONPATH", environment)
+        self.assertNotIn("HOME", environment)
+        self.assertNotIn("GITHUB_TOKEN", environment)
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", environment)
+        self.assertEqual(
+            set(environment),
+            {
+                "LANG",
+                "LC_ALL",
+                "PATH",
+                "PYTHONDONTWRITEBYTECODE",
+                "PYTHONIOENCODING",
+                "PYTHONNOUSERSITE",
+            },
+        )
+
+    def test_exit_1_2_and_non_format_exit_3_are_rejected(self):
+        for code in (1, 2, 3):
+            with self.subTest(code=code):
+                runner = FakeNormalizerProcess(
+                    returncode=code,
+                    stderr=b"BLOCKED: malformed or usage error\n",
+                )
+                result, _ = self.invoke(runner)
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                expected = "normalizer_rejected" if code == 3 else "normalizer_execution_failed"
+                self.assertEqual(result.reason_code, expected)
+
+    def test_only_explicit_pinned_format_drift_gets_format_drift(self):
+        runner = FakeNormalizerProcess(
+            returncode=3,
+            stderr=b"BLOCKED: FORMAT_DRIFT: reviewed critical field changed\n",
+        )
+        result, _ = self.invoke(runner)
+        self.assertEqual(result.status, shadow.STATUS_FORMAT_DRIFT)
+        self.assertEqual(result.reason_code, "provider_format_drift")
+
+    def test_timeout_spawn_and_oversized_output_are_rejected(self):
+        cases = (
+            (FakeNormalizerProcess(timed_out=True), "normalizer_timeout"),
+            (FakeNormalizerProcess(spawn_failed=True), "normalizer_execution_failed"),
+            (FakeNormalizerProcess(stdout_too_large=True), "normalizer_output_too_large"),
+            (FakeNormalizerProcess(stderr_too_large=True), "normalizer_output_too_large"),
+        )
+        for runner, reason in cases:
+            with self.subTest(reason=reason):
+                result, _ = self.invoke(runner)
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.reason_code, reason)
+
+    def test_api_cannot_raise_normalizer_bounds(self):
+        source = shadow.load_registry()[0]
+        fetched_at = "2026-08-08T10:00:00.000Z"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            body = root / "body.json"
+            body.write_bytes((FIXTURES / "valid.json").read_bytes())
+            for kwargs in (
+                {"timeout_seconds": shadow.NORMALIZER_TIMEOUT_SECONDS + 1},
+                {"stdout_limit": shadow.MAX_NORMALIZER_STDOUT_BYTES + 1},
+                {"stderr_limit": shadow.MAX_NORMALIZER_STDERR_BYTES + 1},
+            ):
+                with self.subTest(kwargs=kwargs), self.assertRaises(shadow.ShadowError):
+                    shadow.normalize_body(
+                        source,
+                        body,
+                        fetched_at,
+                        root,
+                        process_runner=FakeNormalizerProcess(),
+                        **kwargs,
+                    )
+
+    def test_malformed_stdout_is_rejected(self):
+        for payload in (b"", b"{", b"[]", b'{"duplicate":1,"duplicate":2}'):
+            with self.subTest(payload=payload):
+                result, _ = self.invoke(FakeNormalizerProcess(payload))
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.reason_code, "normalizer_output_mismatch")
+
+    def test_identity_and_contract_mismatches_are_rejected(self):
+        mutations = (
+            lambda row: row.__setitem__("provider", "wrong/provider"),
+            lambda row: row.__setitem__("source_id", "wrong:source"),
+            lambda row: row.__setitem__("partition", "wrong"),
+            lambda row: row.__setitem__("schema_variant", "wrong-v1"),
+            lambda row: row.__setitem__("normalizer_version", "wrong-v1"),
+            lambda row: row.__setitem__("trust_class", "trusted"),
+            lambda row: row.__setitem__("semantics", "catalog_discovery"),
+            lambda row: row.__setitem__("raw_sha256", "0" * 64),
+            lambda row: row.__setitem__("program_count", 7),
+            lambda row: row.__setitem__("scope_record_count", 7),
+        )
+        for index, mutation in enumerate(mutations):
+            with self.subTest(index=index):
+                result, _ = self.invoke(None, mutate=mutation)
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.reason_code, "normalizer_output_mismatch")
+
+    def test_derived_asset_and_scope_counts_are_rechecked(self):
+        def mutate(snapshot):
+            snapshot["records"] = [
+                {"asset_type": "host", "scope_status": "in_scope"}
+            ]
+            snapshot["scope_record_count"] = 1
+            snapshot["asset_type_counts"]["host"] = 0
+            snapshot["scope_status_counts"]["in_scope"] = 1
+
+        result, _ = self.invoke(None, mutate=mutate)
+        self.assertEqual(result.status, shadow.STATUS_REJECT)
+
+
+class EvidenceTests(unittest.TestCase):
+    RAW_MARKER = "RAW_BODY_SECRET_MARKER"
+    STDERR_MARKER = "STDERR_SECRET_MARKER"
+
+    @staticmethod
+    def fake_normalizer(source, body_path, fetched_at, spool):
+        raw = body_path.read_bytes()
+        records = []
+        if source.semantics == "program_scope":
+            records = [{"asset_type": "host", "scope_status": "in_scope"}]
+        return shadow.NormalizationOutcome(
+            shadow.STATUS_NORMALIZED,
+            "normalized_validation_only",
+            valid_snapshot(source, raw, fetched_at, records=records),
+        )
+
+    def protected_hashes(self):
+        paths = (
+            ROOT / "monitor.sh",
+            ROOT / ".github" / "workflows" / "bb-monitor.yml",
+            ROOT / "program_lifecycle.py",
+            ROOT / "emit_onboarding_events.py",
+        )
+        return {
+            path: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in paths
+        }, tree_digest(ROOT / "state")
+
+    def test_summary_only_atomic_run_and_production_isolation(self):
+        before_files, before_state = self.protected_hashes()
+        runner = FakeCurl(
+            body=(f'{{"fixture":"{self.RAW_MARKER}"}}').encode("utf-8"),
+            stderr=self.STDERR_MARKER.encode("utf-8"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            evidence_root = parent / "evidence"
+            final = shadow.run_shadow(
+                evidence_root=evidence_root,
+                run_id="offline-six",
+                process_runner=runner,
+                normalizer=self.fake_normalizer,
+                temp_parent=parent,
+            )
+            self.assertEqual(len(runner.calls), 6)
+            self.assertEqual(stat_mode(evidence_root), 0o700)
+            self.assertTrue(
+                all(call["body_mode_before_transfer"] == 0o600 for call in runner.calls)
+            )
+            self.assertTrue(
+                all(call["temp_dir_mode"] == 0o700 for call in runner.calls)
+            )
+            manifest = json.loads((final / "run.json").read_text())
+            self.assertEqual(stat_mode(final), 0o700)
+            self.assertEqual(stat_mode(final / "run.json"), 0o600)
+            self.assertEqual(manifest["source_count"], 6)
+            self.assertEqual(manifest["status_counts"]["NORMALIZED"], 6)
+            self.assertEqual(
+                manifest["upstream_status_counts"]["arkadiyt"]["NORMALIZED"],
+                5,
+            )
+            self.assertEqual(
+                manifest["upstream_status_counts"]["projectdiscovery"]["NORMALIZED"],
+                1,
+            )
+            self.assertEqual(
+                {row["upstream_id"] for row in manifest["sources"]},
+                {"arkadiyt", "projectdiscovery"},
+            )
+            receipts = sorted(final.glob("sources/*/evidence.json"))
+            self.assertEqual(len(receipts), 6)
+            for path in receipts:
+                self.assertEqual(stat_mode(path), 0o600)
+                self.assertEqual(stat_mode(path.parent), 0o700)
+                data = path.read_text(encoding="utf-8")
+                receipt = json.loads(data)
+                self.assertEqual(set(receipt), shadow.RECEIPT_FIELDS)
+                self.assertEqual(receipt["transport_status"], "NORMALIZED")
+                self.assertEqual(receipt["reason_code"], "normalized_validation_only")
+                self.assertIn(receipt["upstream_id"], {"arkadiyt", "projectdiscovery"})
+                self.assertEqual(receipt["logical_provider"], receipt["partition"])
+                self.assertNotIn(self.RAW_MARKER, data)
+                self.assertNotIn(self.STDERR_MARKER, data)
+                self.assertNotIn("GITHUB_TOKEN", data)
+                self.assertNotIn("TELEGRAM", data.upper())
+                self.assertNotIn("records", receipt)
+                self.assertNotIn("programs", receipt)
+            self.assertEqual(list((evidence_root / "v1" / "runs").glob(".*")), [])
+            self.assertEqual(list(evidence_root.rglob("*.tmp")), [])
+            self.assertFalse(any(path.name == "body.json" for path in parent.rglob("*")))
+
+        after_files, after_state = self.protected_hashes()
+        self.assertEqual(before_files, after_files)
+        self.assertEqual(before_state, after_state)
+
+    def test_one_arkadiyt_partition_failure_is_correlated_without_fallback(self):
+        class PartitionFailure(FakeCurl):
+            def __call__(self, **kwargs):
+                endpoint = kwargs["argv"][-1]
+                self.http_code = 500 if "hackerone_data.json" in endpoint else 200
+                return super().__call__(**kwargs)
+
+        runner = PartitionFailure()
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            final = shadow.run_shadow(
+                evidence_root=parent / "evidence",
+                run_id="one-arkadiyt-failure",
+                process_runner=runner,
+                normalizer=self.fake_normalizer,
+                temp_parent=parent,
+            )
+            manifest = json.loads((final / "run.json").read_text())
+            arkadiyt = manifest["upstream_status_counts"]["arkadiyt"]
+            self.assertEqual(arkadiyt["SOURCE_UNAVAILABLE"], 1)
+            self.assertEqual(arkadiyt["NORMALIZED"], 4)
+            self.assertEqual(
+                manifest["upstream_status_counts"]["projectdiscovery"]["NORMALIZED"],
+                1,
+            )
+            self.assertEqual(len(runner.calls), 6)
+            hackerone = next(
+                row for row in manifest["sources"]
+                if row["logical_provider"] == "hackerone"
+            )
+            self.assertEqual(hackerone["upstream_id"], "arkadiyt")
+            self.assertEqual(hackerone["status"], "SOURCE_UNAVAILABLE")
+
+    def test_failure_does_not_publish_partial_run(self):
+        calls = {"count": 0}
+
+        def fail_on_third(source, body_path, fetched_at, spool):
+            calls["count"] += 1
+            if calls["count"] == 3:
+                raise RuntimeError("injected atomicity failure")
+            return self.fake_normalizer(source, body_path, fetched_at, spool)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = parent / "evidence"
+            with self.assertRaisesRegex(RuntimeError, "atomicity"):
+                shadow.run_shadow(
+                    evidence_root=root,
+                    run_id="must-not-publish",
+                    process_runner=FakeCurl(),
+                    normalizer=fail_on_third,
+                    temp_parent=parent,
+                )
+            runs = root / "v1" / "runs"
+            self.assertFalse((runs / "must-not-publish").exists())
+            self.assertEqual(list(runs.iterdir()), [])
+
+    def test_code_has_no_production_integration_path(self):
+        text = (ROOT / "provider_shadow.py").read_text(encoding="utf-8").lower()
+        self.assertNotIn("telegram", text)
+        self.assertNotIn("emit_onboarding", text)
+        self.assertNotIn("program_lifecycle", text)
+        self.assertNotIn("state/assets", text)
+        self.assertNotIn("state/wildcards", text)
+        self.assertNotIn("recon", text)
+        self.assertNotIn("baseline_no_prior_snapshot", text)
+        self.assertNotIn("accepted", text)
+        self.assertIn("normalized_validation_only", text)
+
+    def test_temp_and_evidence_paths_must_be_disjoint_from_repositories(self):
+        for path in (ROOT / "shadow", shadow.TOOLKIT_ROOT / "shadow"):
+            with self.subTest(path=path), self.assertRaises(shadow.ShadowError):
+                shadow._assert_disjoint(path)
+
+
+def stat_mode(path: Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def main() -> None:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__))
+    stream = io.StringIO()
+    result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+    print(stream.getvalue(), end="")
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    print(f"provider_shadow_unit_tests={result.testsRun}")
+    print("network=ZERO")
+    print("production_state_mutations=ZERO")
+    print("PROVIDER-SHADOW-TESTS-OK")
+
+
+if __name__ == "__main__":
+    main()

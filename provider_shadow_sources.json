@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/bugcrowd_data.json",
+      "logical_provider": "bugcrowd",
+      "normalizer_version": "bb-provider-normalize-v1",
+      "partition": "bugcrowd",
+      "provider": "arkadiyt/bounty-targets-data",
+      "schema_variant": "arkadiyt-bugcrowd-v1",
+      "semantics": "program_scope",
+      "source_id": "arkadiyt:bounty-targets-data:bugcrowd",
+      "upstream_id": "arkadiyt"
+    },
+    {
+      "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/federacy_data.json",
+      "logical_provider": "federacy",
+      "normalizer_version": "bb-provider-normalize-v1",
+      "partition": "federacy",
+      "provider": "arkadiyt/bounty-targets-data",
+      "schema_variant": "arkadiyt-federacy-v1",
+      "semantics": "program_scope",
+      "source_id": "arkadiyt:bounty-targets-data:federacy",
+      "upstream_id": "arkadiyt"
+    },
+    {
+      "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/hackerone_data.json",
+      "logical_provider": "hackerone",
+      "normalizer_version": "bb-provider-normalize-v1",
+      "partition": "hackerone",
+      "provider": "arkadiyt/bounty-targets-data",
+      "schema_variant": "arkadiyt-hackerone-v1",
+      "semantics": "program_scope",
+      "source_id": "arkadiyt:bounty-targets-data:hackerone",
+      "upstream_id": "arkadiyt"
+    },
+    {
+      "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/intigriti_data.json",
+      "logical_provider": "intigriti",
+      "normalizer_version": "bb-provider-normalize-v1",
+      "partition": "intigriti",
+      "provider": "arkadiyt/bounty-targets-data",
+      "schema_variant": "arkadiyt-intigriti-v1",
+      "semantics": "program_scope",
+      "source_id": "arkadiyt:bounty-targets-data:intigriti",
+      "upstream_id": "arkadiyt"
+    },
+    {
+      "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/yeswehack_data.json",
+      "logical_provider": "yeswehack",
+      "normalizer_version": "bb-provider-normalize-v1",
+      "partition": "yeswehack",
+      "provider": "arkadiyt/bounty-targets-data",
+      "schema_variant": "arkadiyt-yeswehack-v1",
+      "semantics": "program_scope",
+      "source_id": "arkadiyt:bounty-targets-data:yeswehack",
+      "upstream_id": "arkadiyt"
+    },
+    {
+      "endpoint": "https://raw.githubusercontent.com/projectdiscovery/public-bugbounty-programs/main/dist/data.json",
+      "logical_provider": "catalog",
+      "normalizer_version": "bb-provider-normalize-v1",
+      "partition": "catalog",
+      "provider": "projectdiscovery/public-bugbounty-programs",
+      "schema_variant": "projectdiscovery-dist-data-v1",
+      "semantics": "catalog_discovery",
+      "source_id": "projectdiscovery:public-bugbounty-programs:catalog",
+      "upstream_id": "projectdiscovery"
+    }
+  ]
+}
