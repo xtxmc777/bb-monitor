@@ -6,7 +6,7 @@
 reviewed sources in `provider_shadow_sources.json`. It is deliberately not
 called by `monitor.sh` or GitHub Actions. It requires the exact clean
 `/home/mich45/bb-toolkit` pin
-`8692e9abf02762b2c809460b21dc397402381625` and an absolute private
+`fabd82f26a74714803044b53413f6f640568bdc7` and an absolute private
 `--evidence-root` outside both repositories. It does not write raw bodies or
 normalized snapshots, compare runs, change production state, or emit alerts,
 events, onboarding records, or recon work.
@@ -19,6 +19,13 @@ Every successful receipt is labelled `normalized_validation_only`:
 `NORMALIZED` means only transport, parsing and validation succeeded. This
 slice has no durable accepted snapshot and therefore no cross-run delta
 semantics.
+
+Controlled provider rejects expose only the closed `reject_code` and optional
+compatible `reject_subreason` produced by the pinned toolkit. Arbitrary or
+multiline normalizer stderr is never published. `FORMAT_DRIFT`, runtime
+failures and non-reject statuses keep both fields null. The run manifest adds
+deterministic `reject_code_counts` and `reject_subreason_counts`; these local
+health summaries do not create acceptance, authority, alerts or deltas.
 
 Receipts also separate the physical upstream (`upstream_id`) from the logical
 platform/catalog feed (`logical_provider`). These are untrusted health and

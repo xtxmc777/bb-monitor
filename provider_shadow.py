@@ -31,7 +31,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent
 REGISTRY_PATH = REPOSITORY_ROOT / "provider_shadow_sources.json"
 
 TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
-TOOLKIT_HEAD = "8692e9abf02762b2c809460b21dc397402381625"
+TOOLKIT_HEAD = "fabd82f26a74714803044b53413f6f640568bdc7"
 NORMALIZER_RELATIVE = Path(
     "program-intelligence/bin/bb-provider-normalize"
 )
@@ -41,7 +41,7 @@ CURL = Path("/usr/bin/curl")
 GIT = Path("/usr/bin/git")
 MINIMUM_CURL_VERSION = (8, 4, 0)
 
-# Source of truth: bb-toolkit 8692e9a, bbprogram/provider_base.py.
+# Source of truth: bb-toolkit fabd82f, bbprogram/provider_base.py.
 MAX_RAW_BYTES = 64 * 1024 * 1024
 MAX_NORMALIZER_STDOUT_BYTES = 256 * 1024 * 1024
 MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
@@ -95,6 +95,31 @@ REASON_CODES = frozenset(
     }
 )
 
+FORMAT_DRIFT_STDERR = (
+    "BLOCKED: FORMAT_DRIFT: reviewed_provider_schema_rejected\n"
+)
+CLOSED_REJECT_SUBREASONS = {
+    "provider_target_canonicalization_rejected": frozenset(
+        {
+            "url_scheme_missing",
+            "invalid_dns_host",
+            "invalid_host_label",
+            "invalid_url_host",
+            "url_fragment_rejected",
+            "unsupported_target_representation",
+        }
+    ),
+    "provider_scope_membership_conflict": frozenset({"in_out_conflict"}),
+    "provider_program_identity_collision": frozenset(
+        {"duplicate_provider_program_key"}
+    ),
+    "provider_metadata_rejected": frozenset(
+        {"metadata_too_long", "metadata_control_rejected"}
+    ),
+    "provider_contract_rejected": frozenset(),
+}
+CLOSED_REJECT_CODES = frozenset(CLOSED_REJECT_SUBREASONS)
+
 RECEIPT_FIELDS = frozenset(
     {
         "asset_type_counts",
@@ -112,6 +137,8 @@ RECEIPT_FIELDS = frozenset(
         "provider",
         "raw_sha256",
         "reason_code",
+        "reject_code",
+        "reject_subreason",
         "schema_variant",
         "scope_record_count",
         "semantic_sha256",
@@ -301,6 +328,8 @@ class NormalizationOutcome:
     status: str
     reason_code: str
     snapshot: dict | None = None
+    reject_code: str | None = None
+    reject_subreason: str | None = None
 
 
 def _reject_constant(name: str):
@@ -329,6 +358,40 @@ def _strict_json(text: str, *, label: str):
         raise
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ShadowError(f"{label} is not strict JSON") from exc
+
+
+def _valid_closed_reject_pair(
+    reason_code: object, subreason: object
+) -> bool:
+    if not isinstance(reason_code, str) or reason_code not in CLOSED_REJECT_CODES:
+        return False
+    if subreason is None:
+        return True
+    return (
+        isinstance(subreason, str)
+        and subreason in CLOSED_REJECT_SUBREASONS[reason_code]
+    )
+
+
+def _parse_closed_reject(stderr: str) -> tuple[str, str | None] | None:
+    """Parse exactly one allowlisted BLOCKED_CODE record."""
+
+    line = stderr[:-1] if stderr.endswith("\n") else stderr
+    if not line or "\n" in line or "\r" in line:
+        return None
+    prefix = "BLOCKED_CODE: "
+    if not line.startswith(prefix):
+        return None
+    parts = line[len(prefix) :].split(";")
+    if len(parts) == 1:
+        reason_code, subreason = parts[0], None
+    elif len(parts) == 2:
+        reason_code, subreason = parts
+    else:
+        return None
+    if not _valid_closed_reject_pair(reason_code, subreason):
+        return None
+    return reason_code, subreason
 
 
 def _canonical_json(document, *, indent=2, newline=True) -> str:
@@ -1063,9 +1126,18 @@ def normalize_body(
             STATUS_REJECT, "normalizer_output_mismatch"
         )
     if outcome.returncode == 3:
-        if stderr.startswith("BLOCKED: FORMAT_DRIFT:"):
+        if stderr == FORMAT_DRIFT_STDERR:
             return NormalizationOutcome(
                 STATUS_FORMAT_DRIFT, "provider_format_drift"
+            )
+        blocked = _parse_closed_reject(stderr)
+        if blocked is not None:
+            reject_code, reject_subreason = blocked
+            return NormalizationOutcome(
+                STATUS_REJECT,
+                "normalizer_rejected",
+                reject_code=reject_code,
+                reject_subreason=reject_subreason,
             )
         return NormalizationOutcome(STATUS_REJECT, "normalizer_rejected")
     if outcome.returncode != 0:
@@ -1115,6 +1187,8 @@ def _receipt_base(source: Source) -> dict:
         "provider": source.provider,
         "raw_sha256": None,
         "reason_code": None,
+        "reject_code": None,
+        "reject_subreason": None,
         "schema_variant": source.schema_variant,
         "scope_record_count": None,
         "semantic_sha256": None,
@@ -1147,6 +1221,22 @@ def validate_receipt(receipt: dict, *, source: Source) -> None:
         raise ShadowError("evidence receipt status is not closed")
     if receipt["reason_code"] not in REASON_CODES:
         raise ShadowError("evidence receipt reason is not closed")
+    reject_code = receipt["reject_code"]
+    reject_subreason = receipt["reject_subreason"]
+    if reject_code is None:
+        if reject_subreason is not None:
+            raise ShadowError("evidence reject subreason has no reject code")
+    elif not _valid_closed_reject_pair(reject_code, reject_subreason):
+        raise ShadowError("evidence reject protocol is not closed")
+    if reject_code is not None and (
+        receipt["transport_status"] != STATUS_REJECT
+        or receipt["reason_code"] != "normalizer_rejected"
+    ):
+        raise ShadowError("evidence reject protocol has an invalid status")
+    if receipt["transport_status"] != STATUS_REJECT and (
+        reject_code is not None or reject_subreason is not None
+    ):
+        raise ShadowError("non-reject evidence contains reject protocol fields")
     if not isinstance(receipt["duration_seconds"], (int, float)) or not math.isfinite(
         receipt["duration_seconds"]
     ) or receipt["duration_seconds"] < 0:
@@ -1219,6 +1309,8 @@ def process_source(
         )
         receipt["transport_status"] = normalized.status
         receipt["reason_code"] = normalized.reason_code
+        receipt["reject_code"] = normalized.reject_code
+        receipt["reject_subreason"] = normalized.reject_subreason
         if normalized.status == STATUS_NORMALIZED:
             summary = validate_snapshot_output(
                 normalized.snapshot,
@@ -1359,6 +1451,8 @@ def run_shadow(
                     "partition": source.partition,
                     "provider": source.provider,
                     "reason_code": receipt["reason_code"],
+                    "reject_code": receipt["reject_code"],
+                    "reject_subreason": receipt["reject_subreason"],
                     "source_id": source.source_id,
                     "source_key": source.source_key,
                     "status": receipt["transport_status"],
@@ -1374,7 +1468,30 @@ def run_shadow(
         for row in rows:
             status_counts[row["status"]] += 1
             upstream_status_counts[row["upstream_id"]][row["status"]] += 1
+        reject_code_counts = {}
+        reject_subreason_counts = {}
+        for row in rows:
+            reject_code = row["reject_code"]
+            reject_subreason = row["reject_subreason"]
+            if reject_code is None:
+                continue
+            reject_code_counts[reject_code] = (
+                reject_code_counts.get(reject_code, 0) + 1
+            )
+            if reject_subreason is not None:
+                key = f"{reject_code}:{reject_subreason}"
+                reject_subreason_counts[key] = (
+                    reject_subreason_counts.get(key, 0) + 1
+                )
         manifest = {
+            "reject_code_counts": {
+                key: reject_code_counts[key]
+                for key in sorted(reject_code_counts)
+            },
+            "reject_subreason_counts": {
+                key: reject_subreason_counts[key]
+                for key in sorted(reject_subreason_counts)
+            },
             "run_manifest_version": 1,
             "run_id": run_id,
             "source_count": len(rows),

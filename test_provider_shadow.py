@@ -428,7 +428,7 @@ class ToolkitPinTests(unittest.TestCase):
     def test_real_pin_is_exact_and_clean(self):
         self.assertEqual(
             shadow.TOOLKIT_HEAD,
-            "8692e9abf02762b2c809460b21dc397402381625",
+            "fabd82f26a74714803044b53413f6f640568bdc7",
         )
         normalizer = shadow.verify_toolkit_pin()
         self.assertEqual(normalizer, shadow.TOOLKIT_ROOT / shadow.NORMALIZER_RELATIVE)
@@ -556,6 +556,8 @@ class NormalizerTests(unittest.TestCase):
         result, calls = self.invoke(None)
         self.assertEqual(result.status, shadow.STATUS_NORMALIZED)
         self.assertEqual(result.reason_code, "normalized_validation_only")
+        self.assertIsNone(result.reject_code)
+        self.assertIsNone(result.reject_subreason)
         self.assertEqual(len(calls), 1)
         argv = calls[0]["argv"]
         self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-B"])
@@ -588,15 +590,128 @@ class NormalizerTests(unittest.TestCase):
                 self.assertEqual(result.status, shadow.STATUS_REJECT)
                 expected = "normalizer_rejected" if code == 3 else "normalizer_execution_failed"
                 self.assertEqual(result.reason_code, expected)
+                self.assertIsNone(result.reject_code)
+                self.assertIsNone(result.reject_subreason)
 
     def test_only_explicit_pinned_format_drift_gets_format_drift(self):
         runner = FakeNormalizerProcess(
             returncode=3,
-            stderr=b"BLOCKED: FORMAT_DRIFT: reviewed critical field changed\n",
+            stderr=shadow.FORMAT_DRIFT_STDERR.encode("utf-8"),
         )
         result, _ = self.invoke(runner)
         self.assertEqual(result.status, shadow.STATUS_FORMAT_DRIFT)
         self.assertEqual(result.reason_code, "provider_format_drift")
+        self.assertIsNone(result.reject_code)
+        self.assertIsNone(result.reject_subreason)
+
+    def test_closed_reject_top_level_and_compatible_subreason_are_preserved(self):
+        cases = (
+            (
+                "provider_metadata_rejected",
+                None,
+            ),
+            (
+                "provider_scope_membership_conflict",
+                "in_out_conflict",
+            ),
+            (
+                "provider_target_canonicalization_rejected",
+                "invalid_dns_host",
+            ),
+            (
+                "provider_program_identity_collision",
+                "duplicate_provider_program_key",
+            ),
+            (
+                "provider_contract_rejected",
+                None,
+            ),
+        )
+        for reason_code, subreason in cases:
+            suffix = "" if subreason is None else f";{subreason}"
+            runner = FakeNormalizerProcess(
+                returncode=3,
+                stderr=(
+                    f"BLOCKED_CODE: {reason_code}{suffix}\n"
+                ).encode("utf-8"),
+            )
+            with self.subTest(reason_code=reason_code, subreason=subreason):
+                result, _ = self.invoke(runner)
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.reason_code, "normalizer_rejected")
+                self.assertEqual(result.reject_code, reason_code)
+                self.assertEqual(result.reject_subreason, subreason)
+
+    def test_closed_reject_protocol_allowlist_is_exact(self):
+        self.assertEqual(
+            shadow.CLOSED_REJECT_SUBREASONS,
+            {
+                "provider_target_canonicalization_rejected": frozenset(
+                    {
+                        "url_scheme_missing",
+                        "invalid_dns_host",
+                        "invalid_host_label",
+                        "invalid_url_host",
+                        "url_fragment_rejected",
+                        "unsupported_target_representation",
+                    }
+                ),
+                "provider_scope_membership_conflict": frozenset(
+                    {"in_out_conflict"}
+                ),
+                "provider_program_identity_collision": frozenset(
+                    {"duplicate_provider_program_key"}
+                ),
+                "provider_metadata_rejected": frozenset(
+                    {"metadata_too_long", "metadata_control_rejected"}
+                ),
+                "provider_contract_rejected": frozenset(),
+            },
+        )
+
+    def test_invalid_or_nonexact_exit_three_protocol_is_not_published(self):
+        marker = "RAW_SECRET_MARKER"
+        invalid = (
+            "BLOCKED_CODE: unknown_code\n",
+            "BLOCKED_CODE: dynamic-value\n",
+            "BLOCKED_CODE: provider_metadata_rejected;in_out_conflict\n",
+            "BLOCKED_CODE: provider_scope_membership_conflict;invalid_dns_host\n",
+            "BLOCKED_CODE: provider_contract_rejected;in_out_conflict\n",
+            "BLOCKED_CODE: provider_scope_membership_conflict;in_out_conflict;extra\n",
+            "BLOCKED_CODE:  provider_contract_rejected\n",
+            "BLOCKED_CODE: provider_contract_rejected \n",
+            "BLOCKED_CODE: provider_contract_rejected\r\n",
+            "BLOCKED_CODE: provider_contract_rejected\nadditional provider text\n",
+            f"BLOCKED_CODE: provider_contract_rejected;{marker}\n",
+            "BLOCKED: FORMAT_DRIFT: provider dynamic text\n",
+        )
+        for stderr in invalid:
+            with self.subTest(stderr=stderr):
+                result, _ = self.invoke(
+                    FakeNormalizerProcess(
+                        returncode=3,
+                        stderr=stderr.encode("utf-8"),
+                    )
+                )
+                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.reason_code, "normalizer_rejected")
+                self.assertIsNone(result.reject_code)
+                self.assertIsNone(result.reject_subreason)
+                self.assertNotIn(marker, repr(result))
+
+    def test_runtime_failure_cannot_become_structured_reject(self):
+        runner = FakeNormalizerProcess(
+            returncode=1,
+            stderr=(
+                "BLOCKED_CODE: provider_scope_membership_conflict;"
+                "in_out_conflict\n"
+            ).encode("utf-8"),
+        )
+        result, _ = self.invoke(runner)
+        self.assertEqual(result.status, shadow.STATUS_REJECT)
+        self.assertEqual(result.reason_code, "normalizer_execution_failed")
+        self.assertIsNone(result.reject_code)
+        self.assertIsNone(result.reject_subreason)
 
     def test_timeout_spawn_and_oversized_output_are_rejected(self):
         cases = (
@@ -729,6 +844,8 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(stat_mode(final / "run.json"), 0o600)
             self.assertEqual(manifest["source_count"], 6)
             self.assertEqual(manifest["status_counts"]["NORMALIZED"], 6)
+            self.assertEqual(manifest["reject_code_counts"], {})
+            self.assertEqual(manifest["reject_subreason_counts"], {})
             self.assertEqual(
                 manifest["upstream_status_counts"]["arkadiyt"]["NORMALIZED"],
                 5,
@@ -751,6 +868,8 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(set(receipt), shadow.RECEIPT_FIELDS)
                 self.assertEqual(receipt["transport_status"], "NORMALIZED")
                 self.assertEqual(receipt["reason_code"], "normalized_validation_only")
+                self.assertIsNone(receipt["reject_code"])
+                self.assertIsNone(receipt["reject_subreason"])
                 self.assertIn(receipt["upstream_id"], {"arkadiyt", "projectdiscovery"})
                 self.assertEqual(receipt["logical_provider"], receipt["partition"])
                 self.assertNotIn(self.RAW_MARKER, data)
@@ -766,6 +885,166 @@ class EvidenceTests(unittest.TestCase):
         after_files, after_state = self.protected_hashes()
         self.assertEqual(before_files, after_files)
         self.assertEqual(before_state, after_state)
+
+    def test_structured_reject_evidence_and_run_counts_are_deterministic(self):
+        rejects = {
+            "bugcrowd": (
+                "provider_target_canonicalization_rejected",
+                "invalid_dns_host",
+            ),
+            "federacy": ("provider_metadata_rejected", None),
+            "hackerone": (
+                "provider_scope_membership_conflict",
+                "in_out_conflict",
+            ),
+            "intigriti": (
+                "provider_target_canonicalization_rejected",
+                "invalid_dns_host",
+            ),
+            "yeswehack": ("provider_contract_rejected", None),
+        }
+
+        def structured_normalizer(source, body_path, fetched_at, spool):
+            if source.partition == "catalog":
+                return self.fake_normalizer(
+                    source, body_path, fetched_at, spool
+                )
+            reject_code, reject_subreason = rejects[source.partition]
+            return shadow.NormalizationOutcome(
+                shadow.STATUS_REJECT,
+                "normalizer_rejected",
+                reject_code=reject_code,
+                reject_subreason=reject_subreason,
+            )
+
+        manifests = []
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            sources = shadow.load_registry()
+            for run_id, selected in (
+                ("structured-forward", sources),
+                ("structured-reverse", tuple(reversed(sources))),
+            ):
+                final = shadow.run_shadow(
+                    evidence_root=parent / run_id,
+                    run_id=run_id,
+                    sources=selected,
+                    process_runner=FakeCurl(),
+                    normalizer=structured_normalizer,
+                    temp_parent=parent,
+                )
+                manifest_text = (final / "run.json").read_text(
+                    encoding="utf-8"
+                )
+                manifest = json.loads(manifest_text)
+                manifests.append(manifest)
+                self.assertNotIn(self.RAW_MARKER, manifest_text)
+                self.assertNotIn(self.STDERR_MARKER, manifest_text)
+                for row in manifest["sources"]:
+                    receipt_text = (
+                        final / row["evidence"]
+                    ).read_text(encoding="utf-8")
+                    receipt = json.loads(receipt_text)
+                    self.assertEqual(row["reject_code"], receipt["reject_code"])
+                    self.assertEqual(
+                        row["reject_subreason"],
+                        receipt["reject_subreason"],
+                    )
+
+        expected_codes = {
+            "provider_contract_rejected": 1,
+            "provider_metadata_rejected": 1,
+            "provider_scope_membership_conflict": 1,
+            "provider_target_canonicalization_rejected": 2,
+        }
+        expected_subreasons = {
+            "provider_scope_membership_conflict:in_out_conflict": 1,
+            "provider_target_canonicalization_rejected:invalid_dns_host": 2,
+        }
+        for manifest in manifests:
+            self.assertEqual(manifest["reject_code_counts"], expected_codes)
+            self.assertEqual(
+                manifest["reject_subreason_counts"], expected_subreasons
+            )
+            self.assertEqual(
+                list(manifest["reject_code_counts"]), sorted(expected_codes)
+            )
+            self.assertEqual(
+                list(manifest["reject_subreason_counts"]),
+                sorted(expected_subreasons),
+            )
+        self.assertEqual(
+            manifests[0]["reject_code_counts"],
+            manifests[1]["reject_code_counts"],
+        )
+        self.assertEqual(
+            manifests[0]["reject_subreason_counts"],
+            manifests[1]["reject_subreason_counts"],
+        )
+
+    def test_arbitrary_stderr_never_reaches_receipts_or_manifest(self):
+        marker = f"{self.STDERR_MARKER}_{self.RAW_MARKER}"
+
+        def invalid_protocol(source, body_path, fetched_at, spool):
+            return shadow.normalize_body(
+                source,
+                body_path,
+                fetched_at,
+                spool,
+                process_runner=FakeNormalizerProcess(
+                    returncode=3,
+                    stderr=(
+                        "BLOCKED_CODE: provider_contract_rejected\n"
+                        f"{marker}\n"
+                    ).encode("utf-8"),
+                ),
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            final = shadow.run_shadow(
+                evidence_root=parent / "evidence",
+                run_id="invalid-stderr",
+                process_runner=FakeCurl(
+                    body=marker.encode("utf-8"),
+                    stderr=marker.encode("utf-8"),
+                ),
+                normalizer=invalid_protocol,
+                temp_parent=parent,
+            )
+            for path in final.rglob("*.json"):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn(marker, text)
+            manifest = json.loads((final / "run.json").read_text())
+            self.assertEqual(manifest["reject_code_counts"], {})
+            self.assertEqual(manifest["reject_subreason_counts"], {})
+            for row in manifest["sources"]:
+                self.assertIsNone(row["reject_code"])
+                self.assertIsNone(row["reject_subreason"])
+
+    def test_receipt_reject_protocol_validation_is_fail_closed(self):
+        source = shadow.load_registry()[0]
+        invalid_pairs = (
+            ("unknown_code", None),
+            ("provider_metadata_rejected", "in_out_conflict"),
+            ("provider_contract_rejected", "in_out_conflict"),
+            (None, "in_out_conflict"),
+        )
+        for reject_code, reject_subreason in invalid_pairs:
+            receipt = shadow._receipt_base(source)
+            receipt.update(
+                {
+                    "transport_status": shadow.STATUS_REJECT,
+                    "reason_code": "normalizer_rejected",
+                    "reject_code": reject_code,
+                    "reject_subreason": reject_subreason,
+                }
+            )
+            with self.subTest(
+                reject_code=reject_code,
+                reject_subreason=reject_subreason,
+            ), self.assertRaises(shadow.ShadowError):
+                shadow.validate_receipt(receipt, source=source)
 
     def test_one_arkadiyt_partition_failure_is_correlated_without_fallback(self):
         class PartitionFailure(FakeCurl):
@@ -799,6 +1078,13 @@ class EvidenceTests(unittest.TestCase):
             )
             self.assertEqual(hackerone["upstream_id"], "arkadiyt")
             self.assertEqual(hackerone["status"], "SOURCE_UNAVAILABLE")
+            self.assertIsNone(hackerone["reject_code"])
+            self.assertIsNone(hackerone["reject_subreason"])
+            receipt = json.loads(
+                (final / hackerone["evidence"]).read_text(encoding="utf-8")
+            )
+            self.assertIsNone(receipt["reject_code"])
+            self.assertIsNone(receipt["reject_subreason"])
 
     def test_failure_does_not_publish_partial_run(self):
         calls = {"count": 0}

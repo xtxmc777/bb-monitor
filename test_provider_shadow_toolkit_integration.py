@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -65,6 +66,10 @@ def normalize_fixture(source, fixture: Path):
 class PinnedToolkitIntegrationTests(unittest.TestCase):
     def test_six_real_provider_fixtures_normalize_offline(self):
         self.assertEqual(toolkit_bytecode_paths(), [])
+        self.assertEqual(
+            shadow.TOOLKIT_HEAD,
+            "fabd82f26a74714803044b53413f6f640568bdc7",
+        )
         sources = shadow.load_registry()
         self.assertEqual(len(sources), 6)
         for source in sources:
@@ -72,6 +77,8 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
                 outcome = normalize_fixture(source, fixture_for(source))
                 self.assertEqual(outcome.status, shadow.STATUS_NORMALIZED)
                 self.assertEqual(outcome.reason_code, "normalized_validation_only")
+                self.assertIsNone(outcome.reject_code)
+                self.assertIsNone(outcome.reject_subreason)
                 snapshot = outcome.snapshot
                 self.assertEqual(snapshot["provider"], source.provider)
                 self.assertEqual(snapshot["source_id"], source.source_id)
@@ -101,6 +108,10 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(outcome.status, shadow.STATUS_REJECT)
                 self.assertEqual(outcome.reason_code, "normalizer_rejected")
+                self.assertEqual(
+                    outcome.reject_code, "provider_contract_rejected"
+                )
+                self.assertIsNone(outcome.reject_subreason)
 
     def test_critical_schema_drift_is_preserved_as_format_drift(self):
         source = next(
@@ -111,6 +122,31 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(outcome.status, shadow.STATUS_FORMAT_DRIFT)
         self.assertEqual(outcome.reason_code, "provider_format_drift")
+        self.assertIsNone(outcome.reject_code)
+        self.assertIsNone(outcome.reject_subreason)
+
+    def test_real_scope_conflict_emits_closed_structured_reject(self):
+        source = next(
+            row for row in shadow.load_registry() if row.partition == "hackerone"
+        )
+        fixture = fixture_for(source)
+        document = json.loads(fixture.read_text(encoding="utf-8"))
+        target = json.loads(
+            json.dumps(document[0]["targets"]["in_scope"][0])
+        )
+        document[0]["targets"]["out_of_scope"].append(target)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "scope-conflict.json"
+            path.write_text(
+                json.dumps(document, sort_keys=True), encoding="utf-8"
+            )
+            outcome = normalize_fixture(source, path)
+        self.assertEqual(outcome.status, shadow.STATUS_REJECT)
+        self.assertEqual(outcome.reason_code, "normalizer_rejected")
+        self.assertEqual(
+            outcome.reject_code, "provider_scope_membership_conflict"
+        )
+        self.assertEqual(outcome.reject_subreason, "in_out_conflict")
 
 
 def main() -> None:
