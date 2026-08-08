@@ -214,6 +214,23 @@ class RegistryTests(unittest.TestCase):
                 "yeswehack": ("arkadiyt", "yeswehack"),
             },
         )
+        self.assertEqual(
+            {
+                row.partition: (row.schema_variant, row.normalizer_version)
+                for row in sources
+            },
+            {
+                "bugcrowd": ("arkadiyt-bugcrowd-v2", "bb-provider-normalize-v2"),
+                "catalog": (
+                    "projectdiscovery-dist-data-v2",
+                    "bb-provider-normalize-v2",
+                ),
+                "federacy": ("arkadiyt-federacy-v2", "bb-provider-normalize-v2"),
+                "hackerone": ("arkadiyt-hackerone-v2", "bb-provider-normalize-v2"),
+                "intigriti": ("arkadiyt-intigriti-v2", "bb-provider-normalize-v2"),
+                "yeswehack": ("arkadiyt-yeswehack-v2", "bb-provider-normalize-v2"),
+            },
+        )
 
     def test_arbitrary_url_is_impossible_through_cli_and_api(self):
         options = {
@@ -409,6 +426,10 @@ class TransportTests(unittest.TestCase):
 
 class ToolkitPinTests(unittest.TestCase):
     def test_real_pin_is_exact_and_clean(self):
+        self.assertEqual(
+            shadow.TOOLKIT_HEAD,
+            "1040a949fe908483811f967bd7eab928bae6e7b3",
+        )
         normalizer = shadow.verify_toolkit_pin()
         self.assertEqual(normalizer, shadow.TOOLKIT_ROOT / shadow.NORMALIZER_RELATIVE)
 
@@ -537,7 +558,7 @@ class NormalizerTests(unittest.TestCase):
         self.assertEqual(result.reason_code, "normalized_validation_only")
         self.assertEqual(len(calls), 1)
         argv = calls[0]["argv"]
-        self.assertEqual(argv[:2], ["/usr/bin/python3", "-I"])
+        self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-B"])
         self.assertNotIn("--provider-revision", argv)
         environment = calls[0]["environment"]
         self.assertNotIn("PYTHONPATH", environment)

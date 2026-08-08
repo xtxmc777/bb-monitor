@@ -31,7 +31,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent
 REGISTRY_PATH = REPOSITORY_ROOT / "provider_shadow_sources.json"
 
 TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
-TOOLKIT_HEAD = "df91ce5051fe4f2d06fe4bf45cdff45d42b697d8"
+TOOLKIT_HEAD = "1040a949fe908483811f967bd7eab928bae6e7b3"
 NORMALIZER_RELATIVE = Path(
     "program-intelligence/bin/bb-provider-normalize"
 )
@@ -41,7 +41,7 @@ CURL = Path("/usr/bin/curl")
 GIT = Path("/usr/bin/git")
 MINIMUM_CURL_VERSION = (8, 4, 0)
 
-# Source of truth: bb-toolkit df91ce5, bbprogram/provider_base.py.
+# Source of truth: bb-toolkit 1040a94, bbprogram/provider_base.py.
 MAX_RAW_BYTES = 64 * 1024 * 1024
 MAX_NORMALIZER_STDOUT_BYTES = 256 * 1024 * 1024
 MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
@@ -169,7 +169,7 @@ ASSET_TYPES = (
 )
 SCOPE_STATUSES = ("in_scope", "out_of_scope")
 TRUST_CLASS = "untrusted_upstream"
-NORMALIZER_VERSION = "bb-provider-normalize-v1"
+NORMALIZER_VERSION = "bb-provider-normalize-v2"
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -194,7 +194,7 @@ EXPECTED_SOURCES = {
         "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/bugcrowd_data.json",
         "logical_provider": "bugcrowd",
         "source_id": "arkadiyt:bounty-targets-data:bugcrowd",
-        "schema_variant": "arkadiyt-bugcrowd-v1",
+        "schema_variant": "arkadiyt-bugcrowd-v2",
         "semantics": "program_scope",
         "upstream_id": "arkadiyt",
     },
@@ -202,7 +202,7 @@ EXPECTED_SOURCES = {
         "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/federacy_data.json",
         "logical_provider": "federacy",
         "source_id": "arkadiyt:bounty-targets-data:federacy",
-        "schema_variant": "arkadiyt-federacy-v1",
+        "schema_variant": "arkadiyt-federacy-v2",
         "semantics": "program_scope",
         "upstream_id": "arkadiyt",
     },
@@ -210,7 +210,7 @@ EXPECTED_SOURCES = {
         "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/hackerone_data.json",
         "logical_provider": "hackerone",
         "source_id": "arkadiyt:bounty-targets-data:hackerone",
-        "schema_variant": "arkadiyt-hackerone-v1",
+        "schema_variant": "arkadiyt-hackerone-v2",
         "semantics": "program_scope",
         "upstream_id": "arkadiyt",
     },
@@ -218,7 +218,7 @@ EXPECTED_SOURCES = {
         "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/intigriti_data.json",
         "logical_provider": "intigriti",
         "source_id": "arkadiyt:bounty-targets-data:intigriti",
-        "schema_variant": "arkadiyt-intigriti-v1",
+        "schema_variant": "arkadiyt-intigriti-v2",
         "semantics": "program_scope",
         "upstream_id": "arkadiyt",
     },
@@ -226,7 +226,7 @@ EXPECTED_SOURCES = {
         "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/yeswehack_data.json",
         "logical_provider": "yeswehack",
         "source_id": "arkadiyt:bounty-targets-data:yeswehack",
-        "schema_variant": "arkadiyt-yeswehack-v1",
+        "schema_variant": "arkadiyt-yeswehack-v2",
         "semantics": "program_scope",
         "upstream_id": "arkadiyt",
     },
@@ -234,7 +234,7 @@ EXPECTED_SOURCES = {
         "endpoint": "https://raw.githubusercontent.com/projectdiscovery/public-bugbounty-programs/main/dist/data.json",
         "logical_provider": "catalog",
         "source_id": "projectdiscovery:public-bugbounty-programs:catalog",
-        "schema_variant": "projectdiscovery-dist-data-v1",
+        "schema_variant": "projectdiscovery-dist-data-v2",
         "semantics": "catalog_discovery",
         "upstream_id": "projectdiscovery",
     },
@@ -1023,6 +1023,7 @@ def normalize_body(
     argv = [
         str(PYTHON),
         "-I",
+        "-B",
         str(normalizer),
         "--provider",
         source.provider,

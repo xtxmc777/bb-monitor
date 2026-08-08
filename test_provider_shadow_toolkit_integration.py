@@ -37,8 +37,16 @@ shadow = load_shadow_module()
 
 def fixture_for(source) -> Path:
     if source.provider == "arkadiyt/bounty-targets-data":
-        return TOOLKIT_FIXTURES / "arkadiyt" / f"{source.partition}.json"
-    return TOOLKIT_FIXTURES / "projectdiscovery" / "catalog.json"
+        return TOOLKIT_FIXTURES / "arkadiyt" / f"{source.partition}-v2.json"
+    return TOOLKIT_FIXTURES / "projectdiscovery" / "catalog-v2.json"
+
+
+def toolkit_bytecode_paths() -> list[Path]:
+    return sorted(
+        path
+        for path in shadow.TOOLKIT_ROOT.rglob("*")
+        if path.name == "__pycache__" or path.suffix == ".pyc"
+    )
 
 
 def normalize_fixture(source, fixture: Path):
@@ -56,6 +64,7 @@ def normalize_fixture(source, fixture: Path):
 
 class PinnedToolkitIntegrationTests(unittest.TestCase):
     def test_six_real_provider_fixtures_normalize_offline(self):
+        self.assertEqual(toolkit_bytecode_paths(), [])
         sources = shadow.load_registry()
         self.assertEqual(len(sources), 6)
         for source in sources:
@@ -79,6 +88,7 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
                     self.assertEqual(snapshot["records"], [])
                 else:
                     self.assertGreater(snapshot["scope_record_count"], 0)
+        self.assertEqual(toolkit_bytecode_paths(), [])
 
     def test_malformed_and_truncated_json_are_reject_not_format_drift(self):
         source = next(
