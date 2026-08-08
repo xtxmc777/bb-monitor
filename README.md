@@ -6,7 +6,7 @@
 reviewed sources in `provider_shadow_sources.json`. It is deliberately not
 called by `monitor.sh` or GitHub Actions. It requires the exact clean
 `/home/mich45/bb-toolkit` pin
-`1040a949fe908483811f967bd7eab928bae6e7b3` and an absolute private
+`8692e9abf02762b2c809460b21dc397402381625` and an absolute private
 `--evidence-root` outside both repositories. It does not write raw bodies or
 normalized snapshots, compare runs, change production state, or emit alerts,
 events, onboarding records, or recon work.

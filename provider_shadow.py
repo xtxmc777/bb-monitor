@@ -31,7 +31,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent
 REGISTRY_PATH = REPOSITORY_ROOT / "provider_shadow_sources.json"
 
 TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
-TOOLKIT_HEAD = "1040a949fe908483811f967bd7eab928bae6e7b3"
+TOOLKIT_HEAD = "8692e9abf02762b2c809460b21dc397402381625"
 NORMALIZER_RELATIVE = Path(
     "program-intelligence/bin/bb-provider-normalize"
 )
@@ -41,7 +41,7 @@ CURL = Path("/usr/bin/curl")
 GIT = Path("/usr/bin/git")
 MINIMUM_CURL_VERSION = (8, 4, 0)
 
-# Source of truth: bb-toolkit 1040a94, bbprogram/provider_base.py.
+# Source of truth: bb-toolkit 8692e9a, bbprogram/provider_base.py.
 MAX_RAW_BYTES = 64 * 1024 * 1024
 MAX_NORMALIZER_STDOUT_BYTES = 256 * 1024 * 1024
 MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
