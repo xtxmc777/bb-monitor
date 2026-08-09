@@ -784,13 +784,12 @@ class ReservedNamespaceTests(PlannerTestCase):
         for name in ("gc", "pins", "refs"):
             (self.root / "v1" / name).mkdir(mode=0o700)
         plan = self.plan()
-        self.assertEqual(
-            plan["contract"]["reserved_namespaces_present"], ["gc", "refs"]
-        )
+        self.assertEqual(plan["contract"]["reserved_namespaces_present"], ["refs"])
         self.assertEqual(plan["totals"]["pin_count"], 0)
+        self.assertIs(plan["contract"]["gc_state_present"], False)
 
     def test_populated_reserved_namespace_fails_closed(self):
-        for name in ("gc", "refs"):
+        for name in ("refs",):
             with self.subTest(namespace=name):
                 with tempfile.TemporaryDirectory(prefix="bb-gc-reserved.") as parent:
                     root = Path(parent) / "store"
@@ -800,6 +799,76 @@ class ReservedNamespaceTests(PlannerTestCase):
                     write_exact(directory / "occupied.json", b"{}")
                     with self.assertRaises(gc.ObservationGCError):
                         gc.plan_store(root, toolkit=self.toolkit)
+
+    def test_gc_state_is_read_validated_and_never_written_by_the_planner(self):
+        store = self.new_store()
+        self.put(store, build_result(), "run-a")
+        state = self.root / "v1" / "gc"
+        state.mkdir(mode=0o700)
+        document = {
+            "orphan_state_schema_version": 1,
+            "unreferenced_object_keys": [
+                f"provider_normalization_result_v1/{'a' * 64}"
+            ],
+        }
+        path = state / "orphan_seen_v1.json"
+        write_exact(path, _canonical_bytes(document))
+        before = tree_state(self.root)
+        plan = self.plan()
+        self.assertIs(plan["contract"]["gc_state_present"], True)
+        self.assertEqual(plan["contract"]["orphan_state_schema_version"], 1)
+        self.assertEqual(tree_state(self.root), before)
+
+    def test_malformed_or_unknown_gc_state_fails_closed(self):
+        store = self.new_store()
+        self.put(store, build_result(), "run-a")
+        state = self.root / "v1" / "gc"
+        state.mkdir(mode=0o700)
+        path = state / "orphan_seen_v1.json"
+        good = {
+            "orphan_state_schema_version": 1,
+            "unreferenced_object_keys": [
+                f"normalized_source_snapshot_v1/{'b' * 64}",
+                f"provider_normalization_result_v1/{'a' * 64}",
+            ],
+        }
+        cases = {
+            "not-json": b"not-json",
+            "missing-field": _canonical_bytes({"orphan_state_schema_version": 1}),
+            "bad-version": _canonical_bytes(
+                {**good, "orphan_state_schema_version": 2}
+            ),
+            "unsorted": _canonical_bytes(
+                {
+                    **good,
+                    "unreferenced_object_keys": list(
+                        reversed(good["unreferenced_object_keys"])
+                    ),
+                }
+            ),
+            "unknown-kind": _canonical_bytes(
+                {**good, "unreferenced_object_keys": [f"other_kind/{'a' * 64}"]}
+            ),
+            "non-canonical": _canonical_bytes(good).replace(b'{"', b'{ "', 1),
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                write_exact(path, payload)
+                with self.assertRaises(gc.ObservationGCError):
+                    self.plan()
+        write_exact(path, _canonical_bytes(good))
+        self.assertIsNotNone(self.plan())
+
+        for name in ("notes.txt", "orphan_seen_v2.json"):
+            with self.subTest(entry=name):
+                intruder = state / name
+                write_exact(intruder, b"{}")
+                with self.assertRaises(gc.ObservationGCError):
+                    self.plan()
+                intruder.unlink()
+        path.chmod(0o640)
+        with self.assertRaises(gc.ObservationGCError):
+            self.plan()
 
     def test_unknown_namespace_entry_fails_closed(self):
         for maker in ("directory", "file"):

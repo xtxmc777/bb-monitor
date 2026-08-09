@@ -48,10 +48,11 @@ measured against the newest ``fetched_at`` of each source rather than against
 Safety pins (``v1/pins``) are active roots: a valid pin protects its receipt,
 and the receipt in turn keeps its object marked.  A malformed pin, or a pin
 whose target receipt is absent, aborts the whole plan -- a pin is never quietly
-ignored.  Reserved and not implemented here: collector epoch state (``v1/gc``)
-and accepted references (``v1/refs``).  Those namespaces must be absent or
-empty; anything else in them, or any unknown entry under ``v1``, aborts the
-scan rather than being classified.
+ignored.  ``v1/gc`` holds the collector's durable orphan state, which this
+module reads and validates but never writes -- only the object sweeper writes
+it.  Reserved and not implemented here: accepted references (``v1/refs``),
+which must be absent or empty.  Anything unrecognised in either namespace, or
+any unknown entry under ``v1``, aborts the scan rather than being classified.
 
 Unresolved invariant recorded for slice 2A-2b.6c.6: because concurrent puts for
 different sources will hold the shared GC lock simultaneously, a naive
@@ -104,11 +105,24 @@ ADVISORY_AGE_DAYS = 7
 MAX_SCAN_ENTRIES = 1000000
 
 V1_REQUIRED_ENTRIES = frozenset({"locks", "objects", "sources"})
-V1_RESERVED_EMPTY_ENTRIES = frozenset({"gc", "refs"})
+V1_RESERVED_EMPTY_ENTRIES = frozenset({"refs"})
 V1_PIN_ENTRY = "pins"
+V1_GC_ENTRY = "gc"
 V1_KNOWN_ENTRIES = (
-    V1_REQUIRED_ENTRIES | V1_RESERVED_EMPTY_ENTRIES | {V1_PIN_ENTRY}
+    V1_REQUIRED_ENTRIES
+    | V1_RESERVED_EMPTY_ENTRIES
+    | {V1_PIN_ENTRY, V1_GC_ENTRY}
 )
+
+# The collector's own durable state.  This planner reads and validates it; only
+# the object sweeper writes it.
+ORPHAN_STATE_NAME = "orphan_seen_v1.json"
+ORPHAN_STATE_SCHEMA_VERSION = 1
+ORPHAN_STATE_FIELDS = frozenset(
+    {"orphan_state_schema_version", "unreferenced_object_keys"}
+)
+MAX_ORPHAN_STATE_KEYS = 65536
+MAX_ORPHAN_STATE_BYTES = 8 * 1024 * 1024
 
 _JSON_NAME_RE = re.compile(r"^([0-9a-f]{64})\.json$")
 _SHA256_NAME_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -118,8 +132,9 @@ _LOCK_NAME_RE = re.compile(r"^(?:[0-9a-f]{64}|gc)\.lock$")
 # Left behind only by a hard-killed writer.  Counted, never classified as
 # corruption, never removed here.
 _TEMPORARY_NAME_RE = re.compile(
-    r"^\.(object|receipt|pin)\.tmp-[0-9]{1,10}-[0-9a-f]{32}$"
+    r"^\.(object|receipt|pin|gc)\.tmp-[0-9]{1,10}-[0-9a-f]{32}$"
 )
+_OBJECT_KEY_RE = re.compile(r"^([a-z0-9_]{1,64})/([0-9a-f]{64})$")
 
 DECISION_HOLD = "HOLD"
 
@@ -428,6 +443,87 @@ def _exclusive_gc_lock(v1_fd):
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+def validate_orphan_state(document):
+    """Strictly validate the collector's durable orphan state.  Pure: no I/O.
+
+    The state is only a safety hint -- an object may be deleted only if it was
+    already unreferenced in the previous sweep *and* is unreferenced in the
+    current authoritative plan.  The reference graph remains the source of
+    truth, so a key here that no longer exists is not corruption.
+    """
+
+    if not isinstance(document, dict):
+        raise ObservationGCError("GC orphan state must be an object")
+    if set(document) != set(ORPHAN_STATE_FIELDS):
+        raise ObservationGCError("GC orphan state fields do not match schema")
+    version = document["orphan_state_schema_version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != ORPHAN_STATE_SCHEMA_VERSION
+    ):
+        raise ObservationGCError("GC orphan state version is invalid")
+    keys = document["unreferenced_object_keys"]
+    if not isinstance(keys, list) or len(keys) > MAX_ORPHAN_STATE_KEYS:
+        raise ObservationGCError("GC orphan state key list is invalid")
+    previous = None
+    for key in keys:
+        if not isinstance(key, str):
+            raise ObservationGCError("GC orphan state key is not text")
+        match = _OBJECT_KEY_RE.fullmatch(key)
+        if match is None or match.group(1) not in _store.OBJECT_KINDS:
+            raise ObservationGCError("GC orphan state key is unsupported")
+        if previous is not None and key <= previous:
+            raise ObservationGCError("GC orphan state keys are not sorted")
+        previous = key
+    return document
+
+
+def read_orphan_state(v1_fd, *, toolkit, budget=None):
+    """Return ``(present, keys)`` for the durable orphan state.
+
+    Absent or empty ``v1/gc`` is normal.  Anything unrecognised in it, or a
+    state document that does not validate, aborts rather than being ignored.
+    """
+
+    budget = _ScanBudget() if budget is None else budget
+    try:
+        gc_fd = os.open(V1_GC_ENTRY, _DIR_FLAGS, dir_fd=v1_fd)
+    except FileNotFoundError:
+        return False, ()
+    except OSError as exc:
+        raise ObservationGCError("GC state namespace is unsafe") from exc
+    try:
+        _store._validate_directory_stat(
+            os.fstat(gc_fd), label="GC state namespace"
+        )
+        document = None
+        for name in _listing(gc_fd, budget):
+            if _TEMPORARY_NAME_RE.fullmatch(name):
+                budget.note_temporary()
+                continue
+            if name != ORPHAN_STATE_NAME:
+                raise ObservationGCError("GC state namespace holds unknown entries")
+            payload = _read_bounded_file(
+                gc_fd,
+                name,
+                maximum=MAX_ORPHAN_STATE_BYTES,
+                label="GC orphan state",
+            )
+            try:
+                text = payload.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ObservationGCError("GC orphan state is not UTF-8") from exc
+            document = validate_orphan_state(toolkit.loads(text))
+            if _store._canonical_bytes(document) != payload:
+                raise ObservationGCError("GC orphan state is not canonical")
+    finally:
+        os.close(gc_fd)
+    if document is None:
+        return False, ()
+    return True, tuple(document["unreferenced_object_keys"])
 
 
 def _scan_pins(v1_fd, toolkit, budget):
@@ -787,6 +883,9 @@ def _plan_locked(v1_fd, *, retention_target, budget, toolkit):
         if _scan_reserved(v1_fd, name, budget)
     )
     _scan_locks(v1_fd, budget)
+    gc_state_present, _orphan_keys = read_orphan_state(
+        v1_fd, toolkit=toolkit, budget=budget
+    )
     # Pins, then receipts, then objects: the reverse of the order in
     # which they are created.  See the module docstring.
     pins = _scan_pins(v1_fd, toolkit, budget)
@@ -856,6 +955,8 @@ def _plan_locked(v1_fd, *, retention_target, budget, toolkit):
         },
         "contract": {
             "active_root_kinds": sorted(ACTIVE_ROOT_KINDS),
+            "gc_state_present": gc_state_present,
+            "orphan_state_schema_version": ORPHAN_STATE_SCHEMA_VERSION,
             "pin_schema_version": _pin.PIN_SCHEMA_VERSION,
             "receipt_schema_version": _store.RECEIPT_SCHEMA_VERSION,
             "reserved_namespaces_present": reserved_present,
@@ -946,7 +1047,12 @@ def main(argv=None):
 __all__ = [
     "ACTIVE_ROOT_KINDS",
     "ADVISORY_AGE_DAYS",
+    "MAX_ORPHAN_STATE_BYTES",
+    "MAX_ORPHAN_STATE_KEYS",
     "MAX_SCAN_ENTRIES",
+    "ORPHAN_STATE_FIELDS",
+    "ORPHAN_STATE_NAME",
+    "ORPHAN_STATE_SCHEMA_VERSION",
     "ObservationGCBusyError",
     "ObservationGCError",
     "PLAN_CONSISTENCY_ADVISORY",
@@ -954,9 +1060,12 @@ __all__ = [
     "PLAN_SCHEMA_VERSION",
     "RETENTION_TARGET_RECEIPTS_PER_SOURCE",
     "ROOT_KINDS",
+    "V1_GC_ENTRY",
     "locked_plan",
     "plan_bytes",
     "plan_store",
+    "read_orphan_state",
+    "validate_orphan_state",
 ]
 
 
