@@ -470,7 +470,7 @@ class ToolkitPinTests(unittest.TestCase):
     def test_real_pin_is_exact_and_clean(self):
         self.assertEqual(
             shadow.TOOLKIT_HEAD,
-            "89fc2e832bff85d178bb89694f60055d3e8b443f",
+            "57df06204d528da849944b5039a96c34480c0c04",
         )
         normalizer = shadow.verify_toolkit_pin()
         self.assertEqual(

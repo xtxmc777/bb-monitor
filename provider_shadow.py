@@ -31,7 +31,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent
 REGISTRY_PATH = REPOSITORY_ROOT / "provider_shadow_sources.json"
 
 TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
-TOOLKIT_HEAD = "89fc2e832bff85d178bb89694f60055d3e8b443f"
+TOOLKIT_HEAD = "57df06204d528da849944b5039a96c34480c0c04"
 SNAPSHOT_NORMALIZER_RELATIVE = Path(
     "program-intelligence/bin/bb-provider-normalize"
 )
