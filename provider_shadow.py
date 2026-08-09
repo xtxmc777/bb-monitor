@@ -21,7 +21,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -42,6 +42,9 @@ RESULT_VALIDATOR_RELATIVE = Path(
     "program-intelligence/bbprogram/normalization_result.py"
 )
 RESULT_RECEIPT_HELPER = REPOSITORY_ROOT / "provider_shadow_result_receipt.py"
+STORE_OBSERVATION_HELPER = (
+    REPOSITORY_ROOT / "provider_shadow_store_observation.py"
+)
 
 CONTRACT_SNAPSHOT_V1 = "normalized_source_snapshot_v1"
 CONTRACT_RESULT_V1 = "provider_normalization_result_v1"
@@ -55,17 +58,19 @@ CURL = Path("/usr/bin/curl")
 GIT = Path("/usr/bin/git")
 MINIMUM_CURL_VERSION = (8, 4, 0)
 
-# Source of truth: bb-toolkit 89fc2e8, bbprogram/provider_base.py.
+# Source of truth: bb-toolkit 57df062, bbprogram/provider_base.py.
 MAX_RAW_BYTES = 64 * 1024 * 1024
 MAX_NORMALIZER_STDOUT_BYTES = 256 * 1024 * 1024
 MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
 MAX_RESULT_RECEIPT_STDOUT_BYTES = 64 * 1024
+MAX_STORE_ACK_STDOUT_BYTES = 64 * 1024
 MAX_CURL_STDOUT_BYTES = 32
 MAX_CURL_STDERR_BYTES = 64 * 1024
 
 CONNECT_TIMEOUT_SECONDS = 10
 TOTAL_TIMEOUT_SECONDS = 60
 NORMALIZER_TIMEOUT_SECONDS = 120
+STORE_HELPER_TIMEOUT_SECONDS = 120
 POLL_INTERVAL_SECONDS = 0.02
 
 DIR_MODE = 0o700
@@ -240,6 +245,30 @@ ASSET_TYPES = (
 SCOPE_STATUSES = ("in_scope", "out_of_scope")
 TRUST_CLASS = "untrusted_upstream"
 NORMALIZER_VERSION = "bb-provider-normalize-v2"
+STORE_ACK_SCHEMA_VERSION = 1
+STORE_RECEIPT_SCHEMA_VERSION = 1
+PERSISTENCE_PREPARED = "PREPARED"
+PERSISTENCE_PERSISTED = "PERSISTED"
+STORE_OBJECT_KIND_BY_CONTRACT = {
+    CONTRACT_RESULT_V1: CONTRACT_RESULT_V1,
+    CONTRACT_SNAPSHOT_V1: CONTRACT_SNAPSHOT_V1,
+}
+STORE_PREPARE_ACK_FIELDS = frozenset(
+    {"ack_schema_version", "persistence_status"}
+)
+STORE_PUT_ACK_FIELDS = frozenset(
+    {
+        "ack_schema_version",
+        "completeness",
+        "decision_status",
+        "normalization_status",
+        "object_kind",
+        "persistence_status",
+        "receipt_id",
+        "semantic_sha256",
+        "source_key",
+    }
+)
 RESULT_ACCOUNTING_FIELDS = (
     "candidate_program_count",
     "candidate_scope_observation_count",
@@ -362,6 +391,10 @@ class ToolkitError(ShadowError):
         self.reason_code = reason_code
 
 
+class PersistenceError(ShadowError):
+    """A validated observation could not be durably persisted."""
+
+
 @dataclass(frozen=True)
 class Source:
     provider: str
@@ -416,6 +449,7 @@ class NormalizationOutcome:
     summary: dict | None = None
     reject_code: str | None = None
     reject_subreason: str | None = None
+    validated_output_path: Path | None = field(default=None, repr=False)
 
 
 def _reject_constant(name: str):
@@ -860,6 +894,192 @@ def _read_bounded(path: Path, limit: int) -> bytes:
     if len(data) > limit:
         raise ShadowError("bounded file exceeded its limit")
     return data
+
+
+def _verify_store_helper() -> Path:
+    try:
+        status = STORE_OBSERVATION_HELPER.lstat()
+    except OSError as exc:
+        raise PersistenceError("observation store helper is unavailable") from exc
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise PersistenceError("observation store helper is not regular")
+    resolved = STORE_OBSERVATION_HELPER.resolve()
+    if resolved.parent != REPOSITORY_ROOT.resolve():
+        raise PersistenceError("observation store helper escaped repository")
+    return resolved
+
+
+def _expected_store_receipt_id(source_key: str, run_id: str) -> str:
+    payload = _canonical_json(
+        {
+            "receipt_schema_version": STORE_RECEIPT_SCHEMA_VERSION,
+            "run_id": run_id,
+            "source_key": source_key,
+        },
+        indent=None,
+        newline=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _run_store_helper(
+    *,
+    argv: list[str],
+    spool: Path,
+    process_runner=run_bounded_process,
+) -> dict:
+    stdout_path = spool / "store-helper-stdout.json"
+    stderr_path = spool / "store-helper-stderr.txt"
+    outcome = process_runner(
+        argv=[str(PYTHON), "-I", "-B", str(_verify_store_helper()), *argv],
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+        timeout_seconds=STORE_HELPER_TIMEOUT_SECONDS,
+        stdout_limit=MAX_STORE_ACK_STDOUT_BYTES,
+        stderr_limit=MAX_NORMALIZER_STDERR_BYTES,
+        environment=_minimal_environment(python=True),
+        cwd=spool,
+    )
+    if (
+        outcome.returncode != 0
+        or outcome.timed_out
+        or outcome.stdout_too_large
+        or outcome.stderr_too_large
+        or outcome.spawn_failed
+    ):
+        raise PersistenceError("provider observation persistence failed")
+    try:
+        stderr = _read_bounded(
+            stderr_path, MAX_NORMALIZER_STDERR_BYTES
+        ).decode("utf-8")
+        stdout = _read_bounded(
+            stdout_path, MAX_STORE_ACK_STDOUT_BYTES
+        ).decode("utf-8")
+        if stderr:
+            raise PersistenceError("observation store helper wrote stderr")
+        ack = _strict_json(stdout, label="observation store ACK")
+    except (OSError, UnicodeError, ShadowError) as exc:
+        raise PersistenceError("observation store ACK is invalid") from exc
+    if not isinstance(ack, dict):
+        raise PersistenceError("observation store ACK is not an object")
+    return ack
+
+
+def prepare_observation_store(
+    store_root: Path,
+    *,
+    temp_parent: Path | None = None,
+    process_runner=run_bounded_process,
+) -> None:
+    temporary = Path(
+        tempfile.mkdtemp(
+            prefix="bb-provider-store-prepare-",
+            dir=str(temp_parent) if temp_parent is not None else None,
+        )
+    )
+    try:
+        temporary.chmod(DIR_MODE)
+        _assert_disjoint(temporary)
+        if _paths_overlap(temporary, Path(store_root)):
+            raise PersistenceError("store root overlaps helper temp")
+        ack = _run_store_helper(
+            argv=["prepare", "--store-root", str(store_root)],
+            spool=temporary,
+            process_runner=process_runner,
+        )
+        if set(ack) != STORE_PREPARE_ACK_FIELDS:
+            raise PersistenceError("observation store prepare ACK changed")
+        if (
+            ack["ack_schema_version"] != STORE_ACK_SCHEMA_VERSION
+            or ack["persistence_status"] != PERSISTENCE_PREPARED
+        ):
+            raise PersistenceError("observation store prepare ACK mismatch")
+    finally:
+        _cleanup_private_temp(temporary, strict=True)
+
+
+def persist_candidate_observation(
+    source: Source,
+    normalized: NormalizationOutcome,
+    *,
+    store_root: Path,
+    run_id: str,
+    raw_byte_count: int,
+    spool: Path,
+    process_runner=run_bounded_process,
+) -> dict:
+    output_path = normalized.validated_output_path
+    if output_path is None:
+        raise PersistenceError("candidate has no validated output path")
+    try:
+        status = output_path.lstat()
+        resolved = output_path.resolve()
+    except OSError as exc:
+        raise PersistenceError("candidate output is unavailable") from exc
+    if (
+        stat.S_ISLNK(status.st_mode)
+        or not stat.S_ISREG(status.st_mode)
+        or resolved.parent != spool.resolve()
+    ):
+        raise PersistenceError("candidate output path is unsafe")
+    if normalized.summary is None:
+        raise PersistenceError("candidate summary is unavailable")
+
+    expected_complete = normalized.normalization_status == NORMALIZATION_COMPLETE
+    expected_decision = (
+        DECISION_NOT_EVALUATED if expected_complete else DECISION_HOLD
+    )
+    expected_kind = STORE_OBJECT_KIND_BY_CONTRACT.get(
+        source.normalization_contract
+    )
+    if expected_kind is None:
+        raise PersistenceError("candidate object kind is unsupported")
+    ack = _run_store_helper(
+        argv=[
+            "put",
+            "--store-root",
+            str(store_root),
+            "--run-id",
+            run_id,
+            "--toolkit-head",
+            TOOLKIT_HEAD,
+            "--raw-byte-count",
+            str(raw_byte_count),
+            "--expected-object-kind",
+            expected_kind,
+            "--expected-provider",
+            source.provider,
+            "--expected-source-id",
+            source.source_id,
+            "--expected-partition",
+            source.partition,
+            str(output_path),
+        ],
+        spool=spool,
+        process_runner=process_runner,
+    )
+    if set(ack) != STORE_PUT_ACK_FIELDS:
+        raise PersistenceError("observation store put ACK changed")
+    for field_name in ("receipt_id", "semantic_sha256", "source_key"):
+        if (
+            not isinstance(ack[field_name], str)
+            or not SHA256_RE.fullmatch(ack[field_name])
+        ):
+            raise PersistenceError("observation store put ACK has invalid SHA")
+    expected_receipt = _expected_store_receipt_id(source.source_key, run_id)
+    expected = {
+        "ack_schema_version": STORE_ACK_SCHEMA_VERSION,
+        "completeness": normalized.summary["completeness"],
+        "decision_status": expected_decision,
+        "normalization_status": normalized.normalization_status,
+        "object_kind": expected_kind,
+        "persistence_status": PERSISTENCE_PERSISTED,
+        "receipt_id": expected_receipt,
+        "source_key": source.source_key,
+    }
+    if any(ack[field_name] != value for field_name, value in expected.items()):
+        raise PersistenceError("observation store put ACK mismatch")
+    return ack
 
 
 def fetch_source(
@@ -1525,11 +1745,13 @@ def normalize_body(
             NORMALIZATION_COMPLETE,
             "complete_candidate_validation_only",
             summary,
+            validated_output_path=stdout_path,
         )
     return NormalizationOutcome(
         NORMALIZATION_INCOMPLETE,
         "incomplete_candidate_hold",
         summary,
+        validated_output_path=stdout_path,
     )
 
 
@@ -1733,6 +1955,18 @@ def validate_receipt(receipt: dict, *, source: Source) -> None:
         raise ShadowError("non-candidate received a decision")
 
 
+def _cleanup_private_temp(path: Path, *, strict: bool) -> None:
+    if not strict:
+        shutil.rmtree(path, ignore_errors=True)
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        raise PersistenceError("sensitive temp cleanup failed") from exc
+    if path.exists() or path.is_symlink():
+        raise PersistenceError("sensitive temp cleanup failed")
+
+
 def process_source(
     source: Source,
     *,
@@ -1740,7 +1974,16 @@ def process_source(
     normalizer=normalize_body,
     max_raw_bytes: int = MAX_RAW_BYTES,
     temp_parent: Path | None = None,
+    observation_store_root: Path | None = None,
+    run_id: str | None = None,
+    persistence_runner=run_bounded_process,
+    persister=persist_candidate_observation,
 ) -> dict:
+    store_enabled = observation_store_root is not None
+    if store_enabled and (
+        not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id)
+    ):
+        raise PersistenceError("store-enabled source has invalid run id")
     started = time.monotonic()
     temporary = Path(
         tempfile.mkdtemp(
@@ -1751,8 +1994,12 @@ def process_source(
     try:
         temporary.chmod(DIR_MODE)
         _assert_disjoint(temporary)
+        if store_enabled and _paths_overlap(
+            temporary, Path(observation_store_root)
+        ):
+            raise PersistenceError("store root overlaps sensitive temp")
     except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
+        _cleanup_private_temp(temporary, strict=store_enabled)
         raise
     receipt = _receipt_base(source)
     try:
@@ -1799,16 +2046,37 @@ def process_source(
             receipt.update(normalized.summary)
         if normalized.normalization_status == NORMALIZATION_INCOMPLETE:
             receipt["decision_status"] = DECISION_HOLD
+        if normalized.normalization_status in {
+            NORMALIZATION_COMPLETE,
+            NORMALIZATION_INCOMPLETE,
+        } and store_enabled:
+            persister(
+                source,
+                normalized,
+                store_root=Path(observation_store_root),
+                run_id=run_id,
+                raw_byte_count=fetch.byte_count,
+                spool=temporary,
+                process_runner=persistence_runner,
+            )
         return receipt
     finally:
         receipt["duration_seconds"] = round(
             time.monotonic() - started, 6
         )
-        shutil.rmtree(temporary, ignore_errors=True)
+        _cleanup_private_temp(temporary, strict=store_enabled)
 
 
 def _path_is_within(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    first_resolved = Path(first).resolve(strict=False)
+    second_resolved = Path(second).resolve(strict=False)
+    return _path_is_within(first_resolved, second_resolved) or _path_is_within(
+        second_resolved, first_resolved
+    )
 
 
 def _assert_disjoint(path: Path) -> None:
@@ -1888,11 +2156,31 @@ def run_shadow(
     normalizer=normalize_body,
     max_raw_bytes: int = MAX_RAW_BYTES,
     temp_parent: Path | None = None,
+    observation_store_root: Path | None = None,
+    persistence_runner=run_bounded_process,
+    store_preparer=prepare_observation_store,
+    persister=persist_candidate_observation,
 ) -> Path:
     if not RUN_ID_RE.fullmatch(run_id):
         raise ShadowError("run id has an unsupported shape")
-    verify_curl_capability()
-    root = prepare_evidence_root(evidence_root)
+    if observation_store_root is None:
+        # Preserve the pre-store order and behavior exactly when persistence
+        # is not explicitly requested.
+        verify_curl_capability()
+        root = prepare_evidence_root(evidence_root)
+    else:
+        observation_store_root = Path(observation_store_root)
+        if _paths_overlap(Path(evidence_root), observation_store_root):
+            raise PersistenceError("store root overlaps evidence root")
+        root = prepare_evidence_root(evidence_root)
+        store_preparer(
+            observation_store_root,
+            temp_parent=temp_parent,
+            process_runner=persistence_runner,
+        )
+        # Store validation and preparation must finish before even curl's
+        # offline capability check, and therefore before the first request.
+        verify_curl_capability()
     reviewed = load_registry()
     selected = reviewed if sources is None else tuple(sources)
     if (
@@ -1919,6 +2207,10 @@ def run_shadow(
                 normalizer=normalizer,
                 max_raw_bytes=max_raw_bytes,
                 temp_parent=temp_parent,
+                observation_store_root=observation_store_root,
+                run_id=run_id,
+                persistence_runner=persistence_runner,
+                persister=persister,
             )
             validate_receipt(receipt, source=source)
             directory = source_root / source.source_key
@@ -2102,6 +2394,14 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="new run-scoped evidence directory name",
     )
+    parser.add_argument(
+        "--observation-store-root",
+        type=Path,
+        help=(
+            "optional absolute private local observation store root; "
+            "no default or environment fallback"
+        ),
+    )
     return parser
 
 
@@ -2116,6 +2416,7 @@ def main(argv: list[str] | None = None) -> int:
             evidence_root=args.evidence_root,
             run_id=args.run_id,
             sources=sources,
+            observation_store_root=args.observation_store_root,
         )
         manifest = _strict_json(
             (destination / "run.json").read_text(encoding="utf-8"),
