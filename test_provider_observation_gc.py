@@ -27,6 +27,7 @@ if str(PI_ROOT) not in sys.path:
     sys.path.insert(0, str(PI_ROOT))
 
 import provider_observation_gc as gc  # noqa: E402
+import provider_observation_pin as pin  # noqa: E402
 from provider_observation_store import (  # noqa: E402
     FilesystemObservationStore,
     TOOLKIT_HEAD,
@@ -129,6 +130,19 @@ ALLOWED_STORE_ATTRIBUTES = frozenset(
 
 ALLOWED_STORE_CLASS_ATTRIBUTES = frozenset(
     {"_open_regular", "_validate_receipt", "_validate_root_path"}
+)
+
+# The planner may only touch the pin contract and its pure validator, never a
+# pin function that writes.
+ALLOWED_PIN_ATTRIBUTES = frozenset(
+    {
+        "MAX_PINS",
+        "MAX_PIN_BYTES",
+        "ObservationPinError",
+        "PIN_NAME_RE",
+        "PIN_SCHEMA_VERSION",
+        "validate_pin_document",
+    }
 )
 
 
@@ -259,12 +273,15 @@ class ConstructionTests(PlannerTestCase):
     def test_store_module_surface_is_a_read_only_allowlist(self):
         attributes = set()
         class_attributes = set()
+        pin_attributes = set()
         for node in ast.walk(GC_SOURCE_TREE):
             if not isinstance(node, ast.Attribute):
                 continue
             value = node.value
             if isinstance(value, ast.Name) and value.id == "_store":
                 attributes.add(node.attr)
+            if isinstance(value, ast.Name) and value.id == "_pin":
+                pin_attributes.add(node.attr)
             if (
                 isinstance(value, ast.Attribute)
                 and value.attr == "FilesystemObservationStore"
@@ -274,8 +291,10 @@ class ConstructionTests(PlannerTestCase):
                 class_attributes.add(node.attr)
         self.assertTrue(attributes)
         self.assertTrue(class_attributes)
+        self.assertTrue(pin_attributes)
         self.assertLessEqual(attributes, ALLOWED_STORE_ATTRIBUTES)
         self.assertLessEqual(class_attributes, ALLOWED_STORE_CLASS_ATTRIBUTES)
+        self.assertLessEqual(pin_attributes, ALLOWED_PIN_ATTRIBUTES)
 
     def test_no_commit_mode_exists(self):
         parser = gc.build_parser()
@@ -327,8 +346,8 @@ class PlanShapeTests(PlannerTestCase):
         self.assertIs(plan["advisory_only"]["age_is_deletion_criterion"], False)
         self.assertIs(plan["advisory_only"]["pin_expiry_is_enforced"], False)
         self.assertIs(plan["advisory_only"]["wall_clock_used"], False)
-        self.assertEqual(plan["contract"]["active_root_kinds"], ["receipt"])
-        self.assertEqual(plan["contract"]["reserved_root_kinds"], ["accepted", "pin"])
+        self.assertEqual(plan["contract"]["active_root_kinds"], ["pin", "receipt"])
+        self.assertEqual(plan["contract"]["reserved_root_kinds"], ["accepted"])
 
     def test_single_receipt_and_object(self):
         store = self.new_store()
@@ -652,7 +671,7 @@ class ProtectionTests(PlannerTestCase):
         self.assertEqual(entry["candidate_receipt_ids"], [hold["receipt_id"]])
         self.assertNotEqual(hold["receipt_id"], newer_hold["receipt_id"])
 
-    def test_pin_and_accepted_protection_are_modelled_but_inactive(self):
+    def test_pin_root_is_active_and_accepted_stays_reserved(self):
         store = self.new_store()
         self.put(store, build_result(), "run-a")
         plan = self.plan()
@@ -660,7 +679,10 @@ class ProtectionTests(PlannerTestCase):
         self.assertEqual(entry["protected"]["pin_protected_receipt_ids"], [])
         self.assertEqual(entry["protected"]["accepted_protected_receipt_ids"], [])
         self.assertEqual(gc.ROOT_KINDS, ("receipt", "pin", "accepted"))
-        self.assertEqual(gc.ACTIVE_ROOT_KINDS, frozenset({"receipt"}))
+        self.assertEqual(gc.ACTIVE_ROOT_KINDS, frozenset({"receipt", "pin"}))
+        self.assertEqual(plan["contract"]["active_root_kinds"], ["pin", "receipt"])
+        self.assertEqual(plan["contract"]["reserved_root_kinds"], ["accepted"])
+        self.assertEqual(plan["contract"]["pin_schema_version"], 1)
 
 
 class ReservedNamespaceTests(PlannerTestCase):
@@ -670,11 +692,12 @@ class ReservedNamespaceTests(PlannerTestCase):
             (self.root / "v1" / name).mkdir(mode=0o700)
         plan = self.plan()
         self.assertEqual(
-            plan["contract"]["reserved_namespaces_present"], ["gc", "pins", "refs"]
+            plan["contract"]["reserved_namespaces_present"], ["gc", "refs"]
         )
+        self.assertEqual(plan["totals"]["pin_count"], 0)
 
     def test_populated_reserved_namespace_fails_closed(self):
-        for name in ("gc", "pins", "refs"):
+        for name in ("gc", "refs"):
             with self.subTest(namespace=name):
                 with tempfile.TemporaryDirectory(prefix="bb-gc-reserved.") as parent:
                     root = Path(parent) / "store"
@@ -1118,6 +1141,193 @@ class CapacityObservationTests(PlannerTestCase):
         self.assertEqual(plan["objects"]["size_min"], ordered[0])
         self.assertEqual(plan["objects"]["size_max"], ordered[-1])
         self.assertEqual(plan["totals"]["object_byte_total"], sum(ordered))
+
+
+class PinIntegrationTests(PlannerTestCase):
+    def pin_path(self, pin_id):
+        return self.root / "v1" / "pins" / f"{pin_id}.json"
+
+    def make_pin(self, receipt, *, owner="ops", reason="keep for triage"):
+        return pin.create_pin(
+            self.root,
+            source_key=receipt["source_key"],
+            receipt_id=receipt["receipt_id"],
+            owner=owner,
+            reason=reason,
+        )
+
+    def two_receipts(self):
+        store = self.new_store()
+        older = self.put(store, build_result(fetched_at=FIRST_AT), "run-old")
+        newer = self.put(
+            store,
+            build_result(value="b.acme.example", fetched_at=moment_text(10)),
+            "run-new",
+        )
+        return older, newer
+
+    def test_pin_protects_old_receipt_and_keeps_its_object_referenced(self):
+        older, _newer = self.two_receipts()
+        baseline = self.plan(retention_target=1)
+        entry = self.source_entry(baseline, older["source_key"])
+        self.assertEqual(entry["candidate_receipt_ids"], [older["receipt_id"]])
+
+        document = self.make_pin(older)
+        plan = self.plan(retention_target=1)
+        entry = self.source_entry(plan, older["source_key"])
+        self.assertEqual(entry["candidate_receipt_ids"], [])
+        self.assertEqual(
+            entry["protected"]["pin_protected_receipt_ids"], [older["receipt_id"]]
+        )
+        self.assertIn(
+            older["receipt_id"],
+            entry["protected"]["protected_beyond_window_receipt_ids"],
+        )
+        self.assertEqual(entry["retained_receipt_count"], 2)
+        self.assertEqual(entry["protected_overflow_count"], 1)
+        self.assertIs(entry["retention_target_satisfied"], False)
+        self.assertEqual(plan["totals"]["pin_count"], 1)
+        self.assertEqual(plan["totals"]["pin_protected_receipt_count"], 1)
+        self.assertIs(plan["totals"]["pin_count_exceeds_bound"], False)
+        # The pinned receipt keeps its own object marked.
+        self.assertEqual(plan["totals"]["object_count"], 2)
+        self.assertEqual(plan["totals"]["referenced_object_count"], 2)
+        self.assertEqual(plan["totals"]["unreferenced_object_count"], 0)
+        self.assertTrue(self.pin_path(document["pin_id"]).is_file())
+
+    def test_two_independent_pins_on_one_receipt(self):
+        older, _newer = self.two_receipts()
+        first = self.make_pin(older, owner="ops")
+        second = self.make_pin(older, owner="triage")
+        self.assertNotEqual(first["pin_id"], second["pin_id"])
+        plan = self.plan(retention_target=1)
+        entry = self.source_entry(plan, older["source_key"])
+        self.assertEqual(plan["totals"]["pin_count"], 2)
+        self.assertEqual(
+            entry["protected"]["pin_protected_receipt_ids"], [older["receipt_id"]]
+        )
+        self.assertEqual(plan["totals"]["pin_protected_receipt_count"], 1)
+
+    def test_malformed_pin_fails_the_plan_closed(self):
+        older, _newer = self.two_receipts()
+        document = self.make_pin(older)
+        path = self.pin_path(document["pin_id"])
+        good = _canonical_bytes(document)
+
+        broken = copy.deepcopy(document)
+        del broken["reason"]
+        tampered = copy.deepcopy(document)
+        tampered["reason"] = "tampered without a new identity"
+        cases = {
+            "not-json": b"not-json",
+            "missing-field": _canonical_bytes(broken),
+            "identity-mismatch": _canonical_bytes(tampered),
+            "non-canonical": good.replace(b'{"', b'{ "', 1),
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                write_exact(path, payload)
+                with self.assertRaises(gc.ObservationGCError):
+                    self.plan()
+        write_exact(path, good)
+        self.assertIsNotNone(self.plan())
+
+    def test_pin_filename_and_target_failures_abort(self):
+        older, _newer = self.two_receipts()
+        document = self.make_pin(older)
+        path = self.pin_path(document["pin_id"])
+
+        with self.subTest(case="filename-mismatch"):
+            foreign = path.parent / f"{'a' * 64}.json"
+            write_exact(foreign, _canonical_bytes(document))
+            with self.assertRaises(gc.ObservationGCError):
+                self.plan()
+            foreign.unlink()
+
+        with self.subTest(case="unknown-filename"):
+            unknown = path.parent / "notes.txt"
+            write_exact(unknown, b"{}")
+            with self.assertRaises(gc.ObservationGCError):
+                self.plan()
+            unknown.unlink()
+
+        with self.subTest(case="missing-receipt"):
+            receipt_path(self.root, older).unlink()
+            with self.assertRaises(gc.ObservationGCError):
+                self.plan()
+
+    def test_pin_symlink_and_wrong_mode_abort(self):
+        older, _newer = self.two_receipts()
+        document = self.make_pin(older)
+        path = self.pin_path(document["pin_id"])
+        payload = path.read_bytes()
+
+        with self.subTest(case="mode"):
+            path.chmod(0o640)
+            with self.assertRaises(gc.ObservationGCError):
+                self.plan()
+            path.chmod(0o600)
+
+        with self.subTest(case="symlink"):
+            path.unlink()
+            path.symlink_to("/dev/null")
+            with self.assertRaises(gc.ObservationGCError):
+                self.plan()
+            path.unlink()
+            write_exact(path, payload)
+
+        with self.subTest(case="directory-mode"):
+            path.parent.chmod(0o750)
+            with self.assertRaises(gc.ObservationGCError):
+                self.plan()
+            path.parent.chmod(0o700)
+
+    def test_pin_count_above_the_bound_is_reported_not_fatal(self):
+        older, _newer = self.two_receipts()
+        pins = self.root / "v1" / "pins"
+        pins.mkdir(mode=0o700)
+        for index in range(pin.MAX_PINS + 1):
+            document = pin.build_pin(
+                source_key=older["source_key"],
+                receipt_id=older["receipt_id"],
+                owner="ops",
+                reason=f"bulk-{index}",
+            )
+            write_exact(
+                pins / f"{document['pin_id']}.json", _canonical_bytes(document)
+            )
+        plan = self.plan(retention_target=1)
+        self.assertEqual(plan["totals"]["pin_count"], pin.MAX_PINS + 1)
+        self.assertIs(plan["totals"]["pin_count_exceeds_bound"], True)
+        self.assertEqual(plan["bounds"]["max_pins"], pin.MAX_PINS)
+        entry = self.source_entry(plan, older["source_key"])
+        self.assertEqual(entry["candidate_receipt_ids"], [])
+
+    def test_stale_temporary_entries_are_reported_and_left_alone(self):
+        older, _newer = self.two_receipts()
+        self.make_pin(older)
+        suffix = f"-{os.getpid()}-{'0' * 32}"
+        stale = [
+            receipt_path(self.root, older).parent / f".receipt.tmp{suffix}",
+            object_path(self.root, artifact_for(build_result())).parent
+            / f".object.tmp{suffix}",
+            self.root / "v1" / "pins" / f".pin.tmp{suffix}",
+        ]
+        for path in stale:
+            write_exact(path, b"partial")
+        before = tree_state(self.root)
+
+        plan = self.plan()
+        self.assertEqual(plan["totals"]["stale_temporary_entry_count"], 3)
+        self.assertEqual(tree_state(self.root), before)
+        for path in stale:
+            self.assertTrue(path.is_file())
+
+        with self.subTest(case="near-miss-name-still-aborts"):
+            impostor = self.root / "v1" / "pins" / ".pin.tmp-notapid-0000"
+            write_exact(impostor, b"{}")
+            with self.assertRaises(gc.ObservationGCError):
+                self.plan()
 
 
 if __name__ == "__main__":

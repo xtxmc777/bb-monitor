@@ -17,11 +17,17 @@ is harmless — but an ADVISORY plan is *not* a basis for manual deletion.  Only
 slice 2A-2b.6c.3, which makes ``put_observation`` take the shared lock and the
 collector take the exclusive one, can raise a plan to ``AUTHORITATIVE``.
 
-The scan order is receipts first, objects second.  That order matters: objects
-are published before receipts and are never deleted today, so a receipt seen in
-the first pass always has its object present in the second.  A receipt without
-its object is therefore genuine corruption rather than a concurrency artefact,
-and is reported by failing closed.
+The scan order is pins, then receipts, then objects -- the reverse of the order
+in which those entries are created.  A pin is only published after its receipt,
+and a receipt only after its object, and none of the three is ever deleted
+today.  Scanning in reverse creation order therefore guarantees that whatever
+an earlier pass observed still has its target visible to a later pass, so a pin
+without its receipt, or a receipt without its object, is genuine corruption
+rather than a concurrency artefact, and is reported by failing closed.
+
+Temporary files left behind by a hard-killed writer are recognised by their
+exact name shape and counted, not mistaken for corruption and never removed.
+Any other unknown name still aborts the scan.
 
 Retention target.  Retention is driven by a receipt *count* per source, and
 that count is a **target, not a strict maximum**.  Protected roots and
@@ -36,10 +42,13 @@ no system clock at all, and the seven-day figure is advisory reporting only,
 measured against the newest ``fetched_at`` of each source rather than against
 ``now()``.  Ambiguous ordering fails toward retention.
 
-Reserved, not implemented here: retention pins (``v1/pins``), collector epoch
-state (``v1/gc``) and accepted references (``v1/refs``).  Those namespaces must
-be absent or empty; anything else in them, or any unknown entry under ``v1``,
-aborts the scan rather than being classified.
+Safety pins (``v1/pins``) are active roots: a valid pin protects its receipt,
+and the receipt in turn keeps its object marked.  A malformed pin, or a pin
+whose target receipt is absent, aborts the whole plan -- a pin is never quietly
+ignored.  Reserved and not implemented here: collector epoch state (``v1/gc``)
+and accepted references (``v1/refs``).  Those namespaces must be absent or
+empty; anything else in them, or any unknown entry under ``v1``, aborts the
+scan rather than being classified.
 
 Unresolved invariant recorded for slice 2A-2b.6c.6: because concurrent puts for
 different sources will hold the shared GC lock simultaneously, a naive
@@ -64,7 +73,6 @@ import types
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent
-STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
 TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
 PROGRAM_INTELLIGENCE_ROOT = TOOLKIT_ROOT / "program-intelligence"
 
@@ -78,11 +86,11 @@ PLAN_CONSISTENCIES = frozenset(
 )
 
 ROOT_KIND_RECEIPT = "receipt"
-# Reserved root kinds.  Neither is resolved in this slice.
 ROOT_KIND_PIN = "pin"
+# Reserved root kind.  Not resolved in this slice.
 ROOT_KIND_ACCEPTED = "accepted"
 ROOT_KINDS = (ROOT_KIND_RECEIPT, ROOT_KIND_PIN, ROOT_KIND_ACCEPTED)
-ACTIVE_ROOT_KINDS = frozenset({ROOT_KIND_RECEIPT})
+ACTIVE_ROOT_KINDS = frozenset({ROOT_KIND_RECEIPT, ROOT_KIND_PIN})
 
 # A retention target, not a hard maximum.  Protections and tie safety may
 # legitimately keep more than this; capacity bounds are slice 6c.6.
@@ -91,13 +99,22 @@ ADVISORY_AGE_DAYS = 7
 MAX_SCAN_ENTRIES = 1000000
 
 V1_REQUIRED_ENTRIES = frozenset({"locks", "objects", "sources"})
-V1_RESERVED_EMPTY_ENTRIES = frozenset({"gc", "pins", "refs"})
-V1_KNOWN_ENTRIES = V1_REQUIRED_ENTRIES | V1_RESERVED_EMPTY_ENTRIES
+V1_RESERVED_EMPTY_ENTRIES = frozenset({"gc", "refs"})
+V1_PIN_ENTRY = "pins"
+V1_KNOWN_ENTRIES = (
+    V1_REQUIRED_ENTRIES | V1_RESERVED_EMPTY_ENTRIES | {V1_PIN_ENTRY}
+)
 
 _JSON_NAME_RE = re.compile(r"^([0-9a-f]{64})\.json$")
 _SHA256_NAME_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHARD_NAME_RE = re.compile(r"^[0-9a-f]{2}$")
 _LOCK_NAME_RE = re.compile(r"^[0-9a-f]{64}\.lock$")
+# The store's own publication temporaries: ".<prefix>.tmp-<pid>-<32 hex>".
+# Left behind only by a hard-killed writer.  Counted, never classified as
+# corruption, never removed here.
+_TEMPORARY_NAME_RE = re.compile(
+    r"^\.(object|receipt|pin)\.tmp-[0-9]{1,10}-[0-9a-f]{32}$"
+)
 
 DECISION_HOLD = "HOLD"
 
@@ -106,26 +123,32 @@ class ObservationGCError(ValueError):
     """The store, its layout, or the toolkit boundary is not plannable."""
 
 
-def _load_store_module():
+def _load_repository_module(filename, module_name):
+    path = REPOSITORY_ROOT / filename
     try:
-        status = STORE_MODULE_PATH.lstat()
+        status = path.lstat()
     except OSError as exc:
-        raise ObservationGCError("store module is unavailable") from exc
+        raise ObservationGCError("repository module is unavailable") from exc
     if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
-        raise ObservationGCError("store module is not regular")
-    resolved = STORE_MODULE_PATH.resolve()
+        raise ObservationGCError("repository module is not regular")
+    resolved = path.resolve()
     if resolved.parent != REPOSITORY_ROOT:
-        raise ObservationGCError("store module escaped repository")
+        raise ObservationGCError("repository module escaped repository")
     try:
-        module = importlib.import_module("provider_observation_store")
+        module = importlib.import_module(module_name)
     except Exception as exc:
-        raise ObservationGCError("store module import failed") from exc
+        raise ObservationGCError("repository module import failed") from exc
     if Path(module.__file__).resolve() != resolved:
-        raise ObservationGCError("store module resolved outside repository")
+        raise ObservationGCError("repository module resolved outside repository")
     return module
 
 
-_store = _load_store_module()
+_store = _load_repository_module(
+    "provider_observation_store.py", "provider_observation_store"
+)
+_pin = _load_repository_module(
+    "provider_observation_pin.py", "provider_observation_pin"
+)
 
 _DIR_FLAGS = _store._DIR_FLAGS
 
@@ -208,11 +231,15 @@ class _ScanBudget:
             raise ObservationGCError("scan bound is invalid")
         self.maximum = maximum
         self.used = 0
+        self.stale_temporary_entries = 0
 
     def spend(self, count):
         self.used += count
         if self.used > self.maximum:
             raise ObservationGCError("store scan exceeded its entry bound")
+
+    def note_temporary(self):
+        self.stale_temporary_entries += 1
 
 
 class _ReceiptRecord:
@@ -289,28 +316,31 @@ def _listing(parent_fd, budget):
     return sorted(names)
 
 
-def _read_receipt_bytes(parent_fd, filename):
+def _read_bounded_file(parent_fd, filename, *, maximum, label):
     try:
         fd, status = _OPEN_REGULAR(
-            parent_fd,
-            filename,
-            maximum=_store.MAX_RECEIPT_BYTES,
-            label="observation receipt",
+            parent_fd, filename, maximum=maximum, label=label
         )
     except _store.ObservationStoreError as exc:
-        raise ObservationGCError("observation receipt is unsafe") from exc
+        raise ObservationGCError(f"{label} is unsafe") from exc
     try:
         payload = _store._read_bounded_regular(
-            fd,
-            status.st_size,
-            _store.MAX_RECEIPT_BYTES,
-            label="observation receipt",
+            fd, status.st_size, maximum, label=label
         )
     except _store.ObservationStoreError as exc:
-        raise ObservationGCError("observation receipt is unreadable") from exc
+        raise ObservationGCError(f"{label} is unreadable") from exc
     finally:
         os.close(fd)
     return payload
+
+
+def _read_receipt_bytes(parent_fd, filename):
+    return _read_bounded_file(
+        parent_fd,
+        filename,
+        maximum=_store.MAX_RECEIPT_BYTES,
+        label="observation receipt",
+    )
 
 
 def _load_receipt(parent_fd, filename, receipt_id, source_key, toolkit):
@@ -365,6 +395,52 @@ def _scan_reserved(v1_fd, name, budget):
     return True
 
 
+def _scan_pins(v1_fd, toolkit, budget):
+    """Read every safety pin.  A pin is never quietly ignored."""
+
+    try:
+        pins_fd = os.open(V1_PIN_ENTRY, _DIR_FLAGS, dir_fd=v1_fd)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ObservationGCError("pin namespace is unsafe") from exc
+    documents = []
+    try:
+        _store._validate_directory_stat(
+            os.fstat(pins_fd), label="pin namespace"
+        )
+        for filename in _listing(pins_fd, budget):
+            if _TEMPORARY_NAME_RE.fullmatch(filename):
+                budget.note_temporary()
+                continue
+            match = _pin.PIN_NAME_RE.fullmatch(filename)
+            if match is None:
+                raise ObservationGCError("safety pin filename is unsupported")
+            payload = _read_bounded_file(
+                pins_fd,
+                filename,
+                maximum=_pin.MAX_PIN_BYTES,
+                label="safety pin",
+            )
+            try:
+                text = payload.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ObservationGCError("safety pin is not UTF-8") from exc
+            document = toolkit.loads(text)
+            try:
+                _pin.validate_pin_document(document)
+            except _pin.ObservationPinError as exc:
+                raise ObservationGCError("safety pin is invalid") from exc
+            if document["pin_id"] != match.group(1):
+                raise ObservationGCError("safety pin identity does not match its path")
+            if _store._canonical_bytes(document) != payload:
+                raise ObservationGCError("safety pin is not canonical")
+            documents.append(document)
+    finally:
+        os.close(pins_fd)
+    return documents
+
+
 def _scan_locks(v1_fd, budget):
     with _child_directory(v1_fd, "locks") as locks_fd:
         for name in _listing(locks_fd, budget):
@@ -396,6 +472,9 @@ def _scan_sources(v1_fd, toolkit, budget):
                 if "receipts" in names:
                     with _child_directory(source_fd, "receipts") as receipts_fd:
                         for filename in _listing(receipts_fd, budget):
+                            if _TEMPORARY_NAME_RE.fullmatch(filename):
+                                budget.note_temporary()
+                                continue
                             match = _JSON_NAME_RE.fullmatch(filename)
                             if match is None:
                                 raise ObservationGCError(
@@ -434,6 +513,9 @@ def _scan_objects(v1_fd, budget):
                             raise ObservationGCError("store object shard is unsupported")
                         with _child_directory(digest_fd, shard) as shard_fd:
                             for filename in _listing(shard_fd, budget):
+                                if _TEMPORARY_NAME_RE.fullmatch(filename):
+                                    budget.note_temporary()
+                                    continue
                                 match = _JSON_NAME_RE.fullmatch(filename)
                                 if match is None:
                                     raise ObservationGCError(
@@ -482,7 +564,7 @@ def _descending_groups(records):
     return groups
 
 
-def _source_plan(source_key, records, *, retention_target):
+def _source_plan(source_key, records, *, retention_target, pinned_ids=()):
     groups = _descending_groups(records)
     latest_set = sorted(record.receipt_id for record in groups[0][1]) if groups else []
 
@@ -507,7 +589,8 @@ def _source_plan(source_key, records, *, retention_target):
         else:
             beyond_window.extend(group)
 
-    protected = set(latest_set)
+    pinned = sorted(set(pinned_ids))
+    protected = set(latest_set) | set(pinned)
     if latest_hold is not None:
         protected.add(latest_hold)
 
@@ -550,7 +633,7 @@ def _source_plan(source_key, records, *, retention_target):
             "accepted_protected_receipt_ids": [],
             "latest_hold_receipt_id": latest_hold,
             "latest_set_receipt_ids": latest_set,
-            "pin_protected_receipt_ids": [],
+            "pin_protected_receipt_ids": pinned,
             "protected_beyond_window_receipt_ids": protected_beyond_window,
         },
         "protected_overflow_count": max(0, retained_count - retention_target),
@@ -638,11 +721,22 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
                 if _scan_reserved(v1_fd, name, budget)
             )
             _scan_locks(v1_fd, budget)
-            # Receipts first, objects second.  See the module docstring.
+            # Pins, then receipts, then objects: the reverse of the order in
+            # which they are created.  See the module docstring.
+            pins = _scan_pins(v1_fd, toolkit, budget)
             records = _scan_sources(v1_fd, toolkit, budget)
             sizes = _scan_objects(v1_fd, budget)
     finally:
         os.close(root_fd)
+
+    pinned_by_source = {}
+    for document in pins:
+        source_key = document["source_key"]
+        receipt_id = document["receipt_id"]
+        known = {record.receipt_id for record in records.get(source_key, ())}
+        if receipt_id not in known:
+            raise ObservationGCError("safety pin targets a missing receipt")
+        pinned_by_source.setdefault(source_key, set()).add(receipt_id)
 
     marked = set()
     for source_records in records.values():
@@ -664,7 +758,12 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
         bucket["count"] += 1
 
     sources = [
-        _source_plan(source_key, records[source_key], retention_target=retention_target)
+        _source_plan(
+            source_key,
+            records[source_key],
+            retention_target=retention_target,
+            pinned_ids=pinned_by_source.get(source_key, ()),
+        )
         for source_key in sorted(records)
     ]
     receipt_total = sum(entry["receipt_count"] for entry in sources)
@@ -684,6 +783,8 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
         "bounds": {
             "max_object_bytes": _store.MAX_OBJECT_BYTES,
             "max_receipt_bytes": _store.MAX_RECEIPT_BYTES,
+            "max_pin_bytes": _pin.MAX_PIN_BYTES,
+            "max_pins": _pin.MAX_PINS,
             "max_scan_entries": budget.maximum,
             "retention_target_is_strict_maximum": False,
             "retention_target_receipts_per_source": retention_target,
@@ -691,6 +792,7 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
         },
         "contract": {
             "active_root_kinds": sorted(ACTIVE_ROOT_KINDS),
+            "pin_schema_version": _pin.PIN_SCHEMA_VERSION,
             "receipt_schema_version": _store.RECEIPT_SCHEMA_VERSION,
             "reserved_namespaces_present": reserved_present,
             "reserved_root_kinds": sorted(set(ROOT_KINDS) - ACTIVE_ROOT_KINDS),
@@ -716,12 +818,21 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
         "totals": {
             "object_byte_total": sum(all_sizes),
             "object_count": len(sizes),
+            "pin_count": len(pins),
+            # An operational bound, not a strict concurrent maximum: the writer
+            # refuses at the bound, so exceeding it is reported, never fatal.
+            "pin_count_exceeds_bound": len(pins) > _pin.MAX_PINS,
+            "pin_protected_receipt_count": sum(
+                len(entry["protected"]["pin_protected_receipt_ids"])
+                for entry in sources
+            ),
             "protected_overflow_count": overflow_total,
             "receipt_candidate_count": candidate_total,
             "receipt_count": receipt_total,
             "referenced_object_count": len(marked),
             "retention_target_unsatisfied_source_count": unsatisfied_total,
             "source_count": len(sources),
+            "stale_temporary_entry_count": budget.stale_temporary_entries,
             "unreferenced_object_byte_total": sum(sizes[key] for key in unreferenced),
             "unreferenced_object_count": len(unreferenced),
         },
