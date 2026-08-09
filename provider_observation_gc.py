@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+
+"""Read-only retention and GC planner for the local observation store.
+
+Slice 2A-2b.6c.1.  This module observes ``FilesystemObservationStore`` v1 and
+reports what a future collector *would* consider, and nothing else.  It is
+read-only by construction: it contains no unlink, remove, rmdir, rmtree,
+mkdir, link, rename, chmod or write call, and it never opens a store path for
+writing.  There is no ``--commit`` mode to enable.
+
+Consistency contract.  ``put_observation`` does not yet participate in any
+shared GC lock, so this planner cannot obtain a transactional snapshot.  Every
+plan is therefore stamped ``plan_consistency = "ADVISORY"``.  A plan may
+observe a concurrent put in its legitimate object-before-receipt state, which
+shows up as an unreferenced object.  Because nothing is ever deleted here that
+is harmless — but an ADVISORY plan is *not* a basis for manual deletion.  Only
+slice 2A-2b.6c.3, which makes ``put_observation`` take the shared lock and the
+collector take the exclusive one, can raise a plan to ``AUTHORITATIVE``.
+
+The scan order is receipts first, objects second.  That order matters: objects
+are published before receipts and are never deleted today, so a receipt seen in
+the first pass always has its object present in the second.  A receipt without
+its object is therefore genuine corruption rather than a concurrency artefact,
+and is reported by failing closed.
+
+Retention target.  Retention is driven by a receipt *count* per source, and
+that count is a **target, not a strict maximum**.  Protected roots and
+indivisible ``fetched_at`` tie groups always win over the target, so a source
+may legitimately retain more receipts than the target asks for; the plan
+reports that as ``protected_overflow_count`` with
+``retention_target_satisfied = false`` rather than proposing a protected
+receipt for deletion.  Nothing is ever deleted merely to reach the number.
+
+Wall clock age is never a deletion criterion in this slice: the planner reads
+no system clock at all, and the seven-day figure is advisory reporting only,
+measured against the newest ``fetched_at`` of each source rather than against
+``now()``.  Ambiguous ordering fails toward retention.
+
+Reserved, not implemented here: retention pins (``v1/pins``), collector epoch
+state (``v1/gc``) and accepted references (``v1/refs``).  Those namespaces must
+be absent or empty; anything else in them, or any unknown entry under ``v1``,
+aborts the scan rather than being classified.
+
+Unresolved invariant recorded for slice 2A-2b.6c.6: because concurrent puts for
+different sources will hold the shared GC lock simultaneously, a naive
+"measure, compare, then write" capacity check cannot give a strict hard bound —
+two puts can pass the check concurrently.  That slice will need a reservation
+or serialization protocol, or an explicitly bounded overshoot contract.  No
+byte limit proposed anywhere is strict until then.
+
+This module performs no network access, spawns no process other than the
+existing pinned-toolkit verification, and never reads a semantic object payload.
+"""
+
+import argparse
+from contextlib import contextmanager
+import importlib
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import types
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parent
+STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
+TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
+PROGRAM_INTELLIGENCE_ROOT = TOOLKIT_ROOT / "program-intelligence"
+
+PLAN_SCHEMA_VERSION = 1
+
+PLAN_CONSISTENCY_ADVISORY = "ADVISORY"
+# Reserved for slice 2A-2b.6c.3.  This planner never emits it.
+PLAN_CONSISTENCY_AUTHORITATIVE = "AUTHORITATIVE"
+PLAN_CONSISTENCIES = frozenset(
+    {PLAN_CONSISTENCY_ADVISORY, PLAN_CONSISTENCY_AUTHORITATIVE}
+)
+
+ROOT_KIND_RECEIPT = "receipt"
+# Reserved root kinds.  Neither is resolved in this slice.
+ROOT_KIND_PIN = "pin"
+ROOT_KIND_ACCEPTED = "accepted"
+ROOT_KINDS = (ROOT_KIND_RECEIPT, ROOT_KIND_PIN, ROOT_KIND_ACCEPTED)
+ACTIVE_ROOT_KINDS = frozenset({ROOT_KIND_RECEIPT})
+
+# A retention target, not a hard maximum.  Protections and tie safety may
+# legitimately keep more than this; capacity bounds are slice 6c.6.
+RETENTION_TARGET_RECEIPTS_PER_SOURCE = 1008
+ADVISORY_AGE_DAYS = 7
+MAX_SCAN_ENTRIES = 1000000
+
+V1_REQUIRED_ENTRIES = frozenset({"locks", "objects", "sources"})
+V1_RESERVED_EMPTY_ENTRIES = frozenset({"gc", "pins", "refs"})
+V1_KNOWN_ENTRIES = V1_REQUIRED_ENTRIES | V1_RESERVED_EMPTY_ENTRIES
+
+_JSON_NAME_RE = re.compile(r"^([0-9a-f]{64})\.json$")
+_SHA256_NAME_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHARD_NAME_RE = re.compile(r"^[0-9a-f]{2}$")
+_LOCK_NAME_RE = re.compile(r"^[0-9a-f]{64}\.lock$")
+
+DECISION_HOLD = "HOLD"
+
+
+class ObservationGCError(ValueError):
+    """The store, its layout, or the toolkit boundary is not plannable."""
+
+
+def _load_store_module():
+    try:
+        status = STORE_MODULE_PATH.lstat()
+    except OSError as exc:
+        raise ObservationGCError("store module is unavailable") from exc
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise ObservationGCError("store module is not regular")
+    resolved = STORE_MODULE_PATH.resolve()
+    if resolved.parent != REPOSITORY_ROOT:
+        raise ObservationGCError("store module escaped repository")
+    try:
+        module = importlib.import_module("provider_observation_store")
+    except Exception as exc:
+        raise ObservationGCError("store module import failed") from exc
+    if Path(module.__file__).resolve() != resolved:
+        raise ObservationGCError("store module resolved outside repository")
+    return module
+
+
+_store = _load_store_module()
+
+_DIR_FLAGS = _store._DIR_FLAGS
+
+# The store's receipt validator only consults ``_max_object_bytes`` on its
+# instance.  Reusing the validator through this context object keeps one
+# implementation of receipt validation instead of a second, driftable copy,
+# and avoids constructing a store, whose initializer may create directories.
+_RECEIPT_VALIDATOR = _store.FilesystemObservationStore._validate_receipt
+_RECEIPT_VALIDATOR_CONTEXT = types.SimpleNamespace(
+    _max_object_bytes=_store.MAX_OBJECT_BYTES
+)
+_OPEN_REGULAR = _store.FilesystemObservationStore._open_regular
+_VALIDATE_ROOT_PATH = _store.FilesystemObservationStore._validate_root_path
+
+
+class _Toolkit:
+    """Read-only view of the exactly pinned toolkit contract."""
+
+    def __init__(self, codec=None):
+        try:
+            self._codec = (
+                codec if codec is not None else _store._ToolkitArtifactCodec()
+            )
+        except Exception as exc:
+            raise ObservationGCError("toolkit pin verification failed") from exc
+
+        artifact_module = getattr(self._codec, "_artifact_module", None)
+        payload_digest = getattr(artifact_module, "_payload_sha256", None)
+        if payload_digest is None:
+            raise ObservationGCError("toolkit payload digest API is missing")
+        self._payload_digest = payload_digest
+
+        try:
+            clock_module = importlib.import_module("bbprogram.clock")
+        except Exception as exc:
+            raise ObservationGCError("toolkit clock API import failed") from exc
+        expected_clock = (
+            PROGRAM_INTELLIGENCE_ROOT / "bbprogram" / "clock.py"
+        ).resolve()
+        if Path(clock_module.__file__).resolve() != expected_clock:
+            raise ObservationGCError("toolkit clock API resolved outside pin")
+        self._parse_timestamp = clock_module.parse_timestamp
+
+    def loads(self, text):
+        try:
+            return self._codec.loads(text)
+        except Exception as exc:
+            raise ObservationGCError("stored JSON is invalid") from exc
+
+    def binding_digest(self, binding):
+        """Digest one observation binding under the pinned contract.
+
+        Both the toolkit digest and the store's own canonical encoding are
+        computed and compared, so a serialization drift between the two fails
+        closed instead of silently weakening the check.
+        """
+
+        if not isinstance(binding, dict):
+            raise ObservationGCError("observation binding must be an object")
+        try:
+            toolkit_digest = self._payload_digest(binding)
+        except Exception as exc:
+            raise ObservationGCError("observation binding is not encodable") from exc
+        monitor_digest = _store._sha256_bytes(_store._canonical_bytes(binding))
+        if toolkit_digest != monitor_digest:
+            raise ObservationGCError("binding digest contract drifted")
+        return toolkit_digest
+
+    def parse_timestamp(self, value):
+        try:
+            return self._parse_timestamp(value, label="receipt fetched_at")
+        except Exception as exc:
+            raise ObservationGCError("receipt fetched_at is invalid") from exc
+
+
+class _ScanBudget:
+    def __init__(self, maximum=None):
+        maximum = MAX_SCAN_ENTRIES if maximum is None else maximum
+        if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum <= 0:
+            raise ObservationGCError("scan bound is invalid")
+        self.maximum = maximum
+        self.used = 0
+
+    def spend(self, count):
+        self.used += count
+        if self.used > self.maximum:
+            raise ObservationGCError("store scan exceeded its entry bound")
+
+
+class _ReceiptRecord:
+    __slots__ = (
+        "decision_status",
+        "moment",
+        "object_key",
+        "receipt_id",
+        "run_id",
+        "source",
+        "source_key",
+    )
+
+    def __init__(self, *, receipt, moment):
+        reference = receipt["artifact_ref"]
+        self.decision_status = receipt["status"]["decision_status"]
+        self.moment = moment
+        self.object_key = (reference["object_kind"], reference["semantic_sha256"])
+        self.receipt_id = receipt["receipt_id"]
+        self.run_id = receipt["run_id"]
+        self.source = dict(receipt["source"])
+        self.source_key = receipt["source_key"]
+
+
+def _open_store_root(path):
+    """Open an existing store root without creating any component."""
+
+    parts = path.parts[1:]
+    if not parts:
+        raise ObservationGCError("filesystem root cannot be the store root")
+    current_fd = os.open("/", _DIR_FLAGS)
+    try:
+        for component in parts:
+            try:
+                next_fd = os.open(component, _DIR_FLAGS, dir_fd=current_fd)
+            except FileNotFoundError:
+                raise ObservationGCError("store root does not exist") from None
+            except OSError as exc:
+                raise ObservationGCError("store root path is unsafe") from exc
+            os.close(current_fd)
+            current_fd = next_fd
+        _store._validate_directory_stat(os.fstat(current_fd), label="store root")
+        return current_fd
+    except Exception:
+        os.close(current_fd)
+        raise
+
+
+@contextmanager
+def _child_directory(parent_fd, name):
+    if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+        raise ObservationGCError("store path component is invalid")
+    try:
+        child_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise ObservationGCError("store directory is missing") from None
+    except OSError as exc:
+        raise ObservationGCError("store directory is unsafe") from exc
+    try:
+        _store._validate_directory_stat(
+            os.fstat(child_fd), label="store directory"
+        )
+        yield child_fd
+    finally:
+        os.close(child_fd)
+
+
+def _listing(parent_fd, budget):
+    try:
+        names = os.listdir(parent_fd)
+    except OSError as exc:
+        raise ObservationGCError("store directory cannot be listed") from exc
+    budget.spend(len(names))
+    return sorted(names)
+
+
+def _read_receipt_bytes(parent_fd, filename):
+    try:
+        fd, status = _OPEN_REGULAR(
+            parent_fd,
+            filename,
+            maximum=_store.MAX_RECEIPT_BYTES,
+            label="observation receipt",
+        )
+    except _store.ObservationStoreError as exc:
+        raise ObservationGCError("observation receipt is unsafe") from exc
+    try:
+        payload = _store._read_bounded_regular(
+            fd,
+            status.st_size,
+            _store.MAX_RECEIPT_BYTES,
+            label="observation receipt",
+        )
+    except _store.ObservationStoreError as exc:
+        raise ObservationGCError("observation receipt is unreadable") from exc
+    finally:
+        os.close(fd)
+    return payload
+
+
+def _load_receipt(parent_fd, filename, receipt_id, source_key, toolkit):
+    payload = _read_receipt_bytes(parent_fd, filename)
+    try:
+        text = payload.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ObservationGCError("observation receipt is not UTF-8") from exc
+    receipt = toolkit.loads(text)
+    if not isinstance(receipt, dict):
+        raise ObservationGCError("observation receipt root is invalid")
+    try:
+        _RECEIPT_VALIDATOR(
+            _RECEIPT_VALIDATOR_CONTEXT, receipt, expected_id=receipt_id
+        )
+    except _store.ObservationStoreError as exc:
+        raise ObservationGCError("observation receipt is invalid") from exc
+    except Exception as exc:
+        raise ObservationGCError("receipt validator contract drifted") from exc
+    if receipt["source_key"] != source_key:
+        raise ObservationGCError("observation receipt is under a foreign source")
+    if _store._canonical_bytes(receipt) != payload:
+        raise ObservationGCError("observation receipt is not canonical")
+    binding = receipt["observation_binding"]
+    if toolkit.binding_digest(binding) != receipt["artifact_ref"][
+        "binding_payload_sha256"
+    ]:
+        raise ObservationGCError("observation receipt binding digest mismatch")
+    moment = toolkit.parse_timestamp(binding.get("fetched_at"))
+    return _ReceiptRecord(receipt=receipt, moment=moment)
+
+
+def _scan_reserved(v1_fd, name, budget):
+    """A reserved namespace must be absent or empty; anything else aborts."""
+
+    try:
+        child_fd = os.open(name, _DIR_FLAGS, dir_fd=v1_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ObservationGCError("reserved store namespace is unsafe") from exc
+    try:
+        _store._validate_directory_stat(
+            os.fstat(child_fd), label="reserved store namespace"
+        )
+        if _listing(child_fd, budget):
+            raise ObservationGCError(
+                "reserved store namespace is populated and unresolvable"
+            )
+    finally:
+        os.close(child_fd)
+    return True
+
+
+def _scan_locks(v1_fd, budget):
+    with _child_directory(v1_fd, "locks") as locks_fd:
+        for name in _listing(locks_fd, budget):
+            if not _LOCK_NAME_RE.fullmatch(name):
+                raise ObservationGCError("store lock filename is unsupported")
+            try:
+                status = os.stat(name, dir_fd=locks_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise ObservationGCError("store lock cannot be inspected") from exc
+            try:
+                _store._validate_regular_stat(
+                    status, label="source lock", maximum=0
+                )
+            except _store.ObservationStoreError as exc:
+                raise ObservationGCError("store lock is unsafe") from exc
+
+
+def _scan_sources(v1_fd, toolkit, budget):
+    records = {}
+    with _child_directory(v1_fd, "sources") as sources_fd:
+        for source_key in _listing(sources_fd, budget):
+            if not _SHA256_NAME_RE.fullmatch(source_key):
+                raise ObservationGCError("store source directory is unsupported")
+            with _child_directory(sources_fd, source_key) as source_fd:
+                names = _listing(source_fd, budget)
+                if set(names) - {"receipts"}:
+                    raise ObservationGCError("store source holds unknown entries")
+                found = []
+                if "receipts" in names:
+                    with _child_directory(source_fd, "receipts") as receipts_fd:
+                        for filename in _listing(receipts_fd, budget):
+                            match = _JSON_NAME_RE.fullmatch(filename)
+                            if match is None:
+                                raise ObservationGCError(
+                                    "store receipt filename is unsupported"
+                                )
+                            found.append(
+                                _load_receipt(
+                                    receipts_fd,
+                                    filename,
+                                    match.group(1),
+                                    source_key,
+                                    toolkit,
+                                )
+                            )
+                records[source_key] = found
+    return records
+
+
+def _scan_objects(v1_fd, budget):
+    """Record object identity and size from stat only; never read a payload."""
+
+    sizes = {}
+    with _child_directory(v1_fd, "objects") as objects_fd:
+        for object_kind in _listing(objects_fd, budget):
+            if object_kind not in _store.OBJECT_KINDS:
+                raise ObservationGCError("store object kind is unsupported")
+            with _child_directory(objects_fd, object_kind) as kind_fd:
+                names = _listing(kind_fd, budget)
+                if set(names) - {"sha256"}:
+                    raise ObservationGCError("store object kind holds unknown entries")
+                if "sha256" not in names:
+                    continue
+                with _child_directory(kind_fd, "sha256") as digest_fd:
+                    for shard in _listing(digest_fd, budget):
+                        if not _SHARD_NAME_RE.fullmatch(shard):
+                            raise ObservationGCError("store object shard is unsupported")
+                        with _child_directory(digest_fd, shard) as shard_fd:
+                            for filename in _listing(shard_fd, budget):
+                                match = _JSON_NAME_RE.fullmatch(filename)
+                                if match is None:
+                                    raise ObservationGCError(
+                                        "store object filename is unsupported"
+                                    )
+                                semantic_sha = match.group(1)
+                                if semantic_sha[:2] != shard:
+                                    raise ObservationGCError(
+                                        "store object is in the wrong shard"
+                                    )
+                                try:
+                                    status = os.stat(
+                                        filename,
+                                        dir_fd=shard_fd,
+                                        follow_symlinks=False,
+                                    )
+                                except OSError as exc:
+                                    raise ObservationGCError(
+                                        "semantic object cannot be inspected"
+                                    ) from exc
+                                try:
+                                    _store._validate_regular_stat(
+                                        status,
+                                        label="semantic object",
+                                        maximum=_store.MAX_OBJECT_BYTES,
+                                    )
+                                except _store.ObservationStoreError as exc:
+                                    raise ObservationGCError(
+                                        "semantic object is unsafe"
+                                    ) from exc
+                                sizes[(object_kind, semantic_sha)] = status.st_size
+    return sizes
+
+
+def _descending_groups(records):
+    """Group receipts by instant, newest first, so ties stay indivisible."""
+
+    ordered = sorted(records, key=lambda record: (record.moment, record.receipt_id))
+    groups = []
+    for record in ordered:
+        if groups and groups[-1][0] == record.moment:
+            groups[-1][1].append(record)
+        else:
+            groups.append((record.moment, [record]))
+    groups.reverse()
+    return groups
+
+
+def _source_plan(source_key, records, *, retention_target):
+    groups = _descending_groups(records)
+    latest_set = sorted(record.receipt_id for record in groups[0][1]) if groups else []
+
+    holds = [
+        record for record in records if record.decision_status == DECISION_HOLD
+    ]
+    latest_hold = None
+    if holds:
+        latest_hold = max(
+            holds, key=lambda record: (record.moment, record.receipt_id)
+        ).receipt_id
+
+    window = []
+    beyond_window = []
+    count = 0
+    for _moment, group in groups:
+        if count < retention_target:
+            # A tie group is indivisible, so the group crossing the target is
+            # kept whole.  The target is a target, never a strict maximum.
+            window.extend(group)
+            count += len(group)
+        else:
+            beyond_window.extend(group)
+
+    protected = set(latest_set)
+    if latest_hold is not None:
+        protected.add(latest_hold)
+
+    candidates = sorted(
+        record.receipt_id
+        for record in beyond_window
+        if record.receipt_id not in protected
+    )
+    protected_beyond_window = sorted(
+        record.receipt_id
+        for record in beyond_window
+        if record.receipt_id in protected
+    )
+
+    newest = groups[0][0] if groups else None
+    oldest = groups[-1][0] if groups else None
+    advisory_age_count = 0
+    if newest is not None:
+        threshold = ADVISORY_AGE_DAYS * 86400
+        advisory_age_count = sum(
+            1
+            for record in records
+            if (newest - record.moment).total_seconds() > threshold
+        )
+
+    retained_count = len(records) - len(candidates)
+    return {
+        "advisory": {
+            "age_days_threshold": ADVISORY_AGE_DAYS,
+            "age_reference": "newest_fetched_at_in_source",
+            "distinct_fetched_at_count": len(groups),
+            "newest_fetched_at": _format_moment(newest),
+            "oldest_fetched_at": _format_moment(oldest),
+            "receipts_beyond_age_threshold": advisory_age_count,
+            "tie_group_count": sum(1 for _m, group in groups if len(group) > 1),
+        },
+        "candidate_receipt_count": len(candidates),
+        "candidate_receipt_ids": candidates,
+        "protected": {
+            "accepted_protected_receipt_ids": [],
+            "latest_hold_receipt_id": latest_hold,
+            "latest_set_receipt_ids": latest_set,
+            "pin_protected_receipt_ids": [],
+            "protected_beyond_window_receipt_ids": protected_beyond_window,
+        },
+        "protected_overflow_count": max(0, retained_count - retention_target),
+        "receipt_count": len(records),
+        "retained_receipt_count": retained_count,
+        "retention_target_receipt_count": retention_target,
+        "retention_target_satisfied": retained_count <= retention_target,
+        "source": (
+            dict(records[0].source)
+            if records
+            else {"partition": None, "provider": None, "source_id": None}
+        ),
+        "source_key": source_key,
+    }
+
+
+def _format_moment(moment):
+    """Format a UTC instant exactly as the pinned toolkit clock does."""
+
+    if moment is None:
+        return None
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _lower_median(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[(len(ordered) - 1) // 2]
+
+
+def plan_store(root, *, retention_target=None, max_scan_entries=None, toolkit=None):
+    """Return one ADVISORY retention/GC plan for an existing store root.
+
+    Every store or filesystem anomaly surfaces as ``ObservationGCError``: the
+    planner has exactly one failure mode, and it is closed.
+    """
+
+    try:
+        return _plan_store(
+            root,
+            retention_target=retention_target,
+            max_scan_entries=max_scan_entries,
+            toolkit=toolkit,
+        )
+    except ObservationGCError:
+        raise
+    except _store.ObservationStoreError as exc:
+        raise ObservationGCError("store layout is not plannable") from exc
+    except OSError as exc:
+        raise ObservationGCError("store cannot be inspected safely") from exc
+
+
+def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
+    if retention_target is None:
+        retention_target = RETENTION_TARGET_RECEIPTS_PER_SOURCE
+    if (
+        isinstance(retention_target, bool)
+        or not isinstance(retention_target, int)
+        or retention_target <= 0
+    ):
+        raise ObservationGCError("retention target is invalid")
+
+    budget = _ScanBudget(max_scan_entries)
+    try:
+        root_path = _VALIDATE_ROOT_PATH(root)
+    except _store.ObservationStoreError as exc:
+        raise ObservationGCError("store root is not plannable") from exc
+
+    toolkit = _Toolkit() if toolkit is None else toolkit
+
+    root_fd = _open_store_root(root_path)
+    try:
+        with _child_directory(root_fd, _store.STORE_NAMESPACE) as v1_fd:
+            entries = _listing(v1_fd, budget)
+            unknown = set(entries) - V1_KNOWN_ENTRIES
+            if unknown:
+                raise ObservationGCError("store namespace holds unknown entries")
+            missing = V1_REQUIRED_ENTRIES - set(entries)
+            if missing:
+                raise ObservationGCError("store namespace is incomplete")
+            reserved_present = sorted(
+                name
+                for name in sorted(V1_RESERVED_EMPTY_ENTRIES)
+                if _scan_reserved(v1_fd, name, budget)
+            )
+            _scan_locks(v1_fd, budget)
+            # Receipts first, objects second.  See the module docstring.
+            records = _scan_sources(v1_fd, toolkit, budget)
+            sizes = _scan_objects(v1_fd, budget)
+    finally:
+        os.close(root_fd)
+
+    marked = set()
+    for source_records in records.values():
+        for record in source_records:
+            marked.add(record.object_key)
+
+    dangling = sorted(
+        {f"{kind}/{digest}" for kind, digest in marked if (kind, digest) not in sizes}
+    )
+    if dangling:
+        raise ObservationGCError("retained receipt references a missing object")
+
+    unreferenced = sorted(key for key in sizes if key not in marked)
+    all_sizes = list(sizes.values())
+    by_kind = {}
+    for (object_kind, _digest), size in sizes.items():
+        bucket = by_kind.setdefault(object_kind, {"byte_total": 0, "count": 0})
+        bucket["byte_total"] += size
+        bucket["count"] += 1
+
+    sources = [
+        _source_plan(source_key, records[source_key], retention_target=retention_target)
+        for source_key in sorted(records)
+    ]
+    receipt_total = sum(entry["receipt_count"] for entry in sources)
+    candidate_total = sum(entry["candidate_receipt_count"] for entry in sources)
+    overflow_total = sum(entry["protected_overflow_count"] for entry in sources)
+    unsatisfied_total = sum(
+        1 for entry in sources if not entry["retention_target_satisfied"]
+    )
+
+    return {
+        "advisory_only": {
+            "age_is_deletion_criterion": False,
+            "pin_expiry_is_enforced": False,
+            "wall_clock_used": False,
+        },
+        "authorizes_deletion": False,
+        "bounds": {
+            "max_object_bytes": _store.MAX_OBJECT_BYTES,
+            "max_receipt_bytes": _store.MAX_RECEIPT_BYTES,
+            "max_scan_entries": budget.maximum,
+            "retention_target_is_strict_maximum": False,
+            "retention_target_receipts_per_source": retention_target,
+            "scanned_entries": budget.used,
+        },
+        "contract": {
+            "active_root_kinds": sorted(ACTIVE_ROOT_KINDS),
+            "receipt_schema_version": _store.RECEIPT_SCHEMA_VERSION,
+            "reserved_namespaces_present": reserved_present,
+            "reserved_root_kinds": sorted(set(ROOT_KINDS) - ACTIVE_ROOT_KINDS),
+            "store_schema_version": _store.STORE_SCHEMA_VERSION,
+            "toolkit_head": _store.TOOLKIT_HEAD,
+        },
+        "deletion_supported": False,
+        "objects": {
+            "by_kind": by_kind,
+            "size_max": max(all_sizes) if all_sizes else None,
+            "size_median_lower": _lower_median(all_sizes),
+            "size_min": min(all_sizes) if all_sizes else None,
+            "unreferenced_object_keys": [
+                f"{kind}/{digest}" for kind, digest in unreferenced
+            ],
+        },
+        "plan_consistency": PLAN_CONSISTENCY_ADVISORY,
+        "plan_consistency_reason": (
+            "put_observation does not take a shared GC lock before slice 6c.3"
+        ),
+        "plan_schema_version": PLAN_SCHEMA_VERSION,
+        "sources": sources,
+        "totals": {
+            "object_byte_total": sum(all_sizes),
+            "object_count": len(sizes),
+            "protected_overflow_count": overflow_total,
+            "receipt_candidate_count": candidate_total,
+            "receipt_count": receipt_total,
+            "referenced_object_count": len(marked),
+            "retention_target_unsatisfied_source_count": unsatisfied_total,
+            "source_count": len(sources),
+            "unreferenced_object_byte_total": sum(sizes[key] for key in unreferenced),
+            "unreferenced_object_count": len(unreferenced),
+        },
+    }
+
+
+def plan_bytes(plan):
+    """Canonical UTF-8 bytes for one plan document."""
+
+    try:
+        return _store._canonical_bytes(plan)
+    except _store.ObservationStoreError as exc:
+        raise ObservationGCError("plan is not strict JSON") from exc
+
+
+class SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, _message):
+        raise ObservationGCError("planner arguments are invalid")
+
+
+def build_parser():
+    parser = SafeArgumentParser(add_help=False)
+    subparsers = parser.add_subparsers(dest="mode", required=True)
+    # There is deliberately no commit mode in this slice.
+    plan = subparsers.add_parser("plan", add_help=False)
+    plan.add_argument("--store-root", required=True, type=Path)
+    return parser
+
+
+def main(argv=None):
+    try:
+        args = build_parser().parse_args(argv)
+        if args.mode != "plan":
+            raise ObservationGCError("planner mode is invalid")
+        document = plan_store(args.store_root)
+        payload = plan_bytes(document)
+    except Exception:
+        print("OBSERVATION_GC: FAILED", file=sys.stderr)
+        return 3
+    print(payload.decode("utf-8"))
+    return 0
+
+
+__all__ = [
+    "ACTIVE_ROOT_KINDS",
+    "ADVISORY_AGE_DAYS",
+    "MAX_SCAN_ENTRIES",
+    "ObservationGCError",
+    "PLAN_CONSISTENCY_ADVISORY",
+    "PLAN_CONSISTENCY_AUTHORITATIVE",
+    "PLAN_SCHEMA_VERSION",
+    "RETENTION_TARGET_RECEIPTS_PER_SOURCE",
+    "ROOT_KINDS",
+    "plan_bytes",
+    "plan_store",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
