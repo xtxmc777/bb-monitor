@@ -710,12 +710,13 @@ def plan_store(root, *, retention_target=None, max_scan_entries=None, toolkit=No
     """
 
     try:
-        return _plan_store(
+        with locked_plan(
             root,
             retention_target=retention_target,
             max_scan_entries=max_scan_entries,
             toolkit=toolkit,
-        )
+        ) as (_v1_fd, plan):
+            return plan
     except ObservationGCError:
         raise
     except _store.ObservationStoreError as exc:
@@ -724,7 +725,20 @@ def plan_store(root, *, retention_target=None, max_scan_entries=None, toolkit=No
         raise ObservationGCError("store cannot be inspected safely") from exc
 
 
-def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
+@contextmanager
+def locked_plan(root, *, retention_target=None, max_scan_entries=None, toolkit=None):
+    """Yield ``(v1_fd, plan)`` while still holding the exclusive GC lock.
+
+    A caller that acts on a plan must act under the very lock that produced it;
+    planning, releasing the lock and deleting later would act on a snapshot
+    that writers were free to change.  The plan is complete before the caller
+    is resumed, so the caller only has to decide what to do with it.
+
+    Errors are raised as-is; ``plan_store`` and any acting caller are the
+    single points that convert store or filesystem errors into their own
+    closed failure mode.
+    """
+
     if retention_target is None:
         retention_target = RETENTION_TARGET_RECEIPTS_PER_SOURCE
     if (
@@ -747,26 +761,37 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
         with _child_directory(root_fd, _store.STORE_NAMESPACE) as v1_fd, (
             _exclusive_gc_lock(v1_fd)
         ):
-            entries = _listing(v1_fd, budget)
-            unknown = set(entries) - V1_KNOWN_ENTRIES
-            if unknown:
-                raise ObservationGCError("store namespace holds unknown entries")
-            missing = V1_REQUIRED_ENTRIES - set(entries)
-            if missing:
-                raise ObservationGCError("store namespace is incomplete")
-            reserved_present = sorted(
-                name
-                for name in sorted(V1_RESERVED_EMPTY_ENTRIES)
-                if _scan_reserved(v1_fd, name, budget)
+            yield v1_fd, _plan_locked(
+                v1_fd,
+                retention_target=retention_target,
+                budget=budget,
+                toolkit=toolkit,
             )
-            _scan_locks(v1_fd, budget)
-            # Pins, then receipts, then objects: the reverse of the order in
-            # which they are created.  See the module docstring.
-            pins = _scan_pins(v1_fd, toolkit, budget)
-            records = _scan_sources(v1_fd, toolkit, budget)
-            sizes = _scan_objects(v1_fd, budget)
     finally:
         os.close(root_fd)
+
+
+def _plan_locked(v1_fd, *, retention_target, budget, toolkit):
+    """Build one plan from a store already excluded by the GC lock."""
+
+    entries = _listing(v1_fd, budget)
+    unknown = set(entries) - V1_KNOWN_ENTRIES
+    if unknown:
+        raise ObservationGCError("store namespace holds unknown entries")
+    missing = V1_REQUIRED_ENTRIES - set(entries)
+    if missing:
+        raise ObservationGCError("store namespace is incomplete")
+    reserved_present = sorted(
+        name
+        for name in sorted(V1_RESERVED_EMPTY_ENTRIES)
+        if _scan_reserved(v1_fd, name, budget)
+    )
+    _scan_locks(v1_fd, budget)
+    # Pins, then receipts, then objects: the reverse of the order in
+    # which they are created.  See the module docstring.
+    pins = _scan_pins(v1_fd, toolkit, budget)
+    records = _scan_sources(v1_fd, toolkit, budget)
+    sizes = _scan_objects(v1_fd, budget)
 
     pinned_by_source = {}
     for document in pins:
@@ -929,6 +954,7 @@ __all__ = [
     "PLAN_SCHEMA_VERSION",
     "RETENTION_TARGET_RECEIPTS_PER_SOURCE",
     "ROOT_KINDS",
+    "locked_plan",
     "plan_bytes",
     "plan_store",
 ]

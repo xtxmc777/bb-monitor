@@ -1555,6 +1555,30 @@ class GCLockTests(PlannerTestCase):
         self.assertEqual(queue.get(timeout=10)[0], "ok")
         self.assertEqual(self.plan()["totals"]["pin_count"], 1)
 
+    def test_locked_plan_still_holds_the_lock_while_yielding(self):
+        store = self.new_store()
+        self.put(store, build_result(), "run-a")
+        with gc.locked_plan(self.root, toolkit=self.toolkit) as (v1_fd, plan):
+            self.assertIsInstance(v1_fd, int)
+            self.assertEqual(
+                plan["plan_consistency"], gc.PLAN_CONSISTENCY_AUTHORITATIVE
+            )
+            # An acting caller may delete inside this block precisely because
+            # no writer and no other collector can get in.
+            with self.assertRaises(gc.ObservationGCBusyError):
+                self.plan()
+            fd = os.open(
+                self.root / "v1" / "locks" / GC_LOCK_NAME, os.O_RDWR
+            )
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        self.assertEqual(
+            self.plan()["plan_consistency"], gc.PLAN_CONSISTENCY_AUTHORITATIVE
+        )
+
     def test_second_collector_is_busy_while_the_first_holds_the_lock(self):
         store = self.new_store()
         self.put(store, build_result(), "run-a")
