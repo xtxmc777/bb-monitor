@@ -354,7 +354,9 @@ def create_pin(root, *, source_key, receipt_id, owner, reason, _store_factory=No
         store = factory(root)
         # The shared GC lock covers verification, publication and reload, so a
         # collector holding it exclusively can never miss a pin being created.
-        with store.gc_shared_lock():
+        # The capacity lock serializes the free-space check with the write it
+        # admits, in the store's global order: gc -> capacity -> source.
+        with store.gc_shared_lock(), store.capacity_lock():
             receipt = _verify_receipt(store, source_key, receipt_id)
             _verify_object(
                 store,
@@ -376,9 +378,13 @@ def create_pin(root, *, source_key, receipt_id, owner, reason, _store_factory=No
                     fresh = False
                 if fresh and _count_pins(parent_fd) >= MAX_PINS:
                     raise ObservationPinError("safety pin namespace is at its bound")
+                store.assert_capacity(len(payload))
                 _publish_pin(store, parent_fd, document, payload)
             reloaded = read_pin(store, document["pin_id"])
     except ObservationPinError:
+        raise
+    except _store.ObservationStoreCapacityError:
+        # One closed capacity failure type across every writer.
         raise
     except _store.ObservationStoreError as exc:
         raise ObservationPinError("safety pin target is not verifiable") from exc

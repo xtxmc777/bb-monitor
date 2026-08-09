@@ -49,6 +49,13 @@ DIRECTORY_MODE = 0o700
 FILE_MODE = 0o600
 
 GC_LOCK_NAME = "gc.lock"
+CAPACITY_LOCK_NAME = "capacity.lock"
+
+# The minimum filesystem headroom a writer must leave behind.  This is NOT a
+# store quota, not a predicted store size and not a soft/hard data limit: no
+# global store byte limit is set or implemented.  It only keeps a writer from
+# consuming the last of the host's free space.
+CAPACITY_RESERVE_BYTES = 2 * MAX_OBJECT_BYTES
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -105,6 +112,10 @@ class ObservationStoreError(ValueError):
 
 class ObservationStoreCollisionError(ObservationStoreError):
     """An immutable key already exists with different content."""
+
+
+class ObservationStoreCapacityError(ObservationStoreError):
+    """The filesystem lacks the headroom this write would require."""
 
 
 def _canonical_bytes(document):
@@ -457,12 +468,16 @@ class FilesystemObservationStore:
                 for name in ("locks", "objects", "sources"):
                     with self._directory(v1, name, create=True) as child:
                         if name == "locks":
-                            # The shared GC lock must exist before any writer
-                            # or collector needs it, so a read-only collector
-                            # never has to create it.
-                            os.close(
-                                self._open_lock_file(child, GC_LOCK_NAME, "GC lock")
-                            )
+                            # Both locks must exist before any writer or
+                            # collector needs them, so a read-only collector
+                            # never has to create one.
+                            for lock_name, label in (
+                                (GC_LOCK_NAME, "GC lock"),
+                                (CAPACITY_LOCK_NAME, "capacity lock"),
+                            ):
+                                os.close(
+                                    self._open_lock_file(child, lock_name, label)
+                                )
         finally:
             os.close(root)
 
@@ -768,6 +783,55 @@ class FilesystemObservationStore:
             hook="after_gc_shared_lock",
         ):
             yield
+
+    @contextmanager
+    def capacity_lock(self):
+        """Serialize the capacity check and the write it admits.
+
+        Two writers must not both measure the same free space, both pass, and
+        then both write.  Holding this exclusively from the check until the
+        publication is the simplest correct answer; it is not a reservation
+        ledger and not a quota.  Writers always take it after the shared GC
+        lock and before any source lock.
+        """
+
+        with self._flock(
+            CAPACITY_LOCK_NAME,
+            label="capacity lock",
+            operation=fcntl.LOCK_EX,
+            hook="after_capacity_lock",
+        ):
+            yield
+
+    def _available_bytes(self):
+        try:
+            status = os.fstatvfs(self._root_fd)
+        except OSError as exc:
+            raise ObservationStoreError("store capacity cannot be measured") from exc
+        # Space available to this user, never the root-only reserve.
+        return status.f_bavail * status.f_frsize
+
+    def assert_capacity(self, prospective_write_bytes):
+        """Refuse a write that would not leave the reserve behind.
+
+        Deliberately conservative: an idempotent rewrite is counted as if it
+        were new, so the guard may refuse a write that would not actually grow
+        the store.  That false negative is safe and not worth extra code.
+        """
+
+        _expect_nonnegative_int(
+            prospective_write_bytes,
+            maximum=MAX_OBJECT_BYTES + MAX_RECEIPT_BYTES,
+            label="prospective write",
+        )
+        required = prospective_write_bytes + CAPACITY_RESERVE_BYTES
+        available = self._available_bytes()
+        if available < required:
+            raise ObservationStoreCapacityError(
+                "store capacity guard refused the write "
+                f"required_bytes={required} available_bytes={available} "
+                f"reserve_bytes={CAPACITY_RESERVE_BYTES}"
+            )
 
     @contextmanager
     def _source_lock(self, source_key):
@@ -1093,7 +1157,11 @@ class FilesystemObservationStore:
         source = receipt["source"]
         source_key = receipt["source_key"]
         receipt_id = receipt["receipt_id"]
-        with self.gc_shared_lock(), self._source_lock(source_key):
+        prospective = len(payload) + len(receipt_bytes)
+        with self.gc_shared_lock(), self.capacity_lock(), self._source_lock(
+            source_key
+        ):
+            self.assert_capacity(prospective)
             self._ensure_object(receipt["artifact_ref"], payload)
             self._call_hook("after_object_publish_before_receipt")
             self._publish_receipt(source_key, receipt_id, receipt_bytes)
@@ -1122,10 +1190,13 @@ class FilesystemObservationStore:
 
 
 __all__ = [
+    "CAPACITY_LOCK_NAME",
+    "CAPACITY_RESERVE_BYTES",
     "FilesystemObservationStore",
     "GC_LOCK_NAME",
     "MAX_OBJECT_BYTES",
     "MAX_RECEIPT_BYTES",
+    "ObservationStoreCapacityError",
     "ObservationStoreCollisionError",
     "ObservationStoreError",
     "RECEIPT_SCHEMA_VERSION",

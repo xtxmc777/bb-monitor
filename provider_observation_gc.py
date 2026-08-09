@@ -127,7 +127,7 @@ MAX_ORPHAN_STATE_BYTES = 8 * 1024 * 1024
 _JSON_NAME_RE = re.compile(r"^([0-9a-f]{64})\.json$")
 _SHA256_NAME_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHARD_NAME_RE = re.compile(r"^[0-9a-f]{2}$")
-_LOCK_NAME_RE = re.compile(r"^(?:[0-9a-f]{64}|gc)\.lock$")
+_LOCK_NAME_RE = re.compile(r"^(?:[0-9a-f]{64}|gc|capacity)\.lock$")
 # The store's own publication temporaries: ".<prefix>.tmp-<pid>-<32 hex>".
 # Left behind only by a hard-killed writer.  Counted, never classified as
 # corruption, never removed here.

@@ -31,6 +31,7 @@ if str(PI_ROOT) not in sys.path:
 import provider_observation_gc as gc  # noqa: E402
 import provider_observation_pin as pin  # noqa: E402
 from provider_observation_store import (  # noqa: E402
+    CAPACITY_LOCK_NAME,
     GC_LOCK_NAME,
     FilesystemObservationStore,
     TOOLKIT_HEAD,
@@ -1496,16 +1497,25 @@ class GCLockTests(PlannerTestCase):
     def context(self):
         return multiprocessing.get_context("fork")
 
-    def test_lock_namespace_accepts_only_source_and_gc_locks(self):
+    def test_lock_namespace_accepts_only_the_three_known_lock_names(self):
         store = self.new_store()
         receipt = self.put(store, build_result(), "run-a")
         locks = self.root / "v1" / "locks"
         self.assertEqual(
             sorted(path.name for path in locks.iterdir()),
-            sorted([GC_LOCK_NAME, f"{receipt['source_key']}.lock"]),
+            sorted(
+                [GC_LOCK_NAME, CAPACITY_LOCK_NAME, f"{receipt['source_key']}.lock"]
+            ),
         )
         self.assertIsNotNone(self.plan())
-        for name in ("other.lock", "gc.LOCK", "deadbeef.lock", "gc.lock.bak"):
+        for name in (
+            "other.lock",
+            "gc.LOCK",
+            "capacity.LOCK",
+            "capacity.lock.bak",
+            "deadbeef.lock",
+            "gc.lock.bak",
+        ):
             with self.subTest(name=name):
                 intruder = locks / name
                 write_exact(intruder, b"")

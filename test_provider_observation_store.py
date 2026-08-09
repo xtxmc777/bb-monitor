@@ -43,8 +43,11 @@ from bbprogram.source_snapshot import (  # noqa: E402
 )
 
 from provider_observation_store import (  # noqa: E402
+    CAPACITY_LOCK_NAME,
+    CAPACITY_RESERVE_BYTES,
     FILE_MODE,
     GC_LOCK_NAME,
+    ObservationStoreCapacityError,
     SNAPSHOT_OBJECT_KIND,
     TOOLKIT_HEAD,
     FilesystemObservationStore,
@@ -247,6 +250,18 @@ class BarrierHook:
             self.barrier.wait(timeout=15)
 
 
+def child_source_lock(root, source_key, barrier, result_queue):
+    """Hold one source lock while another child holds a different one."""
+
+    try:
+        store = FilesystemObservationStore(root)
+        with store._source_lock(source_key):
+            barrier.wait(timeout=15)
+        result_queue.put(("ok", source_key))
+    except Exception as exc:
+        result_queue.put(("error", type(exc).__name__, str(exc)))
+
+
 def child_put(root, document, run_id, result_queue, barrier=None):
     try:
         hook = BarrierHook(barrier) if barrier is not None else None
@@ -281,6 +296,43 @@ def child_ensure(root, artifact, barrier, result_queue):
         result_queue.put(("ok", artifact["semantic_sha256"]))
     except Exception as exc:
         result_queue.put(("error", type(exc).__name__, str(exc)))
+
+
+class FakeStatvfs:
+    """Only the two fields the capacity guard is allowed to consult."""
+
+    def __init__(self, available_bytes, block_size=4096):
+        self.f_frsize = block_size
+        self.f_bavail = available_bytes // block_size
+        # Deliberately generous: the guard must not use f_bfree.
+        self.f_bfree = self.f_bavail + (1 << 40) // block_size
+
+
+class CapacityGateHook:
+    def __init__(self, entered, released):
+        self.entered = entered
+        self.released = released
+
+    def __call__(self, event):
+        if event == "after_capacity_lock":
+            self.entered.wait(timeout=60)
+            self.released.wait(timeout=60)
+
+
+def child_put_capacity_gated(root, document, run_id, entered, released, queue):
+    try:
+        store = FilesystemObservationStore(
+            root, _fault_hook=CapacityGateHook(entered, released)
+        )
+        receipt = store.put_observation(
+            artifact_for(document),
+            run_id=run_id,
+            toolkit_head=TOOLKIT_HEAD,
+            raw_byte_count=len(RAW_TEXT.encode()),
+        )
+        queue.put(("ok", receipt["receipt_id"]))
+    except Exception as exc:
+        queue.put(("error", type(exc).__name__, str(exc)))
 
 
 class StoreTests(unittest.TestCase):
@@ -475,6 +527,38 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(all_receipts(self.root)), 1)
 
     def test_different_sources_lock_independently(self):
+        """Source locks stay per-source.
+
+        Since the capacity guard, a *whole* put is serialized earlier by the
+        exclusive capacity lock, so this independence can no longer be observed
+        through two concurrent puts.  It is still a property of the source
+        locks themselves, and it is what keeps a source lock from becoming a
+        second global bottleneck, so it is asserted directly.
+        """
+
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        barrier = context.Barrier(2)
+        keys = (
+            _source_key(source_of(build_result())),
+            _source_key(source_of(build_snapshot(source_suffix="other-catalog"))),
+        )
+        self.assertNotEqual(*keys)
+        processes = [
+            context.Process(
+                target=child_source_lock, args=(str(self.root), key, barrier, queue)
+            )
+            for key in keys
+        ]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(30)
+            self.assertEqual(process.exitcode, 0)
+        results = [queue.get(timeout=5) for _ in processes]
+        self.assertTrue(all(result[0] == "ok" for result in results), results)
+
+    def test_puts_for_different_sources_serialize_on_the_capacity_lock(self):
         context = multiprocessing.get_context("fork")
         queue = context.Queue()
         barrier = context.Barrier(2)
@@ -490,14 +574,17 @@ class StoreTests(unittest.TestCase):
                 args=(str(self.root), second, "parallel", queue, barrier),
             ),
         ]
+        # Both children wait at "after_source_lock" for each other, which can
+        # never happen now: the first holds the exclusive capacity lock for its
+        # whole publication.  The barrier times out, both puts fail, and the
+        # store is left untouched -- serialization, not corruption.
         for process in processes:
             process.start()
         for process in processes:
-            process.join(30)
-            self.assertEqual(process.exitcode, 0)
+            process.join(60)
         results = [queue.get(timeout=5) for _ in processes]
-        self.assertTrue(all(result[0] == "ok" for result in results), results)
-        self.assertEqual(len(all_receipts(self.root)), 2)
+        self.assertTrue(any(result[0] == "error" for result in results), results)
+        self.assertFalse(all_receipts(self.root))
 
     def test_same_object_cas_race_needs_no_object_lock(self):
         context = multiprocessing.get_context("fork")
@@ -770,6 +857,110 @@ class StoreTests(unittest.TestCase):
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
             finally:
                 os.close(other)
+
+    def test_capacity_lock_exists_and_is_private(self):
+        self.new_store()
+        lock = self.root / "v1" / "locks" / CAPACITY_LOCK_NAME
+        self.assertTrue(lock.is_file())
+        self.assertFalse(lock.is_symlink())
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        self.assertEqual(lock.stat().st_size, 0)
+        self.assertEqual(lock.stat().st_uid, os.geteuid())
+        self.assertEqual(CAPACITY_RESERVE_BYTES, 2 * 256 * 1024 * 1024)
+
+    def test_put_is_refused_without_filesystem_headroom(self):
+        store = self.new_store()
+        first = self.put(store, build_result(), "run-a")
+        objects_before = sorted((self.root / "v1" / "objects").glob("**/*.json"))
+        receipts_before = all_receipts(self.root)
+
+        document = build_result(value="c.acme.example")
+        for available in (0, 4096, CAPACITY_RESERVE_BYTES):
+            with self.subTest(available=available), mock.patch.object(
+                os, "fstatvfs", return_value=FakeStatvfs(available)
+            ):
+                with self.assertRaises(ObservationStoreCapacityError):
+                    self.put(store, document, "run-refused")
+        self.assertEqual(
+            sorted((self.root / "v1" / "objects").glob("**/*.json")), objects_before
+        )
+        self.assertEqual(all_receipts(self.root), receipts_before)
+        # The store still works once the headroom is back.
+        self.assertNotEqual(
+            self.put(store, document, "run-after")["receipt_id"], first["receipt_id"]
+        )
+
+    def test_capacity_guard_uses_available_not_free_blocks(self):
+        store = self.new_store()
+        with mock.patch.object(
+            os, "fstatvfs", return_value=FakeStatvfs(0)
+        ):
+            with self.assertRaises(ObservationStoreCapacityError):
+                store.assert_capacity(0)
+        with mock.patch.object(
+            os,
+            "fstatvfs",
+            return_value=FakeStatvfs(CAPACITY_RESERVE_BYTES + 4096),
+        ):
+            store.assert_capacity(0)
+            with self.assertRaises(ObservationStoreCapacityError):
+                store.assert_capacity(8192)
+
+    def test_capacity_admission_is_serialized_between_writers(self):
+        self.new_store()
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        entered = context.Barrier(2)
+        released = context.Barrier(2)
+        process = context.Process(
+            target=child_put_capacity_gated,
+            args=(
+                str(self.root),
+                build_result(),
+                "gated",
+                entered,
+                released,
+                queue,
+            ),
+        )
+        lock = self.root / "v1" / "locks" / CAPACITY_LOCK_NAME
+        process.start()
+        try:
+            entered.wait(timeout=60)
+            fd = os.open(lock, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        finally:
+            released.wait(timeout=60)
+            process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+
+    def test_put_waits_for_an_externally_held_capacity_lock(self):
+        self.new_store()
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        process = context.Process(
+            target=child_put, args=(str(self.root), build_result(), "waiting", queue)
+        )
+        fd = os.open(self.root / "v1" / "locks" / CAPACITY_LOCK_NAME, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            process.start()
+            process.join(2)
+            self.assertTrue(process.is_alive(), "put must wait for the capacity lock")
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+        self.assertEqual(len(all_receipts(self.root)), 1)
 
     def test_protected_paths_are_not_modified(self):
         protected = [

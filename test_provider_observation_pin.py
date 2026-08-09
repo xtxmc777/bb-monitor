@@ -206,6 +206,59 @@ class PinCreationTests(PinTestCase):
         self.assertEqual(queue.get(timeout=10)[0], "ok")
         self.assertEqual(len(list((self.root / "v1" / "pins").glob("*.json"))), 1)
 
+    def test_creation_is_refused_without_filesystem_headroom(self):
+        from provider_observation_store import (
+            CAPACITY_RESERVE_BYTES,
+            ObservationStoreCapacityError,
+        )
+
+        class FakeStatvfs:
+            f_frsize = 4096
+
+            def __init__(self, available_bytes):
+                self.f_bavail = available_bytes // self.f_frsize
+                self.f_bfree = self.f_bavail + (1 << 30)
+
+        with mock.patch.object(os, "fstatvfs", return_value=FakeStatvfs(4096)):
+            with self.assertRaises(ObservationStoreCapacityError):
+                self.create()
+        pins = self.root / "v1" / "pins"
+        self.assertFalse(pins.exists() and any(pins.glob("*.json")))
+        with mock.patch.object(
+            os, "fstatvfs", return_value=FakeStatvfs(CAPACITY_RESERVE_BYTES + 1 << 20)
+        ):
+            document = self.create()
+        self.assertTrue(pin_path(self.root, document["pin_id"]).is_file())
+
+    def test_creation_waits_for_an_externally_held_capacity_lock(self):
+        from provider_observation_store import CAPACITY_LOCK_NAME
+
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        process = context.Process(
+            target=child_create,
+            args=(
+                str(self.root),
+                self.receipt["source_key"],
+                self.receipt["receipt_id"],
+                queue,
+            ),
+        )
+        fd = os.open(self.root / "v1" / "locks" / CAPACITY_LOCK_NAME, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            process.start()
+            process.join(2)
+            self.assertTrue(
+                process.is_alive(), "pin creation must wait for the capacity lock"
+            )
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+
     def test_leftover_temporary_does_not_block_creation(self):
         pins = self.root / "v1" / "pins"
         pins.mkdir(mode=0o700)
