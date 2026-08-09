@@ -131,6 +131,8 @@ ALLOWED_STORE_ATTRIBUTES = frozenset(
         "_sha256_bytes",
         "_validate_directory_stat",
         "_validate_regular_stat",
+        # 7a: the one shared toolkit-root resolution contract.
+        "resolve_toolkit_root",
     }
 )
 

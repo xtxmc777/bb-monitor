@@ -962,6 +962,82 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(queue.get(timeout=10)[0], "ok")
         self.assertEqual(len(all_receipts(self.root)), 1)
 
+    def test_toolkit_root_resolution_contract(self):
+        from provider_observation_store import (
+            LEGACY_TOOLKIT_ROOT,
+            TOOLKIT_ROOT_ENV,
+            resolve_toolkit_root,
+        )
+
+        self.assertEqual(resolve_toolkit_root({}), LEGACY_TOOLKIT_ROOT)
+        self.assertEqual(
+            resolve_toolkit_root({TOOLKIT_ROOT_ENV: str(TOOLKIT_ROOT)}),
+            TOOLKIT_ROOT,
+        )
+
+        parent = Path(self.temporary.name)
+        release = parent / "release"
+        release.mkdir(mode=0o700)
+        self.assertEqual(
+            resolve_toolkit_root({TOOLKIT_ROOT_ENV: str(release)}), release
+        )
+
+        link = parent / "current"
+        link.symlink_to(release, target_is_directory=True)
+        nested = release / "inner"
+        nested.mkdir(mode=0o700)
+        plain_file = parent / "regular"
+        write_exact(plain_file, b"")
+
+        rejected = {
+            "empty": "",
+            "relative": "release",
+            "nonexistent": str(parent / "absent"),
+            "trailing-slash": f"{release}/",
+            "dot-component": f"{parent}/./release",
+            "parent-component": f"{release}/../release",
+            "double-slash": f"{parent}//release",
+            "symlink-leaf": str(link),
+            "symlink-component": str(link / "inner"),
+            "regular-file": str(plain_file),
+            "filesystem-root": "/",
+        }
+        for label, value in rejected.items():
+            with self.subTest(case=label), self.assertRaises(ObservationStoreError):
+                resolve_toolkit_root({TOOLKIT_ROOT_ENV: value})
+
+    def test_store_is_refused_inside_either_resolved_repository(self):
+        from provider_observation_store import (
+            REPOSITORY_ROOT,
+            TOOLKIT_ROOT_ENV,
+        )
+
+        # A synthetic release well outside /home/mich45 proves portability.
+        parent = Path(self.temporary.name)
+        release = parent / "synthetic-toolkit"
+        release.mkdir(mode=0o700)
+        allowed = parent / "outside-store"
+
+        self.assertEqual(REPOSITORY_ROOT, ROOT)
+        with mock.patch.dict(
+            os.environ, {TOOLKIT_ROOT_ENV: str(release)}, clear=False
+        ):
+            for refused in (
+                release / "store",
+                release,
+                ROOT / ".forbidden-store",
+            ):
+                with self.subTest(root=str(refused)), self.assertRaises(
+                    ObservationStoreError
+                ):
+                    FilesystemObservationStore(refused)
+                self.assertFalse((release / "store").exists())
+            # The path policy is what is under test here, so the toolkit codec
+            # is stubbed: a synthetic release is deliberately not a pinned one.
+            store = FilesystemObservationStore(allowed, _codec=object())
+            self.assertTrue((allowed / "v1").is_dir())
+            self.assertIsNotNone(store)
+
     def test_protected_paths_are_not_modified(self):
         protected = [
             ROOT / "monitor.sh",

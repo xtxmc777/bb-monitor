@@ -52,7 +52,7 @@ def fixture_for(source) -> Path:
 def toolkit_bytecode_paths() -> list[Path]:
     return sorted(
         path
-        for path in shadow.TOOLKIT_ROOT.rglob("*")
+        for path in shadow.resolve_toolkit_root().rglob("*")
         if path.name == "__pycache__" or path.suffix == ".pyc"
     )
 

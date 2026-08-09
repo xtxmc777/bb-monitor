@@ -78,8 +78,6 @@ import types
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent
-TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
-PROGRAM_INTELLIGENCE_ROOT = TOOLKIT_ROOT / "program-intelligence"
 
 PLAN_SCHEMA_VERSION = 1
 
@@ -209,8 +207,12 @@ class _Toolkit:
             clock_module = importlib.import_module("bbprogram.clock")
         except Exception as exc:
             raise ObservationGCError("toolkit clock API import failed") from exc
+        try:
+            toolkit_root = _store.resolve_toolkit_root()
+        except _store.ObservationStoreError as exc:
+            raise ObservationGCError("toolkit root is not resolvable") from exc
         expected_clock = (
-            PROGRAM_INTELLIGENCE_ROOT / "bbprogram" / "clock.py"
+            toolkit_root / "program-intelligence" / "bbprogram" / "clock.py"
         ).resolve()
         if Path(clock_module.__file__).resolve() != expected_clock:
             raise ObservationGCError("toolkit clock API resolved outside pin")

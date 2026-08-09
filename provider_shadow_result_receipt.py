@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
 import stat
 import sys
@@ -11,25 +13,86 @@ from collections import Counter
 from pathlib import Path
 
 
-TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
-PROGRAM_INTELLIGENCE_ROOT = TOOLKIT_ROOT / "program-intelligence"
+REPOSITORY_ROOT = Path(__file__).resolve().parent
+STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
 MAX_RESULT_BYTES = 256 * 1024 * 1024
 TRUST_CLASS = "untrusted_upstream"
 
-# -I deliberately excludes caller-controlled import paths. The parent process
-# has already revalidated the exact clean toolkit HEAD immediately before this
-# helper is invoked; this explicit path is the only additional import root.
-sys.path.insert(0, str(PROGRAM_INTELLIGENCE_ROOT))
+# Bound lazily by _load_toolkit_api(); see the note there for why this helper
+# cannot resolve its import root at import time.
+ContractError = None
+dumps = None
+loads = None
+ACCOUNTING_FIELDS = None
+validate_normalization_result = None
+CLOSED_REASON_CODES = None
+CLOSED_REASON_SUBREASONS = None
 
-from bbprogram.jsonio import ContractError, dumps, loads  # noqa: E402
-from bbprogram.normalization_result import (  # noqa: E402
-    ACCOUNTING_FIELDS,
-    validate_normalization_result,
-)
-from bbprogram.provider_reject import (  # noqa: E402
-    CLOSED_REASON_CODES,
-    CLOSED_REASON_SUBREASONS,
-)
+
+def _resolve_toolkit_root() -> Path:
+    """Resolve the toolkit release with the store's single shared contract.
+
+    Loaded by exact path because -I excludes this script's own directory from
+    the import path, exactly as it excludes caller-controlled ones.
+    """
+
+    status = STORE_MODULE_PATH.lstat()
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise ValueError("store module is not regular")
+    if STORE_MODULE_PATH.resolve().parent != REPOSITORY_ROOT:
+        raise ValueError("store module escaped repository")
+    spec = importlib.util.spec_from_file_location(
+        "provider_observation_store_receipt_private", STORE_MODULE_PATH
+    )
+    if spec is None or spec.loader is None:
+        raise ValueError("store module cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.resolve_toolkit_root()
+
+
+def _load_toolkit_api() -> None:
+    """Bind the pinned toolkit API after resolving its release root.
+
+    -I deliberately excludes caller-controlled import paths. The parent process
+    has already revalidated the exact clean toolkit HEAD immediately before this
+    helper is invoked; the resolved release is the only additional import root.
+    """
+
+    global ContractError, dumps, loads
+    global ACCOUNTING_FIELDS, validate_normalization_result
+    global CLOSED_REASON_CODES, CLOSED_REASON_SUBREASONS
+
+    if ContractError is not None:
+        return
+    program_intelligence = _resolve_toolkit_root() / "program-intelligence"
+    sys.path.insert(0, str(program_intelligence))
+    try:
+        jsonio = importlib.import_module("bbprogram.jsonio")
+        normalization_result = importlib.import_module(
+            "bbprogram.normalization_result"
+        )
+        provider_reject = importlib.import_module("bbprogram.provider_reject")
+    finally:
+        try:
+            sys.path.remove(str(program_intelligence))
+        except ValueError:
+            pass
+    for module in (jsonio, normalization_result, provider_reject):
+        if Path(module.__file__).resolve().parent != (
+            program_intelligence / "bbprogram"
+        ).resolve():
+            raise ValueError("toolkit API resolved outside the release")
+
+    ContractError = jsonio.ContractError
+    dumps = jsonio.dumps
+    loads = jsonio.loads
+    ACCOUNTING_FIELDS = normalization_result.ACCOUNTING_FIELDS
+    validate_normalization_result = (
+        normalization_result.validate_normalization_result
+    )
+    CLOSED_REASON_CODES = provider_reject.CLOSED_REASON_CODES
+    CLOSED_REASON_SUBREASONS = provider_reject.CLOSED_REASON_SUBREASONS
 
 
 SOURCE_RECEIPT_FIELDS = (
@@ -113,6 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    try:
+        _load_toolkit_api()
+    except Exception:
+        print("RESULT_RECEIPT: TOOLKIT_UNAVAILABLE", file=sys.stderr)
+        return 3
     try:
         args = build_parser().parse_args(argv)
         result = loads(_read_bounded(args.result))

@@ -8,11 +8,13 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -475,7 +477,7 @@ class ToolkitPinTests(unittest.TestCase):
         normalizer = shadow.verify_toolkit_pin()
         self.assertEqual(
             normalizer,
-            shadow.TOOLKIT_ROOT / shadow.SNAPSHOT_NORMALIZER_RELATIVE,
+            shadow.resolve_toolkit_root() / shadow.SNAPSHOT_NORMALIZER_RELATIVE,
         )
         shadow.verify_normalization_tools()
 
@@ -517,6 +519,111 @@ class ToolkitPinTests(unittest.TestCase):
                     expected_head=head,
                     normalizer_relative=Path("../outside-normalizer"),
                 )
+
+
+class PortableToolkitRootTests(unittest.TestCase):
+    """BB_TOOLKIT_ROOT moves where the release is, never what is accepted."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="bb-portable-root.")
+        self.parent = Path(self.temporary.name)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_unset_environment_keeps_the_legacy_developer_root(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                shadow.resolve_toolkit_root(), Path("/home/mich45/bb-toolkit")
+            )
+        environment = shadow._minimal_environment(python=True)
+        self.assertNotIn("BB_TOOLKIT_ROOT", environment)
+
+    def test_validated_root_is_the_only_variable_added_for_children(self):
+        release = self.parent / "release"
+        release.mkdir(mode=0o700)
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"BB_TOOLKIT_ROOT": str(release), "UNRELATED_SECRET": "must-not-leak"},
+            clear=False,
+        ):
+            self.assertEqual(shadow.resolve_toolkit_root(), release)
+            environment = shadow._minimal_environment(python=True)
+        self.assertEqual(environment["BB_TOOLKIT_ROOT"], str(release))
+        self.assertNotIn("UNRELATED_SECRET", environment)
+        self.assertEqual(
+            set(environment),
+            {
+                "BB_TOOLKIT_ROOT",
+                "LANG",
+                "LC_ALL",
+                "PATH",
+                "PYTHONDONTWRITEBYTECODE",
+                "PYTHONIOENCODING",
+                "PYTHONNOUSERSITE",
+            },
+        )
+
+    def test_invalid_root_is_refused_before_any_request(self):
+        release = self.parent / "release"
+        release.mkdir(mode=0o700)
+        link = self.parent / "current"
+        link.symlink_to(release, target_is_directory=True)
+        regular = self.parent / "file"
+        regular.write_text("", encoding="utf-8")
+
+        class NeverRuns:
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, *_args, **_kwargs):
+                self.calls += 1
+                raise AssertionError("no process may run with an invalid root")
+
+        for label, value in {
+            "relative": "release",
+            "nonexistent": str(self.parent / "absent"),
+            "symlink": str(link),
+            "regular-file": str(regular),
+        }.items():
+            with self.subTest(case=label), unittest.mock.patch.dict(
+                os.environ, {"BB_TOOLKIT_ROOT": value}, clear=False
+            ):
+                runner = NeverRuns()
+                with self.assertRaises(shadow.ToolkitError):
+                    shadow.resolve_toolkit_root()
+                with self.assertRaises(shadow.ToolkitError):
+                    shadow.verify_toolkit_pin()
+                with self.assertRaises(shadow.ShadowError):
+                    shadow.verify_normalization_tools()
+                with self.assertRaises(shadow.ShadowError):
+                    shadow.run_shadow(
+                        evidence_root=self.parent / "evidence",
+                        run_id="invalid-root",
+                        process_runner=runner,
+                    )
+                self.assertEqual(runner.calls, 0)
+
+    def test_every_production_consumer_shares_one_resolution_contract(self):
+        sources = {
+            name: (ROOT / name).read_text(encoding="utf-8")
+            for name in (
+                "provider_shadow.py",
+                "provider_shadow_store_observation.py",
+                "provider_observation_store.py",
+                "provider_observation_gc.py",
+                "provider_shadow_result_receipt.py",
+            )
+        }
+        for name, text in sources.items():
+            with self.subTest(module=name):
+                self.assertNotIn("/home/mich45/bb-github/bb-monitor", text)
+                if name == "provider_observation_store.py":
+                    # The single legacy fallback lives here and nowhere else.
+                    self.assertEqual(text.count("/home/mich45/bb-toolkit"), 1)
+                else:
+                    self.assertNotIn("/home/mich45", text)
+                self.assertIn("resolve_toolkit_root", text)
 
 
 class ProcessBoundaryTests(unittest.TestCase):
@@ -1236,7 +1343,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("complete_candidate_validation_only", text)
 
     def test_temp_and_evidence_paths_must_be_disjoint_from_repositories(self):
-        for path in (ROOT / "shadow", shadow.TOOLKIT_ROOT / "shadow"):
+        for path in (ROOT / "shadow", shadow.resolve_toolkit_root() / "shadow"):
             with self.subTest(path=path), self.assertRaises(shadow.ShadowError):
                 shadow._assert_disjoint(path)
 

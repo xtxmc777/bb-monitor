@@ -336,7 +336,7 @@ class EvidenceV2IntegrationTests(unittest.TestCase):
                     "/usr/bin/python3",
                     "-I",
                     "-B",
-                    str(shadow.TOOLKIT_ROOT / shadow.RESULT_NORMALIZER_RELATIVE),
+                    str(shadow.resolve_toolkit_root() / shadow.RESULT_NORMALIZER_RELATIVE),
                     "--provider",
                     source.provider,
                     "--partition",

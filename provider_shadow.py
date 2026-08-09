@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -30,7 +31,8 @@ from urllib.parse import urlsplit
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 REGISTRY_PATH = REPOSITORY_ROOT / "provider_shadow_sources.json"
 
-TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
+STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
+TOOLKIT_ROOT_ENV = "BB_TOOLKIT_ROOT"
 TOOLKIT_HEAD = "57df06204d528da849944b5039a96c34480c0c04"
 SNAPSHOT_NORMALIZER_RELATIVE = Path(
     "program-intelligence/bin/bb-provider-normalize"
@@ -654,6 +656,51 @@ def _assert_reviewed_source(source: Source) -> None:
         raise ShadowError("provider normalization contract is not reviewed")
 
 
+def _load_store_module():
+    """Import the store module solely for its shared toolkit-root resolver.
+
+    The parent still never parses a provider Result and never splits an
+    observation; that work stays behind the helper process boundary.  This
+    import exists so that all five production consumers share exactly one
+    resolution contract instead of five copies of it.  The module has no
+    import-time side effects: it defines constants and classes only.
+    """
+
+    try:
+        status = STORE_MODULE_PATH.lstat()
+    except OSError as exc:
+        raise ToolkitError(
+            "toolkit_unavailable", "store module is unavailable"
+        ) from exc
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise ToolkitError("toolkit_pin_mismatch", "store module is not regular")
+    if STORE_MODULE_PATH.resolve().parent != REPOSITORY_ROOT.resolve():
+        raise ToolkitError(
+            "toolkit_pin_mismatch", "store module escaped repository"
+        )
+    try:
+        module = importlib.import_module("provider_observation_store")
+    except Exception as exc:
+        raise ToolkitError(
+            "toolkit_unavailable", "store module import failed"
+        ) from exc
+    if Path(module.__file__).resolve() != STORE_MODULE_PATH.resolve():
+        raise ToolkitError(
+            "toolkit_pin_mismatch", "store module resolved outside repository"
+        )
+    return module
+
+
+def resolve_toolkit_root() -> Path:
+    """Resolve the toolkit release lazily, through the one shared contract."""
+
+    store_module = _load_store_module()
+    try:
+        return store_module.resolve_toolkit_root()
+    except store_module.ObservationStoreError as exc:
+        raise ToolkitError("toolkit_pin_mismatch", "toolkit root is invalid") from exc
+
+
 def _minimal_environment(*, python: bool = False, git: bool = False) -> dict:
     environment = {
         "LANG": "C.UTF-8",
@@ -668,6 +715,11 @@ def _minimal_environment(*, python: bool = False, git: bool = False) -> dict:
                 "PYTHONNOUSERSITE": "1",
             }
         )
+        configured = os.environ.get(TOOLKIT_ROOT_ENV)
+        if configured is not None:
+            # Pass on the validated canonical value only, never the caller's
+            # raw string and never anything else from this process.
+            environment[TOOLKIT_ROOT_ENV] = str(resolve_toolkit_root())
     if git:
         environment.update(
             {
@@ -825,12 +877,16 @@ def _git_output(root: Path, *arguments: str) -> str:
 
 
 def verify_toolkit_pin(
-    root: Path = TOOLKIT_ROOT,
+    root: Path | None = None,
     *,
-    expected_root: Path = TOOLKIT_ROOT,
+    expected_root: Path | None = None,
     expected_head: str = TOOLKIT_HEAD,
     normalizer_relative: Path = SNAPSHOT_NORMALIZER_RELATIVE,
 ) -> Path:
+    if root is None or expected_root is None:
+        resolved = resolve_toolkit_root()
+        root = resolved if root is None else root
+        expected_root = resolved if expected_root is None else expected_root
     root = Path(root)
     expected_root = Path(expected_root).resolve()
 
@@ -1526,8 +1582,8 @@ def validate_result_output(
     raw_sha256: str,
     fetched_at: str,
     spool: Path,
-    toolkit_root: Path = TOOLKIT_ROOT,
-    expected_root: Path = TOOLKIT_ROOT,
+    toolkit_root: Path | None = None,
+    expected_root: Path | None = None,
     expected_head: str = TOOLKIT_HEAD,
     process_runner=run_bounded_process,
 ) -> dict:
@@ -1602,8 +1658,8 @@ def normalize_body(
     fetched_at: str,
     spool: Path,
     *,
-    toolkit_root: Path = TOOLKIT_ROOT,
-    expected_root: Path = TOOLKIT_ROOT,
+    toolkit_root: Path | None = None,
+    expected_root: Path | None = None,
     expected_head: str = TOOLKIT_HEAD,
     process_runner=run_bounded_process,
     timeout_seconds: float = NORMALIZER_TIMEOUT_SECONDS,
@@ -2081,7 +2137,7 @@ def _paths_overlap(first: Path, second: Path) -> bool:
 
 def _assert_disjoint(path: Path) -> None:
     resolved = path.resolve(strict=False)
-    for repository in (REPOSITORY_ROOT.resolve(), TOOLKIT_ROOT.resolve()):
+    for repository in (REPOSITORY_ROOT.resolve(), resolve_toolkit_root().resolve()):
         if _path_is_within(resolved, repository) or _path_is_within(
             repository, resolved
         ):

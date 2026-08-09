@@ -31,10 +31,18 @@ STORE_SCHEMA_VERSION = 1
 RECEIPT_SCHEMA_VERSION = 1
 STORE_NAMESPACE = f"v{STORE_SCHEMA_VERSION}"
 
-TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
 TOOLKIT_BRANCH = "main"
 TOOLKIT_HEAD = "57df06204d528da849944b5039a96c34480c0c04"
-MONITOR_ROOT = Path("/home/mich45/bb-github/bb-monitor")
+
+# The monitor root is never configurable: it is wherever this file actually
+# lives, so the "store must be outside the repository" check follows the
+# repository automatically and no operator can point it somewhere false.
+REPOSITORY_ROOT = Path(__file__).resolve().parent
+
+TOOLKIT_ROOT_ENV = "BB_TOOLKIT_ROOT"
+# The only fallback, kept so the existing developer checkout keeps working.
+# A production service must set BB_TOOLKIT_ROOT explicitly.
+LEGACY_TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
 
 RESULT_OBJECT_KIND = "provider_normalization_result_v1"
 SNAPSHOT_OBJECT_KIND = "normalized_source_snapshot_v1"
@@ -116,6 +124,52 @@ class ObservationStoreCollisionError(ObservationStoreError):
 
 class ObservationStoreCapacityError(ObservationStoreError):
     """The filesystem lacks the headroom this write would require."""
+
+
+def resolve_toolkit_root(environ=None):
+    """Return the immutable toolkit release root, fail-closed.
+
+    ``BB_TOOLKIT_ROOT`` selects *where* the release lives; it never changes
+    *what* is accepted there -- branch, exact HEAD, clean worktree and the
+    absence of remotes are still verified by ``verify_pin``.  Resolution is
+    deliberately lazy: a bad value must surface through the caller's normal
+    error path rather than as a traceback while importing this module.
+
+    A symlinked component is refused so that a release directory cannot be
+    swapped underneath a running process; point the variable at the exact
+    release, not at a "current" symlink.
+    """
+
+    environ = os.environ if environ is None else environ
+    configured = environ.get(TOOLKIT_ROOT_ENV)
+    if configured is None:
+        return LEGACY_TOOLKIT_ROOT
+    if not isinstance(configured, str) or not configured:
+        raise ObservationStoreError("toolkit root override is empty")
+    if not os.path.isabs(configured):
+        raise ObservationStoreError("toolkit root override must be absolute")
+    if os.path.normpath(configured) != configured:
+        raise ObservationStoreError("toolkit root override is not canonical")
+    path = Path(configured)
+    components = path.parts[1:]
+    if not components:
+        raise ObservationStoreError("toolkit root override is a filesystem root")
+    current = Path(path.parts[0])
+    for component in components:
+        current = current / component
+        try:
+            status = os.lstat(current)
+        except OSError as exc:
+            raise ObservationStoreError(
+                "toolkit root override is unavailable"
+            ) from exc
+        if stat.S_ISLNK(status.st_mode):
+            raise ObservationStoreError(
+                "toolkit root override traverses a symlink"
+            )
+        if not stat.S_ISDIR(status.st_mode):
+            raise ObservationStoreError("toolkit root override is not a directory")
+    return path
 
 
 def _canonical_bytes(document):
@@ -250,8 +304,8 @@ def _read_bounded_regular(fd, expected_size, maximum, *, label):
 class _ToolkitArtifactCodec:
     """Narrow adapter to the exact pinned toolkit Artifact v1 API."""
 
-    def __init__(self, root=TOOLKIT_ROOT, head=TOOLKIT_HEAD):
-        self.root = Path(root)
+    def __init__(self, root=None, head=TOOLKIT_HEAD):
+        self.root = Path(root) if root is not None else resolve_toolkit_root()
         self.head = head
         self.pi_root = self.root / "program-intelligence"
         self._artifact_module = None
@@ -400,7 +454,7 @@ class FilesystemObservationStore:
             raise ObservationStoreError("store root contains path traversal")
         normalized = Path(os.path.normpath(raw))
 
-        for protected in (MONITOR_ROOT, TOOLKIT_ROOT):
+        for protected in (REPOSITORY_ROOT, resolve_toolkit_root()):
             protected = protected.resolve()
             try:
                 normalized.relative_to(protected)
@@ -1202,4 +1256,6 @@ __all__ = [
     "RECEIPT_SCHEMA_VERSION",
     "STORE_SCHEMA_VERSION",
     "TOOLKIT_HEAD",
+    "TOOLKIT_ROOT_ENV",
+    "resolve_toolkit_root",
 ]

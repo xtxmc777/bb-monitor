@@ -15,9 +15,7 @@ import sys
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
-TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
 TOOLKIT_HEAD = "57df06204d528da849944b5039a96c34480c0c04"
-PROGRAM_INTELLIGENCE_ROOT = TOOLKIT_ROOT / "program-intelligence"
 
 ACK_SCHEMA_VERSION = 1
 MAX_INPUT_BYTES = 256 * 1024 * 1024
@@ -59,18 +57,23 @@ def _load_store_module():
     return module
 
 
-def _artifact_modules_after_store_pin():
+def _artifact_modules_after_store_pin(store_module):
     try:
         artifact_module = importlib.import_module("bbprogram.observation_artifact")
         jsonio_module = importlib.import_module("bbprogram.jsonio")
     except Exception as exc:
         raise HelperError("toolkit artifact API import failed") from exc
+    try:
+        # The same resolver the store itself used, re-validated here.
+        program_intelligence = (
+            store_module.resolve_toolkit_root() / "program-intelligence"
+        )
+    except Exception as exc:
+        raise HelperError("toolkit root is not resolvable") from exc
     expected_artifact = (
-        PROGRAM_INTELLIGENCE_ROOT / "bbprogram" / "observation_artifact.py"
+        program_intelligence / "bbprogram" / "observation_artifact.py"
     ).resolve()
-    expected_jsonio = (
-        PROGRAM_INTELLIGENCE_ROOT / "bbprogram" / "jsonio.py"
-    ).resolve()
+    expected_jsonio = (program_intelligence / "bbprogram" / "jsonio.py").resolve()
     if Path(artifact_module.__file__).resolve() != expected_artifact:
         raise HelperError("artifact API resolved outside toolkit")
     if Path(jsonio_module.__file__).resolve() != expected_jsonio:
@@ -154,7 +157,7 @@ def _put(args, store_module):
         raise HelperError("raw byte count is outside bound")
 
     store = store_module.FilesystemObservationStore(args.store_root)
-    artifact_module, jsonio_module = _artifact_modules_after_store_pin()
+    artifact_module, jsonio_module = _artifact_modules_after_store_pin(store_module)
     document = _read_document(args.observation, jsonio_module)
     try:
         artifact = artifact_module.split_validated_observation(document)
