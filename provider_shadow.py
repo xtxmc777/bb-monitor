@@ -31,20 +31,35 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent
 REGISTRY_PATH = REPOSITORY_ROOT / "provider_shadow_sources.json"
 
 TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
-TOOLKIT_HEAD = "fabd82f26a74714803044b53413f6f640568bdc7"
-NORMALIZER_RELATIVE = Path(
+TOOLKIT_HEAD = "89fc2e832bff85d178bb89694f60055d3e8b443f"
+SNAPSHOT_NORMALIZER_RELATIVE = Path(
     "program-intelligence/bin/bb-provider-normalize"
 )
+RESULT_NORMALIZER_RELATIVE = Path(
+    "program-intelligence/bin/bb-provider-normalize-result"
+)
+RESULT_VALIDATOR_RELATIVE = Path(
+    "program-intelligence/bbprogram/normalization_result.py"
+)
+RESULT_RECEIPT_HELPER = REPOSITORY_ROOT / "provider_shadow_result_receipt.py"
+
+CONTRACT_SNAPSHOT_V1 = "normalized_source_snapshot_v1"
+CONTRACT_RESULT_V1 = "provider_normalization_result_v1"
+NORMALIZER_BY_CONTRACT = {
+    CONTRACT_SNAPSHOT_V1: SNAPSHOT_NORMALIZER_RELATIVE,
+    CONTRACT_RESULT_V1: RESULT_NORMALIZER_RELATIVE,
+}
 
 PYTHON = Path("/usr/bin/python3")
 CURL = Path("/usr/bin/curl")
 GIT = Path("/usr/bin/git")
 MINIMUM_CURL_VERSION = (8, 4, 0)
 
-# Source of truth: bb-toolkit fabd82f, bbprogram/provider_base.py.
+# Source of truth: bb-toolkit 89fc2e8, bbprogram/provider_base.py.
 MAX_RAW_BYTES = 64 * 1024 * 1024
 MAX_NORMALIZER_STDOUT_BYTES = 256 * 1024 * 1024
 MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
+MAX_RESULT_RECEIPT_STDOUT_BYTES = 64 * 1024
 MAX_CURL_STDOUT_BYTES = 32
 MAX_CURL_STDERR_BYTES = 64 * 1024
 
@@ -56,33 +71,50 @@ POLL_INTERVAL_SECONDS = 0.02
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
-STATUS_SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
-STATUS_REJECT = "REJECT"
-STATUS_FORMAT_DRIFT = "FORMAT_DRIFT"
-STATUS_NORMALIZED = "NORMALIZED"
-STATUSES = frozenset(
+TRANSPORT_FETCHED = "FETCHED"
+TRANSPORT_SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
+TRANSPORT_STATUSES = frozenset(
+    {TRANSPORT_FETCHED, TRANSPORT_SOURCE_UNAVAILABLE}
+)
+
+NORMALIZATION_NOT_RUN = "NOT_RUN"
+NORMALIZATION_COMPLETE = "COMPLETE_CANDIDATE"
+NORMALIZATION_INCOMPLETE = "INCOMPLETE_CANDIDATE"
+NORMALIZATION_FORMAT_DRIFT = "FORMAT_DRIFT"
+NORMALIZATION_REJECTED = "REJECTED"
+NORMALIZATION_EXECUTION_FAILED = "EXECUTION_FAILED"
+NORMALIZATION_STATUSES = frozenset(
     {
-        STATUS_SOURCE_UNAVAILABLE,
-        STATUS_REJECT,
-        STATUS_FORMAT_DRIFT,
-        STATUS_NORMALIZED,
+        NORMALIZATION_NOT_RUN,
+        NORMALIZATION_COMPLETE,
+        NORMALIZATION_INCOMPLETE,
+        NORMALIZATION_FORMAT_DRIFT,
+        NORMALIZATION_REJECTED,
+        NORMALIZATION_EXECUTION_FAILED,
     }
+)
+
+DECISION_NOT_EVALUATED = "NOT_EVALUATED"
+DECISION_HOLD = "HOLD"
+DECISION_STATUSES = frozenset(
+    {DECISION_NOT_EVALUATED, DECISION_HOLD}
 )
 
 REASON_CODES = frozenset(
     {
         "body_too_large",
+        "complete_candidate_validation_only",
         "empty_body",
         "html_body",
         "http_non_2xx",
         "http_redirect",
+        "incomplete_candidate_hold",
         "invalid_utf8",
         "normalizer_execution_failed",
         "normalizer_output_mismatch",
         "normalizer_output_too_large",
         "normalizer_rejected",
         "normalizer_timeout",
-        "normalized_validation_only",
         "provider_format_drift",
         "toolkit_dirty",
         "toolkit_pin_mismatch",
@@ -122,26 +154,37 @@ CLOSED_REJECT_CODES = frozenset(CLOSED_REJECT_SUBREASONS)
 
 RECEIPT_FIELDS = frozenset(
     {
-        "asset_type_counts",
         "byte_count",
+        "candidate_program_count",
+        "candidate_scope_observation_count",
+        "canonical_candidate_record_count",
+        "completeness",
+        "conflict_group_count",
+        "conflict_scope_observation_count",
+        "decision_status",
         "duration_seconds",
         "endpoint",
+        "evidence_schema_version",
         "fetched_at",
+        "hold_reason_counts",
         "http_code",
-        "in_scope_count",
         "logical_provider",
+        "normalization_contract",
+        "normalization_status",
         "normalizer_version",
-        "out_of_scope_count",
         "partition",
-        "program_count",
         "provider",
+        "quarantine_reason_counts",
+        "quarantine_record_count",
+        "quarantined_scope_observation_count",
         "raw_sha256",
+        "raw_program_count",
+        "raw_scope_observation_count",
         "reason_code",
         "reject_code",
         "reject_subreason",
         "schema_variant",
         "scope_record_count",
-        "semantic_sha256",
         "semantics",
         "source_id",
         "transport_status",
@@ -197,6 +240,40 @@ ASSET_TYPES = (
 SCOPE_STATUSES = ("in_scope", "out_of_scope")
 TRUST_CLASS = "untrusted_upstream"
 NORMALIZER_VERSION = "bb-provider-normalize-v2"
+RESULT_ACCOUNTING_FIELDS = (
+    "candidate_program_count",
+    "candidate_scope_observation_count",
+    "canonical_candidate_record_count",
+    "conflict_group_count",
+    "conflict_scope_observation_count",
+    "quarantine_record_count",
+    "quarantined_scope_observation_count",
+    "raw_program_count",
+    "raw_scope_observation_count",
+)
+RESULT_RECEIPT_SOURCE_FIELDS = frozenset(
+    {
+        "fetched_at",
+        "normalizer_version",
+        "partition",
+        "provider",
+        "raw_sha256",
+        "schema_variant",
+        "semantics",
+        "source_id",
+        "trust_class",
+    }
+)
+RESULT_RECEIPT_FIELDS = frozenset(
+    {
+        "accounting",
+        "completeness",
+        "hold_reason_counts",
+        "quarantine_reason_counts",
+        "receipt_schema_version",
+        "source",
+    }
+)
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -206,6 +283,7 @@ REGISTRY_FIELDS = frozenset(
     {
         "endpoint",
         "logical_provider",
+        "normalization_contract",
         "normalizer_version",
         "partition",
         "provider",
@@ -223,6 +301,7 @@ EXPECTED_SOURCES = {
         "source_id": "arkadiyt:bounty-targets-data:bugcrowd",
         "schema_variant": "arkadiyt-bugcrowd-v2",
         "semantics": "program_scope",
+        "normalization_contract": CONTRACT_RESULT_V1,
         "upstream_id": "arkadiyt",
     },
     ("arkadiyt/bounty-targets-data", "federacy"): {
@@ -231,6 +310,7 @@ EXPECTED_SOURCES = {
         "source_id": "arkadiyt:bounty-targets-data:federacy",
         "schema_variant": "arkadiyt-federacy-v2",
         "semantics": "program_scope",
+        "normalization_contract": CONTRACT_RESULT_V1,
         "upstream_id": "arkadiyt",
     },
     ("arkadiyt/bounty-targets-data", "hackerone"): {
@@ -239,6 +319,7 @@ EXPECTED_SOURCES = {
         "source_id": "arkadiyt:bounty-targets-data:hackerone",
         "schema_variant": "arkadiyt-hackerone-v2",
         "semantics": "program_scope",
+        "normalization_contract": CONTRACT_RESULT_V1,
         "upstream_id": "arkadiyt",
     },
     ("arkadiyt/bounty-targets-data", "intigriti"): {
@@ -247,6 +328,7 @@ EXPECTED_SOURCES = {
         "source_id": "arkadiyt:bounty-targets-data:intigriti",
         "schema_variant": "arkadiyt-intigriti-v2",
         "semantics": "program_scope",
+        "normalization_contract": CONTRACT_RESULT_V1,
         "upstream_id": "arkadiyt",
     },
     ("arkadiyt/bounty-targets-data", "yeswehack"): {
@@ -255,6 +337,7 @@ EXPECTED_SOURCES = {
         "source_id": "arkadiyt:bounty-targets-data:yeswehack",
         "schema_variant": "arkadiyt-yeswehack-v2",
         "semantics": "program_scope",
+        "normalization_contract": CONTRACT_RESULT_V1,
         "upstream_id": "arkadiyt",
     },
     ("projectdiscovery/public-bugbounty-programs", "catalog"): {
@@ -263,6 +346,7 @@ EXPECTED_SOURCES = {
         "source_id": "projectdiscovery:public-bugbounty-programs:catalog",
         "schema_variant": "projectdiscovery-dist-data-v2",
         "semantics": "catalog_discovery",
+        "normalization_contract": CONTRACT_SNAPSHOT_V1,
         "upstream_id": "projectdiscovery",
     },
 }
@@ -289,6 +373,7 @@ class Source:
     semantics: str
     upstream_id: str
     logical_provider: str
+    normalization_contract: str
 
     @property
     def source_key(self) -> str:
@@ -315,7 +400,8 @@ class ProcessOutcome:
 
 @dataclass(frozen=True)
 class FetchOutcome:
-    status: str
+    transport_status: str
+    normalization_status: str
     reason_code: str | None
     http_code: int | None
     raw_sha256: str | None
@@ -325,9 +411,9 @@ class FetchOutcome:
 
 @dataclass(frozen=True)
 class NormalizationOutcome:
-    status: str
+    normalization_status: str
     reason_code: str
-    snapshot: dict | None = None
+    summary: dict | None = None
     reject_code: str | None = None
     reject_subreason: str | None = None
 
@@ -459,8 +545,8 @@ def load_registry(path: Path = REGISTRY_PATH) -> tuple[Source, ...]:
         "sources",
     }:
         raise ShadowError("provider registry root contract changed")
-    if document["schema_version"] != 1:
-        raise ShadowError("provider registry schema_version must be 1")
+    if document["schema_version"] != 2:
+        raise ShadowError("provider registry schema_version must be 2")
 
     rows = document["sources"]
     if not isinstance(rows, list) or len(rows) != 6:
@@ -517,6 +603,7 @@ def _assert_reviewed_source(source: Source) -> None:
     actual = {
         "endpoint": source.endpoint,
         "logical_provider": source.logical_provider,
+        "normalization_contract": source.normalization_contract,
         "normalizer_version": source.normalizer_version,
         "schema_variant": source.schema_variant,
         "semantics": source.semantics,
@@ -529,6 +616,8 @@ def _assert_reviewed_source(source: Source) -> None:
     }
     if actual != required:
         raise ShadowError("transport reviewed source contract changed")
+    if source.normalization_contract not in NORMALIZER_BY_CONTRACT:
+        raise ShadowError("provider normalization contract is not reviewed")
 
 
 def _minimal_environment(*, python: bool = False, git: bool = False) -> dict:
@@ -706,7 +795,7 @@ def verify_toolkit_pin(
     *,
     expected_root: Path = TOOLKIT_ROOT,
     expected_head: str = TOOLKIT_HEAD,
-    normalizer_relative: Path = NORMALIZER_RELATIVE,
+    normalizer_relative: Path = SNAPSHOT_NORMALIZER_RELATIVE,
 ) -> Path:
     root = Path(root)
     expected_root = Path(expected_root).resolve()
@@ -736,6 +825,33 @@ def verify_toolkit_pin(
     if resolved != resolved_normalizer and resolved not in resolved_normalizer.parents:
         raise ToolkitError("toolkit_pin_mismatch", "normalizer escaped toolkit")
     return resolved_normalizer
+
+
+def verify_normalization_tools() -> None:
+    """Refuse a run before transport unless every reviewed tool is pinned."""
+
+    for relative in (
+        SNAPSHOT_NORMALIZER_RELATIVE,
+        RESULT_NORMALIZER_RELATIVE,
+        RESULT_VALIDATOR_RELATIVE,
+    ):
+        verify_toolkit_pin(normalizer_relative=relative)
+    try:
+        helper_status = RESULT_RECEIPT_HELPER.lstat()
+    except OSError as exc:
+        raise ToolkitError(
+            "toolkit_unavailable", "result receipt helper is unavailable"
+        ) from exc
+    if stat.S_ISLNK(helper_status.st_mode) or not stat.S_ISREG(
+        helper_status.st_mode
+    ):
+        raise ToolkitError(
+            "toolkit_pin_mismatch", "result receipt helper is not regular"
+        )
+    if RESULT_RECEIPT_HELPER.resolve().parent != REPOSITORY_ROOT.resolve():
+        raise ToolkitError(
+            "toolkit_pin_mismatch", "result receipt helper escaped repository"
+        )
 
 
 def _read_bounded(path: Path, limit: int) -> bytes:
@@ -830,7 +946,8 @@ def fetch_source(
 
     if byte_count > max_raw_bytes or outcome.returncode == 63:
         return FetchOutcome(
-            STATUS_REJECT,
+            TRANSPORT_SOURCE_UNAVAILABLE,
+            NORMALIZATION_NOT_RUN,
             "body_too_large",
             http_code,
             None,
@@ -839,7 +956,8 @@ def fetch_source(
         )
     if outcome.stdout_too_large or outcome.stderr_too_large:
         return FetchOutcome(
-            STATUS_SOURCE_UNAVAILABLE,
+            TRANSPORT_SOURCE_UNAVAILABLE,
+            NORMALIZATION_NOT_RUN,
             "transport_output_too_large",
             http_code,
             None,
@@ -848,7 +966,8 @@ def fetch_source(
         )
     if outcome.timed_out or outcome.returncode == 28:
         return FetchOutcome(
-            STATUS_SOURCE_UNAVAILABLE,
+            TRANSPORT_SOURCE_UNAVAILABLE,
+            NORMALIZATION_NOT_RUN,
             "transport_timeout",
             http_code,
             None,
@@ -857,7 +976,8 @@ def fetch_source(
         )
     if outcome.spawn_failed:
         return FetchOutcome(
-            STATUS_SOURCE_UNAVAILABLE,
+            TRANSPORT_SOURCE_UNAVAILABLE,
+            NORMALIZATION_NOT_RUN,
             "transport_error",
             http_code,
             None,
@@ -871,7 +991,8 @@ def fetch_source(
             else "transport_error"
         )
         return FetchOutcome(
-            STATUS_SOURCE_UNAVAILABLE,
+            TRANSPORT_SOURCE_UNAVAILABLE,
+            NORMALIZATION_NOT_RUN,
             reason,
             http_code,
             None,
@@ -880,7 +1001,8 @@ def fetch_source(
         )
     if http_code is None:
         return FetchOutcome(
-            STATUS_SOURCE_UNAVAILABLE,
+            TRANSPORT_SOURCE_UNAVAILABLE,
+            NORMALIZATION_NOT_RUN,
             "transport_metadata_invalid",
             None,
             None,
@@ -890,7 +1012,8 @@ def fetch_source(
     if not 200 <= http_code <= 299:
         reason = "http_redirect" if 300 <= http_code <= 399 else "http_non_2xx"
         return FetchOutcome(
-            STATUS_SOURCE_UNAVAILABLE,
+            TRANSPORT_SOURCE_UNAVAILABLE,
+            NORMALIZATION_NOT_RUN,
             reason,
             http_code,
             None,
@@ -904,7 +1027,8 @@ def fetch_source(
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return FetchOutcome(
-            STATUS_REJECT,
+            TRANSPORT_FETCHED,
+            NORMALIZATION_REJECTED,
             "invalid_utf8",
             http_code,
             digest,
@@ -914,7 +1038,8 @@ def fetch_source(
     stripped = text.lstrip("\ufeff \t\r\n")
     if not stripped:
         return FetchOutcome(
-            STATUS_REJECT,
+            TRANSPORT_FETCHED,
+            NORMALIZATION_REJECTED,
             "empty_body",
             http_code,
             digest,
@@ -923,7 +1048,8 @@ def fetch_source(
         )
     if stripped.lower().startswith(HTML_PREFIXES):
         return FetchOutcome(
-            STATUS_REJECT,
+            TRANSPORT_FETCHED,
+            NORMALIZATION_REJECTED,
             "html_body",
             http_code,
             digest,
@@ -931,7 +1057,8 @@ def fetch_source(
             fetched_at,
         )
     return FetchOutcome(
-        STATUS_NORMALIZED,
+        TRANSPORT_FETCHED,
+        NORMALIZATION_NOT_RUN,
         None,
         http_code,
         digest,
@@ -946,6 +1073,128 @@ def _validate_count_map(document, keys, *, label: str) -> dict:
     return {
         key: _nonnegative_integer(document[key], label=f"{label}.{key}")
         for key in keys
+    }
+
+
+def _reason_pair_from_key(key: object) -> tuple[str, str | None]:
+    if not isinstance(key, str) or not key or len(key) > 200:
+        raise ShadowError("result reason count key is not bounded")
+    parts = key.split(":")
+    if len(parts) == 1:
+        pair = (parts[0], None)
+    elif len(parts) == 2:
+        pair = (parts[0], parts[1])
+    else:
+        raise ShadowError("result reason count key is not closed")
+    if not _valid_closed_reject_pair(*pair):
+        raise ShadowError("result reason count key is not closed")
+    return pair
+
+
+def _validate_reason_counts(document, *, label: str, quarantine=False) -> dict:
+    if not isinstance(document, dict):
+        raise ShadowError(f"{label} is not an object")
+    prepared = {}
+    for key in sorted(document):
+        reason_code, _subreason = _reason_pair_from_key(key)
+        if quarantine and reason_code != (
+            "provider_target_canonicalization_rejected"
+        ):
+            raise ShadowError("quarantine reason count is not record-local")
+        value = _nonnegative_integer(document[key], label=f"{label}.{key}")
+        if value == 0:
+            raise ShadowError(f"{label} contains a zero count")
+        prepared[key] = value
+    if document != prepared:
+        raise ShadowError(f"{label} is not deterministically sorted")
+    return prepared
+
+
+def validate_result_receipt(
+    receipt,
+    *,
+    source: Source,
+    raw_sha256: str,
+    fetched_at: str,
+) -> dict:
+    """Validate only the scrubbed helper protocol, never Result v1 itself."""
+
+    if not isinstance(receipt, dict) or set(receipt) != RESULT_RECEIPT_FIELDS:
+        raise ShadowError("result receipt top-level schema mismatch")
+    if receipt["receipt_schema_version"] != 1:
+        raise ShadowError("result receipt schema version mismatch")
+    result_source = receipt["source"]
+    if not isinstance(result_source, dict) or set(result_source) != (
+        RESULT_RECEIPT_SOURCE_FIELDS
+    ):
+        raise ShadowError("result receipt source schema mismatch")
+    expected_source = {
+        "fetched_at": fetched_at,
+        "normalizer_version": source.normalizer_version,
+        "partition": source.partition,
+        "provider": source.provider,
+        "raw_sha256": raw_sha256,
+        "schema_variant": source.schema_variant,
+        "semantics": source.semantics,
+        "source_id": source.source_id,
+        "trust_class": TRUST_CLASS,
+    }
+    if result_source != expected_source:
+        raise ShadowError("result receipt source identity mismatch")
+
+    accounting = _validate_count_map(
+        receipt["accounting"],
+        RESULT_ACCOUNTING_FIELDS,
+        label="result receipt accounting",
+    )
+    if accounting["raw_program_count"] != accounting[
+        "candidate_program_count"
+    ]:
+        raise ShadowError("result receipt program accounting mismatch")
+    scope_total = (
+        accounting["candidate_scope_observation_count"]
+        + accounting["quarantined_scope_observation_count"]
+        + accounting["conflict_scope_observation_count"]
+    )
+    if accounting["raw_scope_observation_count"] != scope_total:
+        raise ShadowError("result receipt scope accounting mismatch")
+
+    quarantine_counts = _validate_reason_counts(
+        receipt["quarantine_reason_counts"],
+        label="quarantine_reason_counts",
+        quarantine=True,
+    )
+    hold_counts = _validate_reason_counts(
+        receipt["hold_reason_counts"],
+        label="hold_reason_counts",
+    )
+    if sum(quarantine_counts.values()) != accounting[
+        "quarantined_scope_observation_count"
+    ]:
+        raise ShadowError("quarantine reason counts disagree with accounting")
+    if any(value != 1 for value in hold_counts.values()):
+        raise ShadowError("hold reason counts are not set-like")
+
+    completeness = receipt["completeness"]
+    if not isinstance(completeness, bool):
+        raise ShadowError("result receipt completeness is not boolean")
+    expected_complete = (
+        accounting["quarantine_record_count"] == 0
+        and accounting["quarantined_scope_observation_count"] == 0
+        and accounting["conflict_group_count"] == 0
+        and accounting["conflict_scope_observation_count"] == 0
+        and not quarantine_counts
+        and not hold_counts
+    )
+    if completeness != expected_complete:
+        raise ShadowError("result receipt completeness mismatch")
+
+    return {
+        **accounting,
+        "completeness": completeness,
+        "hold_reason_counts": hold_counts,
+        "quarantine_reason_counts": quarantine_counts,
+        "scope_record_count": accounting["canonical_candidate_record_count"],
     }
 
 
@@ -1034,13 +1283,97 @@ def validate_snapshot_output(
         raise ShadowError("normalized snapshot semantic SHA mismatch")
 
     return {
-        "asset_type_counts": asset_counts,
-        "in_scope_count": scope_counts["in_scope"],
-        "out_of_scope_count": scope_counts["out_of_scope"],
-        "program_count": program_count,
+        "candidate_program_count": program_count,
+        "candidate_scope_observation_count": scope_count,
+        "canonical_candidate_record_count": scope_count,
+        "completeness": True,
+        "conflict_group_count": 0,
+        "conflict_scope_observation_count": 0,
+        "hold_reason_counts": {},
+        "quarantine_reason_counts": {},
+        "quarantine_record_count": 0,
+        "quarantined_scope_observation_count": 0,
+        "raw_program_count": program_count,
+        "raw_scope_observation_count": scope_count,
         "scope_record_count": scope_count,
-        "semantic_sha256": semantic_sha,
     }
+
+
+def validate_result_output(
+    result_path: Path,
+    *,
+    source: Source,
+    raw_sha256: str,
+    fetched_at: str,
+    spool: Path,
+    toolkit_root: Path = TOOLKIT_ROOT,
+    expected_root: Path = TOOLKIT_ROOT,
+    expected_head: str = TOOLKIT_HEAD,
+    process_runner=run_bounded_process,
+) -> dict:
+    """Use the pinned toolkit validator and accept only its scrubbed receipt."""
+
+    verify_toolkit_pin(
+        toolkit_root,
+        expected_root=expected_root,
+        expected_head=expected_head,
+        normalizer_relative=RESULT_VALIDATOR_RELATIVE,
+    )
+    try:
+        helper_status = RESULT_RECEIPT_HELPER.lstat()
+    except OSError as exc:
+        raise ShadowError("result receipt helper is unavailable") from exc
+    if stat.S_ISLNK(helper_status.st_mode) or not stat.S_ISREG(
+        helper_status.st_mode
+    ):
+        raise ShadowError("result receipt helper is not regular")
+    if RESULT_RECEIPT_HELPER.resolve().parent != REPOSITORY_ROOT.resolve():
+        raise ShadowError("result receipt helper escaped repository")
+
+    stdout_path = spool / "result-receipt-stdout.json"
+    stderr_path = spool / "result-receipt-stderr.txt"
+    outcome = process_runner(
+        argv=[
+            str(PYTHON),
+            "-I",
+            "-B",
+            str(RESULT_RECEIPT_HELPER),
+            str(result_path),
+        ],
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+        timeout_seconds=NORMALIZER_TIMEOUT_SECONDS,
+        stdout_limit=MAX_RESULT_RECEIPT_STDOUT_BYTES,
+        stderr_limit=MAX_NORMALIZER_STDERR_BYTES,
+        environment=_minimal_environment(python=True),
+        cwd=spool,
+    )
+    if (
+        outcome.returncode != 0
+        or outcome.timed_out
+        or outcome.stdout_too_large
+        or outcome.stderr_too_large
+        or outcome.spawn_failed
+    ):
+        raise ShadowError("result receipt validation failed")
+    try:
+        stderr = _read_bounded(
+            stderr_path, MAX_NORMALIZER_STDERR_BYTES
+        ).decode("utf-8")
+        stdout = _read_bounded(
+            stdout_path, MAX_RESULT_RECEIPT_STDOUT_BYTES
+        ).decode("utf-8")
+        if stderr:
+            raise ShadowError("result receipt validator wrote stderr")
+        receipt = _strict_json(stdout, label="result receipt stdout")
+        return validate_result_receipt(
+            receipt,
+            source=source,
+            raw_sha256=raw_sha256,
+            fetched_at=fetched_at,
+        )
+    except (OSError, UnicodeError, ShadowError) as exc:
+        raise ShadowError("result receipt output mismatch") from exc
 
 
 def normalize_body(
@@ -1056,6 +1389,7 @@ def normalize_body(
     timeout_seconds: float = NORMALIZER_TIMEOUT_SECONDS,
     stdout_limit: int = MAX_NORMALIZER_STDOUT_BYTES,
     stderr_limit: int = MAX_NORMALIZER_STDERR_BYTES,
+    result_validator=validate_result_output,
 ) -> NormalizationOutcome:
     _bounded_positive_number(
         timeout_seconds,
@@ -1077,9 +1411,14 @@ def normalize_body(
             toolkit_root,
             expected_root=expected_root,
             expected_head=expected_head,
+            normalizer_relative=NORMALIZER_BY_CONTRACT[
+                source.normalization_contract
+            ],
         )
     except ToolkitError as exc:
-        return NormalizationOutcome(STATUS_REJECT, exc.reason_code)
+        return NormalizationOutcome(
+            NORMALIZATION_EXECUTION_FAILED, exc.reason_code
+        )
 
     stdout_path = spool / "normalizer-stdout.json"
     stderr_path = spool / "normalizer-stderr.txt"
@@ -1110,91 +1449,126 @@ def normalize_body(
     )
     if outcome.stdout_too_large or outcome.stderr_too_large:
         return NormalizationOutcome(
-            STATUS_REJECT, "normalizer_output_too_large"
+            NORMALIZATION_EXECUTION_FAILED, "normalizer_output_too_large"
         )
     if outcome.timed_out:
-        return NormalizationOutcome(STATUS_REJECT, "normalizer_timeout")
+        return NormalizationOutcome(
+            NORMALIZATION_EXECUTION_FAILED, "normalizer_timeout"
+        )
     if outcome.spawn_failed:
         return NormalizationOutcome(
-            STATUS_REJECT, "normalizer_execution_failed"
+            NORMALIZATION_EXECUTION_FAILED, "normalizer_execution_failed"
         )
 
     try:
         stderr = _read_bounded(stderr_path, stderr_limit).decode("utf-8")
     except (OSError, UnicodeError, ShadowError):
         return NormalizationOutcome(
-            STATUS_REJECT, "normalizer_output_mismatch"
+            NORMALIZATION_EXECUTION_FAILED, "normalizer_output_mismatch"
         )
     if outcome.returncode == 3:
         if stderr == FORMAT_DRIFT_STDERR:
             return NormalizationOutcome(
-                STATUS_FORMAT_DRIFT, "provider_format_drift"
+                NORMALIZATION_FORMAT_DRIFT, "provider_format_drift"
             )
         blocked = _parse_closed_reject(stderr)
         if blocked is not None:
             reject_code, reject_subreason = blocked
             return NormalizationOutcome(
-                STATUS_REJECT,
+                NORMALIZATION_REJECTED,
                 "normalizer_rejected",
                 reject_code=reject_code,
                 reject_subreason=reject_subreason,
             )
-        return NormalizationOutcome(STATUS_REJECT, "normalizer_rejected")
+        return NormalizationOutcome(
+            NORMALIZATION_REJECTED, "normalizer_rejected"
+        )
     if outcome.returncode != 0:
         return NormalizationOutcome(
-            STATUS_REJECT, "normalizer_execution_failed"
+            NORMALIZATION_EXECUTION_FAILED, "normalizer_execution_failed"
         )
     if stderr:
         return NormalizationOutcome(
-            STATUS_REJECT, "normalizer_output_mismatch"
+            NORMALIZATION_EXECUTION_FAILED, "normalizer_output_mismatch"
         )
 
     try:
-        stdout = _read_bounded(stdout_path, stdout_limit).decode("utf-8")
-        snapshot = _strict_json(stdout, label="normalizer stdout")
         raw_sha = hashlib.sha256(body_path.read_bytes()).hexdigest()
-        validate_snapshot_output(
-            snapshot,
-            source=source,
-            raw_sha256=raw_sha,
-            fetched_at=fetched_at,
-        )
+        if source.normalization_contract == CONTRACT_SNAPSHOT_V1:
+            stdout = _read_bounded(stdout_path, stdout_limit).decode("utf-8")
+            snapshot = _strict_json(stdout, label="normalizer stdout")
+            summary = validate_snapshot_output(
+                snapshot,
+                source=source,
+                raw_sha256=raw_sha,
+                fetched_at=fetched_at,
+            )
+        elif source.normalization_contract == CONTRACT_RESULT_V1:
+            summary = result_validator(
+                stdout_path,
+                source=source,
+                raw_sha256=raw_sha,
+                fetched_at=fetched_at,
+                spool=spool,
+                toolkit_root=toolkit_root,
+                expected_root=expected_root,
+                expected_head=expected_head,
+            )
+        else:  # _assert_reviewed_source makes this unreachable.
+            raise ShadowError("normalization contract is not reviewed")
     except (OSError, UnicodeError, ShadowError):
         return NormalizationOutcome(
-            STATUS_REJECT, "normalizer_output_mismatch"
+            NORMALIZATION_EXECUTION_FAILED, "normalizer_output_mismatch"
+        )
+    if summary["completeness"]:
+        return NormalizationOutcome(
+            NORMALIZATION_COMPLETE,
+            "complete_candidate_validation_only",
+            summary,
         )
     return NormalizationOutcome(
-        STATUS_NORMALIZED,
-        "normalized_validation_only",
-        snapshot,
+        NORMALIZATION_INCOMPLETE,
+        "incomplete_candidate_hold",
+        summary,
     )
 
 
 def _receipt_base(source: Source) -> dict:
     return {
-        "asset_type_counts": None,
         "byte_count": 0,
+        "candidate_program_count": None,
+        "candidate_scope_observation_count": None,
+        "canonical_candidate_record_count": None,
+        "completeness": None,
+        "conflict_group_count": None,
+        "conflict_scope_observation_count": None,
+        "decision_status": DECISION_NOT_EVALUATED,
         "duration_seconds": 0.0,
         "endpoint": source.endpoint,
+        "evidence_schema_version": 2,
         "fetched_at": None,
+        "hold_reason_counts": None,
         "http_code": None,
-        "in_scope_count": None,
         "logical_provider": source.logical_provider,
+        "normalization_contract": source.normalization_contract,
+        "normalization_status": NORMALIZATION_NOT_RUN,
         "normalizer_version": source.normalizer_version,
-        "out_of_scope_count": None,
         "partition": source.partition,
-        "program_count": None,
         "provider": source.provider,
+        "quarantine_reason_counts": None,
+        "quarantine_record_count": None,
+        "quarantined_scope_observation_count": None,
         "raw_sha256": None,
+        "raw_program_count": None,
+        "raw_scope_observation_count": None,
         "reason_code": None,
         "reject_code": None,
         "reject_subreason": None,
         "schema_variant": source.schema_variant,
         "scope_record_count": None,
-        "semantic_sha256": None,
         "semantics": source.semantics,
         "source_id": source.source_id,
-        "transport_status": None,
+        "transport_status": TRANSPORT_SOURCE_UNAVAILABLE,
         "trust_class": TRUST_CLASS,
         "upstream_id": source.upstream_id,
     }
@@ -1206,6 +1580,7 @@ def validate_receipt(receipt: dict, *, source: Source) -> None:
     expected_identity = {
         "endpoint": source.endpoint,
         "logical_provider": source.logical_provider,
+        "normalization_contract": source.normalization_contract,
         "normalizer_version": source.normalizer_version,
         "partition": source.partition,
         "provider": source.provider,
@@ -1217,9 +1592,17 @@ def validate_receipt(receipt: dict, *, source: Source) -> None:
     }
     if any(receipt[field] != value for field, value in expected_identity.items()):
         raise ShadowError("evidence receipt identity or health dimension changed")
-    if receipt["transport_status"] not in STATUSES:
-        raise ShadowError("evidence receipt status is not closed")
-    if receipt["reason_code"] not in REASON_CODES:
+    if receipt["evidence_schema_version"] != 2:
+        raise ShadowError("evidence schema version changed")
+    if receipt["transport_status"] not in TRANSPORT_STATUSES:
+        raise ShadowError("evidence transport status is not closed")
+    if receipt["normalization_status"] not in NORMALIZATION_STATUSES:
+        raise ShadowError("evidence normalization status is not closed")
+    if receipt["decision_status"] not in DECISION_STATUSES:
+        raise ShadowError("evidence decision status is not closed")
+    if receipt["reason_code"] is not None and (
+        receipt["reason_code"] not in REASON_CODES
+    ):
         raise ShadowError("evidence receipt reason is not closed")
     reject_code = receipt["reject_code"]
     reject_subreason = receipt["reject_subreason"]
@@ -1229,11 +1612,11 @@ def validate_receipt(receipt: dict, *, source: Source) -> None:
     elif not _valid_closed_reject_pair(reject_code, reject_subreason):
         raise ShadowError("evidence reject protocol is not closed")
     if reject_code is not None and (
-        receipt["transport_status"] != STATUS_REJECT
+        receipt["normalization_status"] != NORMALIZATION_REJECTED
         or receipt["reason_code"] != "normalizer_rejected"
     ):
         raise ShadowError("evidence reject protocol has an invalid status")
-    if receipt["transport_status"] != STATUS_REJECT and (
+    if receipt["normalization_status"] != NORMALIZATION_REJECTED and (
         reject_code is not None or reject_subreason is not None
     ):
         raise ShadowError("non-reject evidence contains reject protocol fields")
@@ -1242,19 +1625,112 @@ def validate_receipt(receipt: dict, *, source: Source) -> None:
     ) or receipt["duration_seconds"] < 0:
         raise ShadowError("evidence duration is invalid")
     _nonnegative_integer(receipt["byte_count"], label="evidence byte_count")
-    if receipt["transport_status"] == STATUS_NORMALIZED:
-        for field in (
-            "asset_type_counts",
-            "fetched_at",
-            "in_scope_count",
-            "out_of_scope_count",
-            "program_count",
-            "raw_sha256",
-            "scope_record_count",
-            "semantic_sha256",
+    if receipt["fetched_at"] is not None:
+        _parse_timestamp(receipt["fetched_at"], label="evidence fetched_at")
+    if receipt["raw_sha256"] is not None and (
+        not isinstance(receipt["raw_sha256"], str)
+        or not SHA256_RE.fullmatch(receipt["raw_sha256"])
+    ):
+        raise ShadowError("evidence raw SHA is invalid")
+    http_code = receipt["http_code"]
+    if http_code is not None and (
+        isinstance(http_code, bool)
+        or not isinstance(http_code, int)
+        or not 100 <= http_code <= 599
+    ):
+        raise ShadowError("evidence HTTP code is invalid")
+    if receipt["reason_code"] is None:
+        raise ShadowError("evidence receipt has no bounded reason")
+    if receipt["transport_status"] == TRANSPORT_FETCHED and (
+        http_code is None
+        or not 200 <= http_code <= 299
+        or receipt["raw_sha256"] is None
+        or receipt["fetched_at"] is None
+    ):
+        raise ShadowError("fetched evidence transport receipt is incomplete")
+
+    summary_fields = (
+        "candidate_program_count",
+        "candidate_scope_observation_count",
+        "canonical_candidate_record_count",
+        "conflict_group_count",
+        "conflict_scope_observation_count",
+        "hold_reason_counts",
+        "quarantine_reason_counts",
+        "quarantine_record_count",
+        "quarantined_scope_observation_count",
+        "raw_program_count",
+        "raw_scope_observation_count",
+        "scope_record_count",
+    )
+    candidate = receipt["normalization_status"] in {
+        NORMALIZATION_COMPLETE,
+        NORMALIZATION_INCOMPLETE,
+    }
+    if candidate:
+        if receipt["transport_status"] != TRANSPORT_FETCHED:
+            raise ShadowError("candidate evidence was not fetched")
+        if any(receipt[field] is None for field in summary_fields):
+            raise ShadowError("candidate evidence summary is incomplete")
+        for field in summary_fields:
+            if field.endswith("_counts"):
+                continue
+            _nonnegative_integer(receipt[field], label=f"evidence {field}")
+        quarantine_counts = _validate_reason_counts(
+            receipt["quarantine_reason_counts"],
+            label="evidence quarantine_reason_counts",
+            quarantine=True,
+        )
+        hold_counts = _validate_reason_counts(
+            receipt["hold_reason_counts"],
+            label="evidence hold_reason_counts",
+        )
+        if sum(quarantine_counts.values()) != receipt[
+            "quarantined_scope_observation_count"
+        ]:
+            raise ShadowError("evidence quarantine accounting mismatch")
+        if any(value != 1 for value in hold_counts.values()):
+            raise ShadowError("evidence hold reasons are not set-like")
+        if receipt["raw_program_count"] != receipt[
+            "candidate_program_count"
+        ]:
+            raise ShadowError("evidence program accounting mismatch")
+        if receipt["raw_scope_observation_count"] != (
+            receipt["candidate_scope_observation_count"]
+            + receipt["quarantined_scope_observation_count"]
+            + receipt["conflict_scope_observation_count"]
         ):
-            if receipt[field] is None:
-                raise ShadowError("normalized evidence is incomplete")
+            raise ShadowError("evidence scope accounting mismatch")
+        if receipt["scope_record_count"] != receipt[
+            "canonical_candidate_record_count"
+        ]:
+            raise ShadowError("evidence candidate record count mismatch")
+    else:
+        if any(receipt[field] is not None for field in summary_fields):
+            raise ShadowError("non-candidate evidence exposes result data")
+        if receipt["completeness"] is not None:
+            raise ShadowError("non-candidate evidence has completeness")
+
+    status = receipt["normalization_status"]
+    if receipt["transport_status"] == TRANSPORT_SOURCE_UNAVAILABLE:
+        if status != NORMALIZATION_NOT_RUN:
+            raise ShadowError("unavailable transport ran normalization")
+    elif status == NORMALIZATION_NOT_RUN:
+        raise ShadowError("fetched evidence did not finish normalization")
+    if status == NORMALIZATION_COMPLETE:
+        if receipt["completeness"] is not True:
+            raise ShadowError("complete candidate is not complete")
+        if receipt["decision_status"] != DECISION_NOT_EVALUATED:
+            raise ShadowError("complete candidate received a decision")
+    elif status == NORMALIZATION_INCOMPLETE:
+        if receipt["completeness"] is not False:
+            raise ShadowError("incomplete candidate is marked complete")
+        if receipt["decision_status"] != DECISION_HOLD:
+            raise ShadowError("incomplete candidate is not held")
+        if not receipt["hold_reason_counts"]:
+            raise ShadowError("held candidate has no closed hold reason")
+    elif receipt["decision_status"] != DECISION_NOT_EVALUATED:
+        raise ShadowError("non-candidate received a decision")
 
 
 def process_source(
@@ -1293,12 +1769,15 @@ def process_source(
                 "byte_count": fetch.byte_count,
                 "fetched_at": fetch.fetched_at,
                 "http_code": fetch.http_code,
+                "normalization_status": fetch.normalization_status,
                 "raw_sha256": fetch.raw_sha256,
                 "reason_code": fetch.reason_code,
-                "transport_status": fetch.status,
+                "transport_status": fetch.transport_status,
             }
         )
-        if fetch.status != STATUS_NORMALIZED:
+        if fetch.normalization_status != NORMALIZATION_NOT_RUN:
+            return receipt
+        if fetch.transport_status != TRANSPORT_FETCHED:
             return receipt
 
         normalized = normalizer(
@@ -1307,18 +1786,19 @@ def process_source(
             fetch.fetched_at,
             temporary,
         )
-        receipt["transport_status"] = normalized.status
+        receipt["normalization_status"] = normalized.normalization_status
         receipt["reason_code"] = normalized.reason_code
         receipt["reject_code"] = normalized.reject_code
         receipt["reject_subreason"] = normalized.reject_subreason
-        if normalized.status == STATUS_NORMALIZED:
-            summary = validate_snapshot_output(
-                normalized.snapshot,
-                source=source,
-                raw_sha256=fetch.raw_sha256,
-                fetched_at=fetch.fetched_at,
-            )
-            receipt.update(summary)
+        if normalized.normalization_status in {
+            NORMALIZATION_COMPLETE,
+            NORMALIZATION_INCOMPLETE,
+        }:
+            if normalized.summary is None:
+                raise ShadowError("candidate normalizer omitted its summary")
+            receipt.update(normalized.summary)
+        if normalized.normalization_status == NORMALIZATION_INCOMPLETE:
+            receipt["decision_status"] = DECISION_HOLD
         return receipt
     finally:
         receipt["duration_seconds"] = round(
@@ -1366,7 +1846,7 @@ def prepare_evidence_root(path: Path) -> Path:
         raise ShadowError("shadow evidence root parent is unavailable")
     _secure_directory(path, create=True)
     current = path
-    for name in ("v1", "runs"):
+    for name in ("v2", "runs"):
         current = current / name
         _secure_directory(current, create=True)
     return path.resolve()
@@ -1422,7 +1902,7 @@ def run_shadow(
     ):
         raise ShadowError("shadow run requires exactly the reviewed sources")
 
-    runs = root / "v1" / "runs"
+    runs = root / "v2" / "runs"
     final = runs / run_id
     if final.exists() or final.is_symlink():
         raise ShadowError("shadow run id already exists")
@@ -1446,8 +1926,10 @@ def run_shadow(
             _atomic_json(directory / "evidence.json", receipt)
             rows.append(
                 {
+                    "decision_status": receipt["decision_status"],
                     "evidence": f"sources/{source.source_key}/evidence.json",
                     "logical_provider": source.logical_provider,
+                    "normalization_status": receipt["normalization_status"],
                     "partition": source.partition,
                     "provider": source.provider,
                     "reason_code": receipt["reason_code"],
@@ -1455,21 +1937,68 @@ def run_shadow(
                     "reject_subreason": receipt["reject_subreason"],
                     "source_id": source.source_id,
                     "source_key": source.source_key,
-                    "status": receipt["transport_status"],
+                    "transport_status": receipt["transport_status"],
                     "upstream_id": source.upstream_id,
                 }
             )
 
-        status_counts = {status: 0 for status in sorted(STATUSES)}
-        upstream_status_counts = {
-            upstream_id: {status: 0 for status in sorted(STATUSES)}
+        transport_status_counts = {
+            status: 0 for status in sorted(TRANSPORT_STATUSES)
+        }
+        normalization_status_counts = {
+            status: 0 for status in sorted(NORMALIZATION_STATUSES)
+        }
+        decision_status_counts = {
+            status: 0 for status in sorted(DECISION_STATUSES)
+        }
+        upstream_transport_status_counts = {
+            upstream_id: {
+                status: 0 for status in sorted(TRANSPORT_STATUSES)
+            }
+            for upstream_id in sorted({row["upstream_id"] for row in rows})
+        }
+        upstream_normalization_status_counts = {
+            upstream_id: {
+                status: 0 for status in sorted(NORMALIZATION_STATUSES)
+            }
+            for upstream_id in sorted({row["upstream_id"] for row in rows})
+        }
+        upstream_decision_status_counts = {
+            upstream_id: {
+                status: 0 for status in sorted(DECISION_STATUSES)
+            }
             for upstream_id in sorted({row["upstream_id"] for row in rows})
         }
         for row in rows:
-            status_counts[row["status"]] += 1
-            upstream_status_counts[row["upstream_id"]][row["status"]] += 1
+            upstream_id = row["upstream_id"]
+            for field, counts, upstream_counts in (
+                (
+                    "transport_status",
+                    transport_status_counts,
+                    upstream_transport_status_counts,
+                ),
+                (
+                    "normalization_status",
+                    normalization_status_counts,
+                    upstream_normalization_status_counts,
+                ),
+                (
+                    "decision_status",
+                    decision_status_counts,
+                    upstream_decision_status_counts,
+                ),
+            ):
+                value = row[field]
+                counts[value] += 1
+                upstream_counts[upstream_id][value] += 1
         reject_code_counts = {}
         reject_subreason_counts = {}
+        quarantine_reason_counts = {}
+        hold_reason_counts = {}
+        total_quarantine_record_count = 0
+        total_quarantined_scope_observation_count = 0
+        total_conflict_group_count = 0
+        total_conflict_scope_observation_count = 0
         for row in rows:
             reject_code = row["reject_code"]
             reject_subreason = row["reject_subreason"]
@@ -1483,7 +2012,41 @@ def run_shadow(
                 reject_subreason_counts[key] = (
                     reject_subreason_counts.get(key, 0) + 1
                 )
+        for source in selected:
+            evidence_path = (
+                source_root / source.source_key / "evidence.json"
+            )
+            receipt = _strict_json(
+                evidence_path.read_text(encoding="utf-8"),
+                label="published evidence receipt",
+            )
+            if receipt["quarantine_record_count"] is not None:
+                total_quarantine_record_count += receipt[
+                    "quarantine_record_count"
+                ]
+                total_quarantined_scope_observation_count += receipt[
+                    "quarantined_scope_observation_count"
+                ]
+                total_conflict_group_count += receipt["conflict_group_count"]
+                total_conflict_scope_observation_count += receipt[
+                    "conflict_scope_observation_count"
+                ]
+                for target, field in (
+                    (quarantine_reason_counts, "quarantine_reason_counts"),
+                    (hold_reason_counts, "hold_reason_counts"),
+                ):
+                    for key, value in receipt[field].items():
+                        target[key] = target.get(key, 0) + value
         manifest = {
+            "decision_status_counts": decision_status_counts,
+            "hold_reason_counts": {
+                key: hold_reason_counts[key] for key in sorted(hold_reason_counts)
+            },
+            "normalization_status_counts": normalization_status_counts,
+            "quarantine_reason_counts": {
+                key: quarantine_reason_counts[key]
+                for key in sorted(quarantine_reason_counts)
+            },
             "reject_code_counts": {
                 key: reject_code_counts[key]
                 for key in sorted(reject_code_counts)
@@ -1492,12 +2055,26 @@ def run_shadow(
                 key: reject_subreason_counts[key]
                 for key in sorted(reject_subreason_counts)
             },
-            "run_manifest_version": 1,
+            "run_manifest_version": 2,
             "run_id": run_id,
             "source_count": len(rows),
             "sources": sorted(rows, key=lambda item: item["source_key"]),
-            "status_counts": status_counts,
-            "upstream_status_counts": upstream_status_counts,
+            "total_conflict_group_count": total_conflict_group_count,
+            "total_conflict_scope_observation_count": (
+                total_conflict_scope_observation_count
+            ),
+            "total_quarantine_record_count": total_quarantine_record_count,
+            "total_quarantined_scope_observation_count": (
+                total_quarantined_scope_observation_count
+            ),
+            "transport_status_counts": transport_status_counts,
+            "upstream_decision_status_counts": (
+                upstream_decision_status_counts
+            ),
+            "upstream_normalization_status_counts": (
+                upstream_normalization_status_counts
+            ),
+            "upstream_transport_status_counts": upstream_transport_status_counts,
         }
         _atomic_json(staging / "run.json", manifest)
         os.rename(staging, final)
@@ -1534,7 +2111,7 @@ def main(argv: list[str] | None = None) -> int:
         sources = load_registry()
         # Refuse before the first network request, then verify again before
         # every individual normalizer invocation inside normalize_body().
-        verify_toolkit_pin()
+        verify_normalization_tools()
         destination = run_shadow(
             evidence_root=args.evidence_root,
             run_id=args.run_id,
@@ -1548,12 +2125,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"provider_shadow=REJECT reason={type(exc).__name__}")
         return 2
 
-    counts = manifest["status_counts"]
+    transport_counts = manifest["transport_status_counts"]
+    normalization_counts = manifest["normalization_status_counts"]
+    decision_counts = manifest["decision_status_counts"]
     print(f"provider_shadow_run={args.run_id}")
     print(f"provider_shadow_sources={manifest['source_count']}")
-    for status in sorted(STATUSES):
-        print(f"provider_shadow_{status.lower()}={counts[status]}")
-    return 0 if counts[STATUS_NORMALIZED] == 6 else 1
+    for label, statuses, counts in (
+        ("transport", TRANSPORT_STATUSES, transport_counts),
+        ("normalization", NORMALIZATION_STATUSES, normalization_counts),
+        ("decision", DECISION_STATUSES, decision_counts),
+    ):
+        for status in sorted(statuses):
+            print(f"provider_shadow_{label}_{status.lower()}={counts[status]}")
+    candidates = (
+        normalization_counts[NORMALIZATION_COMPLETE]
+        + normalization_counts[NORMALIZATION_INCOMPLETE]
+    )
+    return 0 if candidates == 6 else 1
 
 
 if __name__ == "__main__":

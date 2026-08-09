@@ -38,7 +38,14 @@ shadow = load_shadow_module()
 
 def fixture_for(source) -> Path:
     if source.provider == "arkadiyt/bounty-targets-data":
-        return TOOLKIT_FIXTURES / "arkadiyt" / f"{source.partition}-v2.json"
+        names = {
+            "bugcrowd": "bugcrowd-result-hold-v2.json",
+            "federacy": "federacy-v2.json",
+            "hackerone": "hackerone-result-long-tail-v2.json",
+            "intigriti": "intigriti-result-long-tail-v2.json",
+            "yeswehack": "yeswehack-result-long-tail-v2.json",
+        }
+        return TOOLKIT_FIXTURES / "arkadiyt" / names[source.partition]
     return TOOLKIT_FIXTURES / "projectdiscovery" / "catalog-v2.json"
 
 
@@ -68,33 +75,50 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
         self.assertEqual(toolkit_bytecode_paths(), [])
         self.assertEqual(
             shadow.TOOLKIT_HEAD,
-            "fabd82f26a74714803044b53413f6f640568bdc7",
+            "89fc2e832bff85d178bb89694f60055d3e8b443f",
         )
         sources = shadow.load_registry()
         self.assertEqual(len(sources), 6)
         for source in sources:
             with self.subTest(provider=source.provider, partition=source.partition):
                 outcome = normalize_fixture(source, fixture_for(source))
-                self.assertEqual(outcome.status, shadow.STATUS_NORMALIZED)
-                self.assertEqual(outcome.reason_code, "normalized_validation_only")
+                expected_status = (
+                    shadow.NORMALIZATION_COMPLETE
+                    if source.partition in {"catalog", "federacy"}
+                    else shadow.NORMALIZATION_INCOMPLETE
+                )
+                self.assertEqual(outcome.normalization_status, expected_status)
                 self.assertIsNone(outcome.reject_code)
                 self.assertIsNone(outcome.reject_subreason)
-                snapshot = outcome.snapshot
-                self.assertEqual(snapshot["provider"], source.provider)
-                self.assertEqual(snapshot["source_id"], source.source_id)
-                self.assertEqual(snapshot["partition"], source.partition)
-                self.assertEqual(snapshot["schema_variant"], source.schema_variant)
+                summary = outcome.summary
+                self.assertGreater(summary["candidate_program_count"], 0)
                 self.assertEqual(
-                    snapshot["normalizer_version"], source.normalizer_version
+                    summary["raw_program_count"],
+                    summary["candidate_program_count"],
                 )
-                self.assertEqual(snapshot["trust_class"], "untrusted_upstream")
-                self.assertEqual(snapshot["semantics"], source.semantics)
-                self.assertGreater(snapshot["program_count"], 0)
-                if source.semantics == "catalog_discovery":
-                    self.assertEqual(snapshot["scope_record_count"], 0)
-                    self.assertEqual(snapshot["records"], [])
+                if source.partition == "catalog":
+                    self.assertTrue(summary["completeness"])
+                    self.assertEqual(summary["scope_record_count"], 0)
+                    self.assertEqual(
+                        source.normalization_contract,
+                        shadow.CONTRACT_SNAPSHOT_V1,
+                    )
+                elif source.partition == "federacy":
+                    self.assertTrue(summary["completeness"])
+                    self.assertEqual(summary["quarantine_record_count"], 0)
+                    self.assertEqual(summary["conflict_group_count"], 0)
                 else:
-                    self.assertGreater(snapshot["scope_record_count"], 0)
+                    self.assertFalse(summary["completeness"])
+                    self.assertGreater(summary["quarantine_record_count"], 0)
+                    self.assertEqual(
+                        source.normalization_contract,
+                        shadow.CONTRACT_RESULT_V1,
+                    )
+                if source.partition == "bugcrowd":
+                    self.assertEqual(
+                        summary["quarantined_scope_observation_count"], 19
+                    )
+                    self.assertEqual(summary["conflict_group_count"], 23)
         self.assertEqual(toolkit_bytecode_paths(), [])
 
     def test_malformed_and_truncated_json_are_reject_not_format_drift(self):
@@ -106,7 +130,10 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
                 outcome = normalize_fixture(
                     source, TOOLKIT_FIXTURES / "invalid" / name
                 )
-                self.assertEqual(outcome.status, shadow.STATUS_REJECT)
+                self.assertEqual(
+                    outcome.normalization_status,
+                    shadow.NORMALIZATION_REJECTED,
+                )
                 self.assertEqual(outcome.reason_code, "normalizer_rejected")
                 self.assertEqual(
                     outcome.reject_code, "provider_contract_rejected"
@@ -120,12 +147,14 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
         outcome = normalize_fixture(
             source, TOOLKIT_FIXTURES / "invalid" / "unknown-critical-field.json"
         )
-        self.assertEqual(outcome.status, shadow.STATUS_FORMAT_DRIFT)
+        self.assertEqual(
+            outcome.normalization_status, shadow.NORMALIZATION_FORMAT_DRIFT
+        )
         self.assertEqual(outcome.reason_code, "provider_format_drift")
         self.assertIsNone(outcome.reject_code)
         self.assertIsNone(outcome.reject_subreason)
 
-    def test_real_scope_conflict_emits_closed_structured_reject(self):
+    def test_result_path_extracts_scope_conflict_as_incomplete_candidate(self):
         source = next(
             row for row in shadow.load_registry() if row.partition == "hackerone"
         )
@@ -141,12 +170,15 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
                 json.dumps(document, sort_keys=True), encoding="utf-8"
             )
             outcome = normalize_fixture(source, path)
-        self.assertEqual(outcome.status, shadow.STATUS_REJECT)
-        self.assertEqual(outcome.reason_code, "normalizer_rejected")
         self.assertEqual(
-            outcome.reject_code, "provider_scope_membership_conflict"
+            outcome.normalization_status, shadow.NORMALIZATION_INCOMPLETE
         )
-        self.assertEqual(outcome.reject_subreason, "in_out_conflict")
+        self.assertFalse(outcome.summary["completeness"])
+        self.assertGreater(outcome.summary["conflict_group_count"], 0)
+        self.assertIn(
+            "provider_scope_membership_conflict:in_out_conflict",
+            outcome.summary["hold_reason_counts"],
+        )
 
 
 def main() -> None:

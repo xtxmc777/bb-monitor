@@ -1,9 +1,10 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "sources": [
     {
       "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/bugcrowd_data.json",
       "logical_provider": "bugcrowd",
+      "normalization_contract": "provider_normalization_result_v1",
       "normalizer_version": "bb-provider-normalize-v2",
       "partition": "bugcrowd",
       "provider": "arkadiyt/bounty-targets-data",
@@ -15,6 +16,7 @@
     {
       "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/federacy_data.json",
       "logical_provider": "federacy",
+      "normalization_contract": "provider_normalization_result_v1",
       "normalizer_version": "bb-provider-normalize-v2",
       "partition": "federacy",
       "provider": "arkadiyt/bounty-targets-data",
@@ -26,6 +28,7 @@
     {
       "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/hackerone_data.json",
       "logical_provider": "hackerone",
+      "normalization_contract": "provider_normalization_result_v1",
       "normalizer_version": "bb-provider-normalize-v2",
       "partition": "hackerone",
       "provider": "arkadiyt/bounty-targets-data",
@@ -37,6 +40,7 @@
     {
       "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/intigriti_data.json",
       "logical_provider": "intigriti",
+      "normalization_contract": "provider_normalization_result_v1",
       "normalizer_version": "bb-provider-normalize-v2",
       "partition": "intigriti",
       "provider": "arkadiyt/bounty-targets-data",
@@ -48,6 +52,7 @@
     {
       "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/yeswehack_data.json",
       "logical_provider": "yeswehack",
+      "normalization_contract": "provider_normalization_result_v1",
       "normalizer_version": "bb-provider-normalize-v2",
       "partition": "yeswehack",
       "provider": "arkadiyt/bounty-targets-data",
@@ -59,6 +64,7 @@
     {
       "endpoint": "https://raw.githubusercontent.com/projectdiscovery/public-bugbounty-programs/main/dist/data.json",
       "logical_provider": "catalog",
+      "normalization_contract": "normalized_source_snapshot_v1",
       "normalizer_version": "bb-provider-normalize-v2",
       "partition": "catalog",
       "provider": "projectdiscovery/public-bugbounty-programs",

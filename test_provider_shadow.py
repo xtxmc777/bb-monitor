@@ -80,6 +80,25 @@ def valid_snapshot(source, raw: bytes, fetched_at: str, *, records=None):
     return snapshot
 
 
+def valid_candidate_summary(source):
+    scope_count = 0 if source.semantics == "catalog_discovery" else 1
+    return {
+        "candidate_program_count": 1,
+        "candidate_scope_observation_count": scope_count,
+        "canonical_candidate_record_count": scope_count,
+        "completeness": True,
+        "conflict_group_count": 0,
+        "conflict_scope_observation_count": 0,
+        "hold_reason_counts": {},
+        "quarantine_reason_counts": {},
+        "quarantine_record_count": 0,
+        "quarantined_scope_observation_count": 0,
+        "raw_program_count": 1,
+        "raw_scope_observation_count": scope_count,
+        "scope_record_count": scope_count,
+    }
+
+
 class FakeCurl:
     def __init__(
         self,
@@ -169,7 +188,7 @@ def git(root: Path, *args: str) -> str:
 
 def make_toolkit(parent: Path) -> tuple[Path, str]:
     root = parent / "toolkit"
-    normalizer = root / shadow.NORMALIZER_RELATIVE
+    normalizer = root / shadow.SNAPSHOT_NORMALIZER_RELATIVE
     normalizer.parent.mkdir(parents=True)
     normalizer.write_text("#!/usr/bin/python3\n", encoding="utf-8")
     git(root.parent, "init", "-q", str(root))
@@ -229,6 +248,20 @@ class RegistryTests(unittest.TestCase):
                 "hackerone": ("arkadiyt-hackerone-v2", "bb-provider-normalize-v2"),
                 "intigriti": ("arkadiyt-intigriti-v2", "bb-provider-normalize-v2"),
                 "yeswehack": ("arkadiyt-yeswehack-v2", "bb-provider-normalize-v2"),
+            },
+        )
+        self.assertEqual(
+            {
+                row.partition: row.normalization_contract
+                for row in sources
+            },
+            {
+                "bugcrowd": shadow.CONTRACT_RESULT_V1,
+                "catalog": shadow.CONTRACT_SNAPSHOT_V1,
+                "federacy": shadow.CONTRACT_RESULT_V1,
+                "hackerone": shadow.CONTRACT_RESULT_V1,
+                "intigriti": shadow.CONTRACT_RESULT_V1,
+                "yeswehack": shadow.CONTRACT_RESULT_V1,
             },
         )
 
@@ -300,7 +333,7 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual(runner.calls, [])
 
                 receipt = shadow._receipt_base(source)
-                receipt["transport_status"] = shadow.STATUS_SOURCE_UNAVAILABLE
+                receipt["transport_status"] = shadow.TRANSPORT_SOURCE_UNAVAILABLE
                 receipt["reason_code"] = "transport_error"
                 receipt[field] = value
                 with self.assertRaisesRegex(shadow.ShadowError, "health dimension"):
@@ -325,7 +358,8 @@ class TransportTests(unittest.TestCase):
     def test_200_passes_transport_prevalidation_with_one_fixed_request(self):
         runner = FakeCurl(body=(FIXTURES / "valid.json").read_bytes())
         source, result, calls = self.run_fetch(runner)
-        self.assertEqual(result.status, shadow.STATUS_NORMALIZED)
+        self.assertEqual(result.transport_status, shadow.TRANSPORT_FETCHED)
+        self.assertEqual(result.normalization_status, shadow.NORMALIZATION_NOT_RUN)
         self.assertEqual(result.http_code, 200)
         self.assertEqual(result.byte_count, len(runner.body))
         self.assertEqual(result.raw_sha256, hashlib.sha256(runner.body).hexdigest())
@@ -347,7 +381,10 @@ class TransportTests(unittest.TestCase):
         for body in (b"", b" \t\r\n"):
             with self.subTest(body=body):
                 _, result, _ = self.run_fetch(FakeCurl(body=body, http_code=204))
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.transport_status, shadow.TRANSPORT_FETCHED)
+                self.assertEqual(
+                    result.normalization_status, shadow.NORMALIZATION_REJECTED
+                )
                 self.assertEqual(result.reason_code, "empty_body")
 
     def test_redirects_and_non_2xx_are_source_unavailable(self):
@@ -360,7 +397,9 @@ class TransportTests(unittest.TestCase):
         ):
             with self.subTest(code=code):
                 _, result, _ = self.run_fetch(FakeCurl(http_code=code))
-                self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+                self.assertEqual(
+                    result.transport_status, shadow.TRANSPORT_SOURCE_UNAVAILABLE
+                )
                 self.assertEqual(result.reason_code, reason)
                 self.assertEqual(result.http_code, code)
 
@@ -368,12 +407,12 @@ class TransportTests(unittest.TestCase):
         _, result, _ = self.run_fetch(
             FakeCurl(returncode=None, timed_out=True, http_code=0)
         )
-        self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+        self.assertEqual(result.transport_status, shadow.TRANSPORT_SOURCE_UNAVAILABLE)
         self.assertEqual(result.reason_code, "transport_timeout")
 
     def test_oversized_body_is_rejected(self):
         _, result, _ = self.run_fetch(FakeCurl(body=b"x" * 17), max_raw_bytes=16)
-        self.assertEqual(result.status, shadow.STATUS_REJECT)
+        self.assertEqual(result.transport_status, shadow.TRANSPORT_SOURCE_UNAVAILABLE)
         self.assertEqual(result.reason_code, "body_too_large")
 
     def test_api_cannot_raise_transport_bounds(self):
@@ -398,7 +437,7 @@ class TransportTests(unittest.TestCase):
 
     def test_interrupted_transfer_is_source_unavailable(self):
         _, result, _ = self.run_fetch(FakeCurl(returncode=18, http_code=200))
-        self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+        self.assertEqual(result.transport_status, shadow.TRANSPORT_SOURCE_UNAVAILABLE)
         self.assertEqual(result.reason_code, "transport_interrupted")
 
     def test_invalid_utf8_and_html_are_rejected(self):
@@ -409,7 +448,10 @@ class TransportTests(unittest.TestCase):
         for body, reason in cases:
             with self.subTest(reason=reason):
                 _, result, _ = self.run_fetch(FakeCurl(body=body))
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(result.transport_status, shadow.TRANSPORT_FETCHED)
+                self.assertEqual(
+                    result.normalization_status, shadow.NORMALIZATION_REJECTED
+                )
                 self.assertEqual(result.reason_code, reason)
 
     def test_invalid_transport_metadata_and_bounded_diagnostics_fail_closed(self):
@@ -420,7 +462,7 @@ class TransportTests(unittest.TestCase):
         for flag in ("stdout_too_large", "stderr_too_large"):
             runner = FakeCurl(**{flag: True})
             _, result, _ = self.run_fetch(runner)
-            self.assertEqual(result.status, shadow.STATUS_SOURCE_UNAVAILABLE)
+            self.assertEqual(result.transport_status, shadow.TRANSPORT_SOURCE_UNAVAILABLE)
             self.assertEqual(result.reason_code, "transport_output_too_large")
 
 
@@ -428,10 +470,14 @@ class ToolkitPinTests(unittest.TestCase):
     def test_real_pin_is_exact_and_clean(self):
         self.assertEqual(
             shadow.TOOLKIT_HEAD,
-            "fabd82f26a74714803044b53413f6f640568bdc7",
+            "89fc2e832bff85d178bb89694f60055d3e8b443f",
         )
         normalizer = shadow.verify_toolkit_pin()
-        self.assertEqual(normalizer, shadow.TOOLKIT_ROOT / shadow.NORMALIZER_RELATIVE)
+        self.assertEqual(
+            normalizer,
+            shadow.TOOLKIT_ROOT / shadow.SNAPSHOT_NORMALIZER_RELATIVE,
+        )
+        shadow.verify_normalization_tools()
 
     def test_wrong_head_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -448,7 +494,9 @@ class ToolkitPinTests(unittest.TestCase):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
                 root, head = make_toolkit(Path(temporary))
                 if kind == "dirty":
-                    (root / shadow.NORMALIZER_RELATIVE).write_text("changed\n")
+                    (root / shadow.SNAPSHOT_NORMALIZER_RELATIVE).write_text(
+                        "changed\n"
+                    )
                 else:
                     (root / "untracked.txt").write_text("untracked\n")
                 with self.assertRaisesRegex(shadow.ToolkitError, "not clean"):
@@ -530,7 +578,10 @@ class ProcessBoundaryTests(unittest.TestCase):
 
 class NormalizerTests(unittest.TestCase):
     def invoke(self, runner, *, mutate=None, body=None):
-        source = shadow.load_registry()[0]
+        source = next(
+            item for item in shadow.load_registry()
+            if item.partition == "catalog"
+        )
         fetched_at = "2026-08-08T10:00:00.000Z"
         raw = body if body is not None else (FIXTURES / "valid.json").read_bytes()
         if runner is None:
@@ -554,8 +605,12 @@ class NormalizerTests(unittest.TestCase):
 
     def test_isolated_fixed_python_and_sanitized_environment(self):
         result, calls = self.invoke(None)
-        self.assertEqual(result.status, shadow.STATUS_NORMALIZED)
-        self.assertEqual(result.reason_code, "normalized_validation_only")
+        self.assertEqual(
+            result.normalization_status, shadow.NORMALIZATION_COMPLETE
+        )
+        self.assertEqual(
+            result.reason_code, "complete_candidate_validation_only"
+        )
         self.assertIsNone(result.reject_code)
         self.assertIsNone(result.reject_subreason)
         self.assertEqual(len(calls), 1)
@@ -587,7 +642,12 @@ class NormalizerTests(unittest.TestCase):
                     stderr=b"BLOCKED: malformed or usage error\n",
                 )
                 result, _ = self.invoke(runner)
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                expected_status = (
+                    shadow.NORMALIZATION_REJECTED
+                    if code == 3
+                    else shadow.NORMALIZATION_EXECUTION_FAILED
+                )
+                self.assertEqual(result.normalization_status, expected_status)
                 expected = "normalizer_rejected" if code == 3 else "normalizer_execution_failed"
                 self.assertEqual(result.reason_code, expected)
                 self.assertIsNone(result.reject_code)
@@ -599,7 +659,9 @@ class NormalizerTests(unittest.TestCase):
             stderr=shadow.FORMAT_DRIFT_STDERR.encode("utf-8"),
         )
         result, _ = self.invoke(runner)
-        self.assertEqual(result.status, shadow.STATUS_FORMAT_DRIFT)
+        self.assertEqual(
+            result.normalization_status, shadow.NORMALIZATION_FORMAT_DRIFT
+        )
         self.assertEqual(result.reason_code, "provider_format_drift")
         self.assertIsNone(result.reject_code)
         self.assertIsNone(result.reject_subreason)
@@ -637,7 +699,9 @@ class NormalizerTests(unittest.TestCase):
             )
             with self.subTest(reason_code=reason_code, subreason=subreason):
                 result, _ = self.invoke(runner)
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(
+                    result.normalization_status, shadow.NORMALIZATION_REJECTED
+                )
                 self.assertEqual(result.reason_code, "normalizer_rejected")
                 self.assertEqual(result.reject_code, reason_code)
                 self.assertEqual(result.reject_subreason, subreason)
@@ -693,7 +757,9 @@ class NormalizerTests(unittest.TestCase):
                         stderr=stderr.encode("utf-8"),
                     )
                 )
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(
+                    result.normalization_status, shadow.NORMALIZATION_REJECTED
+                )
                 self.assertEqual(result.reason_code, "normalizer_rejected")
                 self.assertIsNone(result.reject_code)
                 self.assertIsNone(result.reject_subreason)
@@ -708,7 +774,9 @@ class NormalizerTests(unittest.TestCase):
             ).encode("utf-8"),
         )
         result, _ = self.invoke(runner)
-        self.assertEqual(result.status, shadow.STATUS_REJECT)
+        self.assertEqual(
+            result.normalization_status, shadow.NORMALIZATION_EXECUTION_FAILED
+        )
         self.assertEqual(result.reason_code, "normalizer_execution_failed")
         self.assertIsNone(result.reject_code)
         self.assertIsNone(result.reject_subreason)
@@ -723,7 +791,10 @@ class NormalizerTests(unittest.TestCase):
         for runner, reason in cases:
             with self.subTest(reason=reason):
                 result, _ = self.invoke(runner)
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(
+                    result.normalization_status,
+                    shadow.NORMALIZATION_EXECUTION_FAILED,
+                )
                 self.assertEqual(result.reason_code, reason)
 
     def test_api_cannot_raise_normalizer_bounds(self):
@@ -752,7 +823,10 @@ class NormalizerTests(unittest.TestCase):
         for payload in (b"", b"{", b"[]", b'{"duplicate":1,"duplicate":2}'):
             with self.subTest(payload=payload):
                 result, _ = self.invoke(FakeNormalizerProcess(payload))
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(
+                    result.normalization_status,
+                    shadow.NORMALIZATION_EXECUTION_FAILED,
+                )
                 self.assertEqual(result.reason_code, "normalizer_output_mismatch")
 
     def test_identity_and_contract_mismatches_are_rejected(self):
@@ -763,7 +837,7 @@ class NormalizerTests(unittest.TestCase):
             lambda row: row.__setitem__("schema_variant", "wrong-v1"),
             lambda row: row.__setitem__("normalizer_version", "wrong-v1"),
             lambda row: row.__setitem__("trust_class", "trusted"),
-            lambda row: row.__setitem__("semantics", "catalog_discovery"),
+            lambda row: row.__setitem__("semantics", "program_scope"),
             lambda row: row.__setitem__("raw_sha256", "0" * 64),
             lambda row: row.__setitem__("program_count", 7),
             lambda row: row.__setitem__("scope_record_count", 7),
@@ -771,7 +845,10 @@ class NormalizerTests(unittest.TestCase):
         for index, mutation in enumerate(mutations):
             with self.subTest(index=index):
                 result, _ = self.invoke(None, mutate=mutation)
-                self.assertEqual(result.status, shadow.STATUS_REJECT)
+                self.assertEqual(
+                    result.normalization_status,
+                    shadow.NORMALIZATION_EXECUTION_FAILED,
+                )
                 self.assertEqual(result.reason_code, "normalizer_output_mismatch")
 
     def test_derived_asset_and_scope_counts_are_rechecked(self):
@@ -784,7 +861,10 @@ class NormalizerTests(unittest.TestCase):
             snapshot["scope_status_counts"]["in_scope"] = 1
 
         result, _ = self.invoke(None, mutate=mutate)
-        self.assertEqual(result.status, shadow.STATUS_REJECT)
+        self.assertEqual(
+            result.normalization_status,
+            shadow.NORMALIZATION_EXECUTION_FAILED,
+        )
 
 
 class EvidenceTests(unittest.TestCase):
@@ -793,14 +873,10 @@ class EvidenceTests(unittest.TestCase):
 
     @staticmethod
     def fake_normalizer(source, body_path, fetched_at, spool):
-        raw = body_path.read_bytes()
-        records = []
-        if source.semantics == "program_scope":
-            records = [{"asset_type": "host", "scope_status": "in_scope"}]
         return shadow.NormalizationOutcome(
-            shadow.STATUS_NORMALIZED,
-            "normalized_validation_only",
-            valid_snapshot(source, raw, fetched_at, records=records),
+            shadow.NORMALIZATION_COMPLETE,
+            "complete_candidate_validation_only",
+            valid_candidate_summary(source),
         )
 
     def protected_hashes(self):
@@ -843,17 +919,29 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(stat_mode(final), 0o700)
             self.assertEqual(stat_mode(final / "run.json"), 0o600)
             self.assertEqual(manifest["source_count"], 6)
-            self.assertEqual(manifest["status_counts"]["NORMALIZED"], 6)
+            self.assertEqual(manifest["run_manifest_version"], 2)
+            self.assertEqual(manifest["transport_status_counts"]["FETCHED"], 6)
+            self.assertEqual(
+                manifest["normalization_status_counts"]["COMPLETE_CANDIDATE"],
+                6,
+            )
+            self.assertEqual(
+                manifest["decision_status_counts"]["NOT_EVALUATED"], 6
+            )
             self.assertEqual(manifest["reject_code_counts"], {})
             self.assertEqual(manifest["reject_subreason_counts"], {})
             self.assertEqual(
-                manifest["upstream_status_counts"]["arkadiyt"]["NORMALIZED"],
+                manifest["upstream_normalization_status_counts"]["arkadiyt"]
+                ["COMPLETE_CANDIDATE"],
                 5,
             )
             self.assertEqual(
-                manifest["upstream_status_counts"]["projectdiscovery"]["NORMALIZED"],
+                manifest["upstream_normalization_status_counts"]
+                ["projectdiscovery"]["COMPLETE_CANDIDATE"],
                 1,
             )
+            self.assertEqual(manifest["total_quarantine_record_count"], 0)
+            self.assertEqual(manifest["total_conflict_group_count"], 0)
             self.assertEqual(
                 {row["upstream_id"] for row in manifest["sources"]},
                 {"arkadiyt", "projectdiscovery"},
@@ -866,8 +954,17 @@ class EvidenceTests(unittest.TestCase):
                 data = path.read_text(encoding="utf-8")
                 receipt = json.loads(data)
                 self.assertEqual(set(receipt), shadow.RECEIPT_FIELDS)
-                self.assertEqual(receipt["transport_status"], "NORMALIZED")
-                self.assertEqual(receipt["reason_code"], "normalized_validation_only")
+                self.assertEqual(receipt["evidence_schema_version"], 2)
+                self.assertEqual(receipt["transport_status"], "FETCHED")
+                self.assertEqual(
+                    receipt["normalization_status"], "COMPLETE_CANDIDATE"
+                )
+                self.assertEqual(receipt["decision_status"], "NOT_EVALUATED")
+                self.assertTrue(receipt["completeness"])
+                self.assertEqual(
+                    receipt["reason_code"],
+                    "complete_candidate_validation_only",
+                )
                 self.assertIsNone(receipt["reject_code"])
                 self.assertIsNone(receipt["reject_subreason"])
                 self.assertIn(receipt["upstream_id"], {"arkadiyt", "projectdiscovery"})
@@ -878,7 +975,9 @@ class EvidenceTests(unittest.TestCase):
                 self.assertNotIn("TELEGRAM", data.upper())
                 self.assertNotIn("records", receipt)
                 self.assertNotIn("programs", receipt)
-            self.assertEqual(list((evidence_root / "v1" / "runs").glob(".*")), [])
+                self.assertNotIn("raw_value", data)
+                self.assertNotIn("provider_provenance", data)
+            self.assertEqual(list((evidence_root / "v2" / "runs").glob(".*")), [])
             self.assertEqual(list(evidence_root.rglob("*.tmp")), [])
             self.assertFalse(any(path.name == "body.json" for path in parent.rglob("*")))
 
@@ -911,7 +1010,7 @@ class EvidenceTests(unittest.TestCase):
                 )
             reject_code, reject_subreason = rejects[source.partition]
             return shadow.NormalizationOutcome(
-                shadow.STATUS_REJECT,
+                shadow.NORMALIZATION_REJECTED,
                 "normalizer_rejected",
                 reject_code=reject_code,
                 reject_subreason=reject_subreason,
@@ -1034,7 +1133,8 @@ class EvidenceTests(unittest.TestCase):
             receipt = shadow._receipt_base(source)
             receipt.update(
                 {
-                    "transport_status": shadow.STATUS_REJECT,
+                    "transport_status": shadow.TRANSPORT_FETCHED,
+                    "normalization_status": shadow.NORMALIZATION_REJECTED,
                     "reason_code": "normalizer_rejected",
                     "reject_code": reject_code,
                     "reject_subreason": reject_subreason,
@@ -1064,11 +1164,21 @@ class EvidenceTests(unittest.TestCase):
                 temp_parent=parent,
             )
             manifest = json.loads((final / "run.json").read_text())
-            arkadiyt = manifest["upstream_status_counts"]["arkadiyt"]
-            self.assertEqual(arkadiyt["SOURCE_UNAVAILABLE"], 1)
-            self.assertEqual(arkadiyt["NORMALIZED"], 4)
+            arkadiyt_transport = manifest[
+                "upstream_transport_status_counts"
+            ]["arkadiyt"]
+            arkadiyt_normalization = manifest[
+                "upstream_normalization_status_counts"
+            ]["arkadiyt"]
+            self.assertEqual(arkadiyt_transport["SOURCE_UNAVAILABLE"], 1)
+            self.assertEqual(arkadiyt_transport["FETCHED"], 4)
             self.assertEqual(
-                manifest["upstream_status_counts"]["projectdiscovery"]["NORMALIZED"],
+                arkadiyt_normalization["COMPLETE_CANDIDATE"], 4
+            )
+            self.assertEqual(arkadiyt_normalization["NOT_RUN"], 1)
+            self.assertEqual(
+                manifest["upstream_normalization_status_counts"]
+                ["projectdiscovery"]["COMPLETE_CANDIDATE"],
                 1,
             )
             self.assertEqual(len(runner.calls), 6)
@@ -1077,7 +1187,10 @@ class EvidenceTests(unittest.TestCase):
                 if row["logical_provider"] == "hackerone"
             )
             self.assertEqual(hackerone["upstream_id"], "arkadiyt")
-            self.assertEqual(hackerone["status"], "SOURCE_UNAVAILABLE")
+            self.assertEqual(
+                hackerone["transport_status"], "SOURCE_UNAVAILABLE"
+            )
+            self.assertEqual(hackerone["normalization_status"], "NOT_RUN")
             self.assertIsNone(hackerone["reject_code"])
             self.assertIsNone(hackerone["reject_subreason"])
             receipt = json.loads(
@@ -1106,7 +1219,7 @@ class EvidenceTests(unittest.TestCase):
                     normalizer=fail_on_third,
                     temp_parent=parent,
                 )
-            runs = root / "v1" / "runs"
+            runs = root / "v2" / "runs"
             self.assertFalse((runs / "must-not-publish").exists())
             self.assertEqual(list(runs.iterdir()), [])
 
@@ -1120,7 +1233,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("recon", text)
         self.assertNotIn("baseline_no_prior_snapshot", text)
         self.assertNotIn("accepted", text)
-        self.assertIn("normalized_validation_only", text)
+        self.assertIn("complete_candidate_validation_only", text)
 
     def test_temp_and_evidence_paths_must_be_disjoint_from_repositories(self):
         for path in (ROOT / "shadow", shadow.TOOLKIT_ROOT / "shadow"):
