@@ -352,29 +352,32 @@ def create_pin(root, *, source_key, receipt_id, owner, reason, _store_factory=No
     )
     try:
         store = factory(root)
-        receipt = _verify_receipt(store, source_key, receipt_id)
-        _verify_object(
-            store,
-            receipt["artifact_ref"],
-            receipt["sizes"]["object_byte_count"],
-        )
-        with store._path_directory(
-            (_store.STORE_NAMESPACE, "pins"), create=True
-        ) as parent_fd:
-            filename = f"{document['pin_id']}.json"
-            try:
-                os.stat(filename, dir_fd=parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                fresh = True
-            except OSError as exc:
-                raise ObservationPinError("pin cannot be inspected") from exc
-            else:
-                # A retry of an existing pin is always allowed, bound or not.
-                fresh = False
-            if fresh and _count_pins(parent_fd) >= MAX_PINS:
-                raise ObservationPinError("safety pin namespace is at its bound")
-            _publish_pin(store, parent_fd, document, payload)
-        reloaded = read_pin(store, document["pin_id"])
+        # The shared GC lock covers verification, publication and reload, so a
+        # collector holding it exclusively can never miss a pin being created.
+        with store.gc_shared_lock():
+            receipt = _verify_receipt(store, source_key, receipt_id)
+            _verify_object(
+                store,
+                receipt["artifact_ref"],
+                receipt["sizes"]["object_byte_count"],
+            )
+            with store._path_directory(
+                (_store.STORE_NAMESPACE, "pins"), create=True
+            ) as parent_fd:
+                filename = f"{document['pin_id']}.json"
+                try:
+                    os.stat(filename, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    fresh = True
+                except OSError as exc:
+                    raise ObservationPinError("pin cannot be inspected") from exc
+                else:
+                    # A retry of an existing pin is always allowed, bound or not.
+                    fresh = False
+                if fresh and _count_pins(parent_fd) >= MAX_PINS:
+                    raise ObservationPinError("safety pin namespace is at its bound")
+                _publish_pin(store, parent_fd, document, payload)
+            reloaded = read_pin(store, document["pin_id"])
     except ObservationPinError:
         raise
     except _store.ObservationStoreError as exc:

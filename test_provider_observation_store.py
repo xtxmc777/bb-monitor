@@ -3,6 +3,7 @@
 """Offline tests for FilesystemObservationStore v1."""
 
 import copy
+import fcntl
 import hashlib
 import multiprocessing
 import os
@@ -43,6 +44,7 @@ from bbprogram.source_snapshot import (  # noqa: E402
 
 from provider_observation_store import (  # noqa: E402
     FILE_MODE,
+    GC_LOCK_NAME,
     SNAPSHOT_OBJECT_KIND,
     TOOLKIT_HEAD,
     FilesystemObservationStore,
@@ -728,6 +730,46 @@ class StoreTests(unittest.TestCase):
         module_text = (ROOT / "provider_observation_store.py").read_text(encoding="utf-8")
         self.assertNotIn("urllib", module_text)
         self.assertNotIn("requests", module_text)
+
+    def test_gc_lock_exists_and_put_holds_it_shared(self):
+        store = self.new_store()
+        lock = self.root / "v1" / "locks" / GC_LOCK_NAME
+        self.assertTrue(lock.is_file())
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        self.assertEqual(lock.stat().st_size, 0)
+        self.assertEqual(lock.stat().st_uid, os.geteuid())
+
+        document = build_result()
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        process = context.Process(
+            target=child_put, args=(str(self.root), document, "gc-locked", queue)
+        )
+        fd = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            process.start()
+            process.join(2)
+            self.assertTrue(
+                process.is_alive(), "put must wait for the exclusive GC lock"
+            )
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+        self.assertEqual(len(all_receipts(self.root)), 1)
+        # Two writers may hold it at the same time; only a collector is exclusive.
+        with store.gc_shared_lock():
+            other = os.open(lock, os.O_RDWR)
+            try:
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(other, fcntl.LOCK_UN)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(other)
 
     def test_protected_paths_are_not_modified(self):
         protected = [

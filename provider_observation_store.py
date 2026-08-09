@@ -48,6 +48,8 @@ MAX_SOURCE_TEXT = 1024
 DIRECTORY_MODE = 0o700
 FILE_MODE = 0o600
 
+GC_LOCK_NAME = "gc.lock"
+
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -453,8 +455,14 @@ class FilesystemObservationStore:
         try:
             with self._directory(root, STORE_NAMESPACE, create=True) as v1:
                 for name in ("locks", "objects", "sources"):
-                    with self._directory(v1, name, create=True):
-                        pass
+                    with self._directory(v1, name, create=True) as child:
+                        if name == "locks":
+                            # The shared GC lock must exist before any writer
+                            # or collector needs it, so a read-only collector
+                            # never has to create it.
+                            os.close(
+                                self._open_lock_file(child, GC_LOCK_NAME, "GC lock")
+                            )
         finally:
             os.close(root)
 
@@ -684,62 +692,93 @@ class FilesystemObservationStore:
             raise ObservationStoreError("semantic object root is invalid")
         return semantic_object
 
-    @contextmanager
-    def _source_lock(self, source_key):
-        _expect_sha(source_key, label="source key")
-        with self._path_directory((STORE_NAMESPACE, "locks"), create=True) as parent_fd:
-            name = f"{source_key}.lock"
-            fd = None
+    @staticmethod
+    def _open_lock_file(parent_fd, name, label):
+        fd = None
+        try:
             try:
-                try:
-                    fd = os.open(
-                        name,
-                        os.O_RDWR
-                        | os.O_CREAT
-                        | os.O_EXCL
-                        | os.O_CLOEXEC
-                        | os.O_NOFOLLOW,
-                        FILE_MODE,
-                        dir_fd=parent_fd,
-                    )
-                    os.fchmod(fd, FILE_MODE)
-                    os.fsync(fd)
-                    os.fsync(parent_fd)
-                except FileExistsError:
-                    before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                    _validate_regular_stat(before, label="source lock", maximum=0)
-                    fd = os.open(
-                        name,
-                        os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
-                        dir_fd=parent_fd,
-                    )
-                    after = os.fstat(fd)
-                    _validate_regular_stat(after, label="source lock", maximum=0)
-                    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-                        raise ObservationStoreError("source lock changed during open")
-                _validate_regular_stat(os.fstat(fd), label="source lock", maximum=0)
-            except ObservationStoreError:
-                if fd is not None:
-                    os.close(fd)
-                raise
-            except OSError as exc:
-                if fd is not None:
-                    os.close(fd)
-                raise ObservationStoreError("source lock cannot be opened") from exc
+                fd = os.open(
+                    name,
+                    os.O_RDWR
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_CLOEXEC
+                    | os.O_NOFOLLOW,
+                    FILE_MODE,
+                    dir_fd=parent_fd,
+                )
+                os.fchmod(fd, FILE_MODE)
+                os.fsync(fd)
+                os.fsync(parent_fd)
+            except FileExistsError:
+                before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                _validate_regular_stat(before, label=label, maximum=0)
+                fd = os.open(
+                    name,
+                    os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=parent_fd,
+                )
+                after = os.fstat(fd)
+                _validate_regular_stat(after, label=label, maximum=0)
+                if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                    raise ObservationStoreError(f"{label} changed during open")
+            _validate_regular_stat(os.fstat(fd), label=label, maximum=0)
+            return fd
+        except ObservationStoreError:
+            if fd is not None:
+                os.close(fd)
+            raise
+        except OSError as exc:
+            if fd is not None:
+                os.close(fd)
+            raise ObservationStoreError(f"{label} cannot be opened") from exc
 
+    @contextmanager
+    def _flock(self, name, *, label, operation, hook):
+        with self._path_directory((STORE_NAMESPACE, "locks"), create=True) as parent_fd:
+            fd = self._open_lock_file(parent_fd, name, label)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, operation)
             except OSError as exc:
                 os.close(fd)
-                raise ObservationStoreError("source lock operation failed") from exc
+                raise ObservationStoreError(f"{label} operation failed") from exc
             try:
-                self._call_hook("after_source_lock")
+                self._call_hook(hook)
                 yield
             finally:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
                     os.close(fd)
+
+    @contextmanager
+    def gc_shared_lock(self):
+        """Hold the shared GC lock.
+
+        Every writer holds this while publishing, so the read-only collector,
+        which needs it exclusively and non-blocking, can never observe a
+        half-published object, receipt or pin.  Writers always take this before
+        any source lock; nothing ever takes it in the other order.
+        """
+
+        with self._flock(
+            GC_LOCK_NAME,
+            label="GC lock",
+            operation=fcntl.LOCK_SH,
+            hook="after_gc_shared_lock",
+        ):
+            yield
+
+    @contextmanager
+    def _source_lock(self, source_key):
+        _expect_sha(source_key, label="source key")
+        with self._flock(
+            f"{source_key}.lock",
+            label="source lock",
+            operation=fcntl.LOCK_EX,
+            hook="after_source_lock",
+        ):
+            yield
 
     def _publish_receipt(self, source_key, receipt_id, receipt_bytes):
         if len(receipt_bytes) > self._max_receipt_bytes:
@@ -1054,7 +1093,7 @@ class FilesystemObservationStore:
         source = receipt["source"]
         source_key = receipt["source_key"]
         receipt_id = receipt["receipt_id"]
-        with self._source_lock(source_key):
+        with self.gc_shared_lock(), self._source_lock(source_key):
             self._ensure_object(receipt["artifact_ref"], payload)
             self._call_hook("after_object_publish_before_receipt")
             self._publish_receipt(source_key, receipt_id, receipt_bytes)
@@ -1084,6 +1123,7 @@ class FilesystemObservationStore:
 
 __all__ = [
     "FilesystemObservationStore",
+    "GC_LOCK_NAME",
     "MAX_OBJECT_BYTES",
     "MAX_RECEIPT_BYTES",
     "ObservationStoreCollisionError",

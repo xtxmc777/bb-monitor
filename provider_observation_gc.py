@@ -2,20 +2,23 @@
 
 """Read-only retention and GC planner for the local observation store.
 
-Slice 2A-2b.6c.1.  This module observes ``FilesystemObservationStore`` v1 and
+This module observes ``FilesystemObservationStore`` v1 and
 reports what a future collector *would* consider, and nothing else.  It is
 read-only by construction: it contains no unlink, remove, rmdir, rmtree,
 mkdir, link, rename, chmod or write call, and it never opens a store path for
 writing.  There is no ``--commit`` mode to enable.
 
-Consistency contract.  ``put_observation`` does not yet participate in any
-shared GC lock, so this planner cannot obtain a transactional snapshot.  Every
-plan is therefore stamped ``plan_consistency = "ADVISORY"``.  A plan may
-observe a concurrent put in its legitimate object-before-receipt state, which
-shows up as an unreferenced object.  Because nothing is ever deleted here that
-is harmless — but an ADVISORY plan is *not* a basis for manual deletion.  Only
-slice 2A-2b.6c.3, which makes ``put_observation`` take the shared lock and the
-collector take the exclusive one, can raise a plan to ``AUTHORITATIVE``.
+Consistency contract.  Every writer -- ``put_observation`` and pin creation --
+holds ``v1/locks/gc.lock`` in shared mode for the whole of its publication, and
+this planner takes that same lock exclusively and non-blocking before it looks
+at anything.  A plan therefore never observes a half-published object, receipt
+or pin, and is stamped ``plan_consistency = "AUTHORITATIVE"``.
+
+If a writer holds the lock the planner does not wait and does not plan on an
+inconsistent snapshot: it raises ``ObservationGCBusyError``.  Writers always
+win, because the monitor must never be delayed by a collector.  Planning stays
+read-only regardless: ``authorizes_deletion`` and ``deletion_supported`` remain
+false, and there is still no code path that removes anything.
 
 The scan order is pins, then receipts, then objects -- the reverse of the order
 in which those entries are created.  A pin is only published after its receipt,
@@ -63,6 +66,7 @@ existing pinned-toolkit verification, and never reads a semantic object payload.
 
 import argparse
 from contextlib import contextmanager
+import fcntl
 import importlib
 import os
 from pathlib import Path
@@ -78,8 +82,9 @@ PROGRAM_INTELLIGENCE_ROOT = TOOLKIT_ROOT / "program-intelligence"
 
 PLAN_SCHEMA_VERSION = 1
 
+# Retained for readers of older plans.  This planner never emits it: it either
+# holds the exclusive GC lock, or it refuses to plan at all.
 PLAN_CONSISTENCY_ADVISORY = "ADVISORY"
-# Reserved for slice 2A-2b.6c.3.  This planner never emits it.
 PLAN_CONSISTENCY_AUTHORITATIVE = "AUTHORITATIVE"
 PLAN_CONSISTENCIES = frozenset(
     {PLAN_CONSISTENCY_ADVISORY, PLAN_CONSISTENCY_AUTHORITATIVE}
@@ -108,7 +113,7 @@ V1_KNOWN_ENTRIES = (
 _JSON_NAME_RE = re.compile(r"^([0-9a-f]{64})\.json$")
 _SHA256_NAME_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHARD_NAME_RE = re.compile(r"^[0-9a-f]{2}$")
-_LOCK_NAME_RE = re.compile(r"^[0-9a-f]{64}\.lock$")
+_LOCK_NAME_RE = re.compile(r"^(?:[0-9a-f]{64}|gc)\.lock$")
 # The store's own publication temporaries: ".<prefix>.tmp-<pid>-<32 hex>".
 # Left behind only by a hard-killed writer.  Counted, never classified as
 # corruption, never removed here.
@@ -121,6 +126,10 @@ DECISION_HOLD = "HOLD"
 
 class ObservationGCError(ValueError):
     """The store, its layout, or the toolkit boundary is not plannable."""
+
+
+class ObservationGCBusyError(ObservationGCError):
+    """A writer holds the GC lock; no plan is produced."""
 
 
 def _load_repository_module(filename, module_name):
@@ -395,6 +404,32 @@ def _scan_reserved(v1_fd, name, budget):
     return True
 
 
+@contextmanager
+def _exclusive_gc_lock(v1_fd):
+    """Hold ``v1/locks/gc.lock`` exclusively, or refuse to plan at all."""
+
+    with _child_directory(v1_fd, "locks") as locks_fd:
+        try:
+            fd, _status = _OPEN_REGULAR(
+                locks_fd, _store.GC_LOCK_NAME, maximum=0, label="GC lock"
+            )
+        except _store.ObservationStoreError as exc:
+            raise ObservationGCError("GC lock is missing or unsafe") from exc
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ObservationGCBusyError("GC lock is held by a writer") from exc
+            except OSError as exc:
+                raise ObservationGCError("GC lock operation failed") from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _scan_pins(v1_fd, toolkit, budget):
     """Read every safety pin.  A pin is never quietly ignored."""
 
@@ -666,10 +701,12 @@ def _lower_median(values):
 
 
 def plan_store(root, *, retention_target=None, max_scan_entries=None, toolkit=None):
-    """Return one ADVISORY retention/GC plan for an existing store root.
+    """Return one AUTHORITATIVE retention/GC plan for an existing store root.
 
-    Every store or filesystem anomaly surfaces as ``ObservationGCError``: the
-    planner has exactly one failure mode, and it is closed.
+    Raises ``ObservationGCBusyError`` when a writer holds the GC lock: no plan
+    is produced rather than an inconsistent one.  Every other store or
+    filesystem anomaly surfaces as ``ObservationGCError``, so the planner has
+    exactly one other failure mode, and it is closed.
     """
 
     try:
@@ -707,7 +744,9 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
 
     root_fd = _open_store_root(root_path)
     try:
-        with _child_directory(root_fd, _store.STORE_NAMESPACE) as v1_fd:
+        with _child_directory(root_fd, _store.STORE_NAMESPACE) as v1_fd, (
+            _exclusive_gc_lock(v1_fd)
+        ):
             entries = _listing(v1_fd, budget)
             unknown = set(entries) - V1_KNOWN_ENTRIES
             if unknown:
@@ -809,9 +848,9 @@ def _plan_store(root, *, retention_target, max_scan_entries, toolkit):
                 f"{kind}/{digest}" for kind, digest in unreferenced
             ],
         },
-        "plan_consistency": PLAN_CONSISTENCY_ADVISORY,
+        "plan_consistency": PLAN_CONSISTENCY_AUTHORITATIVE,
         "plan_consistency_reason": (
-            "put_observation does not take a shared GC lock before slice 6c.3"
+            "the exclusive GC lock excluded every writer for the whole scan"
         ),
         "plan_schema_version": PLAN_SCHEMA_VERSION,
         "sources": sources,
@@ -869,6 +908,9 @@ def main(argv=None):
             raise ObservationGCError("planner mode is invalid")
         document = plan_store(args.store_root)
         payload = plan_bytes(document)
+    except ObservationGCBusyError:
+        print("OBSERVATION_GC: BUSY", file=sys.stderr)
+        return 4
     except Exception:
         print("OBSERVATION_GC: FAILED", file=sys.stderr)
         return 3
@@ -880,6 +922,7 @@ __all__ = [
     "ACTIVE_ROOT_KINDS",
     "ADVISORY_AGE_DAYS",
     "MAX_SCAN_ENTRIES",
+    "ObservationGCBusyError",
     "ObservationGCError",
     "PLAN_CONSISTENCY_ADVISORY",
     "PLAN_CONSISTENCY_AUTHORITATIVE",

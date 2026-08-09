@@ -3,8 +3,10 @@
 """Offline tests for the read-only observation GC planner (2A-2b.6c.1)."""
 
 import ast
+from contextlib import contextmanager
 import copy
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import multiprocessing
 import os
@@ -29,6 +31,7 @@ if str(PI_ROOT) not in sys.path:
 import provider_observation_gc as gc  # noqa: E402
 import provider_observation_pin as pin  # noqa: E402
 from provider_observation_store import (  # noqa: E402
+    GC_LOCK_NAME,
     FilesystemObservationStore,
     TOOLKIT_HEAD,
     _canonical_bytes,
@@ -110,6 +113,8 @@ FORBIDDEN_NAMES = frozenset(
 ALLOWED_STORE_ATTRIBUTES = frozenset(
     {
         "FilesystemObservationStore",
+        # 6c.3: the name of the shared lock the planner takes exclusively.
+        "GC_LOCK_NAME",
         "MAX_OBJECT_BYTES",
         "MAX_RECEIPT_BYTES",
         "OBJECT_KINDS",
@@ -167,6 +172,97 @@ def tree_state(root):
             digest,
         )
     return state
+
+
+@contextmanager
+def hold_gc_lock(root, operation):
+    """Hold the store's GC lock exactly as a writer or a collector would."""
+
+    fd = os.open(Path(root) / "v1" / "locks" / GC_LOCK_NAME, os.O_RDWR)
+    try:
+        fcntl.flock(fd, operation)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+class GateHook:
+    """Pause a writer at one event until the parent has finished checking."""
+
+    def __init__(self, event, entered, released):
+        self.event = event
+        self.entered = entered
+        self.released = released
+
+    def __call__(self, event):
+        if event == self.event:
+            self.entered.wait(timeout=60)
+            self.released.wait(timeout=60)
+
+
+def child_put_gated(root, document, run_id, entered, released, queue):
+    try:
+        store = FilesystemObservationStore(
+            root,
+            _fault_hook=GateHook("after_object_publish_before_receipt", entered, released),
+        )
+        receipt = store.put_observation(
+            artifact_for(document),
+            run_id=run_id,
+            toolkit_head=TOOLKIT_HEAD,
+            raw_byte_count=len(RAW_TEXT.encode("utf-8")),
+        )
+        queue.put(("ok", receipt["receipt_id"]))
+    except Exception as exc:  # pragma: no cover - reported through the queue
+        queue.put(("error", type(exc).__name__, str(exc)))
+
+
+def child_pin_gated(root, source_key, receipt_id, entered, released, queue):
+    try:
+        document = pin.create_pin(
+            root,
+            source_key=source_key,
+            receipt_id=receipt_id,
+            owner="ops",
+            reason="gated",
+            _store_factory=lambda path: FilesystemObservationStore(
+                path, _fault_hook=GateHook("after_gc_shared_lock", entered, released)
+            ),
+        )
+        queue.put(("ok", document["pin_id"]))
+    except Exception as exc:  # pragma: no cover - reported through the queue
+        queue.put(("error", type(exc).__name__, str(exc)))
+
+
+def child_put(root, document, run_id, queue):
+    try:
+        store = FilesystemObservationStore(root)
+        receipt = store.put_observation(
+            artifact_for(document),
+            run_id=run_id,
+            toolkit_head=TOOLKIT_HEAD,
+            raw_byte_count=len(RAW_TEXT.encode("utf-8")),
+        )
+        queue.put(("ok", receipt["receipt_id"]))
+    except Exception as exc:  # pragma: no cover - reported through the queue
+        queue.put(("error", type(exc).__name__, str(exc)))
+
+
+def child_pin(root, source_key, receipt_id, queue):
+    try:
+        document = pin.create_pin(
+            root,
+            source_key=source_key,
+            receipt_id=receipt_id,
+            owner="ops",
+            reason="blocked",
+        )
+        queue.put(("ok", document["pin_id"]))
+    except Exception as exc:  # pragma: no cover - reported through the queue
+        queue.put(("error", type(exc).__name__, str(exc)))
 
 
 def child_plan_rss(root, queue):
@@ -317,10 +413,10 @@ class ConstructionTests(PlannerTestCase):
 
 
 class PlanShapeTests(PlannerTestCase):
-    def test_empty_valid_store_plans_advisory_and_empty(self):
+    def test_empty_valid_store_plans_authoritative_and_empty(self):
         self.new_store()
         plan = self.plan()
-        self.assertEqual(plan["plan_consistency"], gc.PLAN_CONSISTENCY_ADVISORY)
+        self.assertEqual(plan["plan_consistency"], gc.PLAN_CONSISTENCY_AUTHORITATIVE)
         self.assertFalse(plan["authorizes_deletion"])
         self.assertFalse(plan["deletion_supported"])
         self.assertEqual(plan["totals"]["receipt_count"], 0)
@@ -332,14 +428,11 @@ class PlanShapeTests(PlannerTestCase):
         self.assertEqual(gc.RETENTION_TARGET_RECEIPTS_PER_SOURCE, 1008)
         self.assertFalse(hasattr(gc, "MAX_RECEIPTS_PER_SOURCE"))
 
-    def test_plan_consistency_is_always_advisory_and_never_authorizes_deletion(self):
+    def test_plan_is_authoritative_and_still_never_authorizes_deletion(self):
         store = self.new_store()
         self.put(store, build_result(), "run-a")
         plan = self.plan()
-        self.assertEqual(plan["plan_consistency"], gc.PLAN_CONSISTENCY_ADVISORY)
-        self.assertNotEqual(
-            plan["plan_consistency"], gc.PLAN_CONSISTENCY_AUTHORITATIVE
-        )
+        self.assertEqual(plan["plan_consistency"], gc.PLAN_CONSISTENCY_AUTHORITATIVE)
         self.assertIn(plan["plan_consistency"], gc.PLAN_CONSISTENCIES)
         self.assertIs(plan["authorizes_deletion"], False)
         self.assertIs(plan["deletion_supported"], False)
@@ -1328,6 +1421,149 @@ class PinIntegrationTests(PlannerTestCase):
             write_exact(impostor, b"{}")
             with self.assertRaises(gc.ObservationGCError):
                 self.plan()
+
+
+class GCLockTests(PlannerTestCase):
+    def context(self):
+        return multiprocessing.get_context("fork")
+
+    def test_lock_namespace_accepts_only_source_and_gc_locks(self):
+        store = self.new_store()
+        receipt = self.put(store, build_result(), "run-a")
+        locks = self.root / "v1" / "locks"
+        self.assertEqual(
+            sorted(path.name for path in locks.iterdir()),
+            sorted([GC_LOCK_NAME, f"{receipt['source_key']}.lock"]),
+        )
+        self.assertIsNotNone(self.plan())
+        for name in ("other.lock", "gc.LOCK", "deadbeef.lock", "gc.lock.bak"):
+            with self.subTest(name=name):
+                intruder = locks / name
+                write_exact(intruder, b"")
+                with self.assertRaises(gc.ObservationGCError):
+                    self.plan()
+                intruder.unlink()
+        self.assertIsNotNone(self.plan())
+
+    def test_missing_gc_lock_fails_closed(self):
+        store = self.new_store()
+        self.put(store, build_result(), "run-a")
+        (self.root / "v1" / "locks" / GC_LOCK_NAME).unlink()
+        with self.assertRaises(gc.ObservationGCError):
+            self.plan()
+
+    def test_put_between_object_and_receipt_makes_the_planner_busy(self):
+        store = self.new_store()
+        self.put(store, build_result(fetched_at=FIRST_AT), "run-first")
+        context = self.context()
+        queue = context.Queue()
+        entered = context.Barrier(2)
+        released = context.Barrier(2)
+        document = build_result(value="b.acme.example")
+        process = context.Process(
+            target=child_put_gated,
+            args=(str(self.root), document, "run-gated", entered, released, queue),
+        )
+        process.start()
+        try:
+            entered.wait(timeout=60)
+            with self.assertRaises(gc.ObservationGCBusyError):
+                self.plan()
+            self.assertEqual(
+                gc.main(["plan", "--store-root", str(self.root)]), 4
+            )
+        finally:
+            released.wait(timeout=60)
+            process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+
+        plan = self.plan()
+        self.assertEqual(plan["plan_consistency"], gc.PLAN_CONSISTENCY_AUTHORITATIVE)
+        self.assertEqual(plan["totals"]["receipt_count"], 2)
+        self.assertEqual(plan["totals"]["object_count"], 2)
+        self.assertEqual(plan["totals"]["referenced_object_count"], 2)
+        self.assertEqual(plan["totals"]["unreferenced_object_count"], 0)
+
+    def test_pin_publication_makes_the_planner_busy(self):
+        store = self.new_store()
+        receipt = self.put(store, build_result(), "run-a")
+        context = self.context()
+        queue = context.Queue()
+        entered = context.Barrier(2)
+        released = context.Barrier(2)
+        process = context.Process(
+            target=child_pin_gated,
+            args=(
+                str(self.root),
+                receipt["source_key"],
+                receipt["receipt_id"],
+                entered,
+                released,
+                queue,
+            ),
+        )
+        process.start()
+        try:
+            entered.wait(timeout=60)
+            with self.assertRaises(gc.ObservationGCBusyError):
+                self.plan()
+        finally:
+            released.wait(timeout=60)
+            process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+        self.assertEqual(self.plan()["totals"]["pin_count"], 1)
+
+    def test_exclusive_lock_blocks_a_put_until_it_is_released(self):
+        self.new_store()
+        context = self.context()
+        queue = context.Queue()
+        document = build_result()
+        process = context.Process(
+            target=child_put, args=(str(self.root), document, "run-blocked", queue)
+        )
+        with hold_gc_lock(self.root, fcntl.LOCK_EX):
+            process.start()
+            process.join(2)
+            self.assertTrue(process.is_alive(), "a put must wait for the GC lock")
+        process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+        self.assertEqual(self.plan()["totals"]["receipt_count"], 1)
+
+    def test_exclusive_lock_blocks_pin_creation_until_it_is_released(self):
+        store = self.new_store()
+        receipt = self.put(store, build_result(), "run-a")
+        context = self.context()
+        queue = context.Queue()
+        process = context.Process(
+            target=child_pin,
+            args=(
+                str(self.root),
+                receipt["source_key"],
+                receipt["receipt_id"],
+                queue,
+            ),
+        )
+        with hold_gc_lock(self.root, fcntl.LOCK_EX):
+            process.start()
+            process.join(2)
+            self.assertTrue(process.is_alive(), "a pin must wait for the GC lock")
+        process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
+        self.assertEqual(self.plan()["totals"]["pin_count"], 1)
+
+    def test_second_collector_is_busy_while_the_first_holds_the_lock(self):
+        store = self.new_store()
+        self.put(store, build_result(), "run-a")
+        with hold_gc_lock(self.root, fcntl.LOCK_EX):
+            with self.assertRaises(gc.ObservationGCBusyError):
+                self.plan()
+        self.assertEqual(
+            self.plan()["plan_consistency"], gc.PLAN_CONSISTENCY_AUTHORITATIVE
+        )
 
 
 if __name__ == "__main__":

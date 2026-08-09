@@ -4,6 +4,7 @@
 
 import ast
 import copy
+import fcntl
 import hashlib
 import multiprocessing
 import os
@@ -26,6 +27,7 @@ if str(PI_ROOT) not in sys.path:
 
 import provider_observation_pin as pin  # noqa: E402
 from provider_observation_store import (  # noqa: E402
+    GC_LOCK_NAME,
     FilesystemObservationStore,
     TOOLKIT_HEAD,
     _canonical_bytes,
@@ -174,6 +176,34 @@ class PinCreationTests(PinTestCase):
         results = [queue.get(timeout=10) for _ in processes]
         self.assertTrue(all(result[0] == "ok" for result in results), results)
         self.assertEqual(len({result[1] for result in results}), 1)
+        self.assertEqual(len(list((self.root / "v1" / "pins").glob("*.json"))), 1)
+
+    def test_creation_waits_for_the_exclusive_gc_lock(self):
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        process = context.Process(
+            target=child_create,
+            args=(
+                str(self.root),
+                self.receipt["source_key"],
+                self.receipt["receipt_id"],
+                queue,
+            ),
+        )
+        fd = os.open(self.root / "v1" / "locks" / GC_LOCK_NAME, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            process.start()
+            process.join(2)
+            self.assertTrue(
+                process.is_alive(), "pin creation must wait for the GC lock"
+            )
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        process.join(60)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(queue.get(timeout=10)[0], "ok")
         self.assertEqual(len(list((self.root / "v1" / "pins").glob("*.json"))), 1)
 
     def test_leftover_temporary_does_not_block_creation(self):
