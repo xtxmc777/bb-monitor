@@ -17,7 +17,12 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parent
-TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
+TOOLKIT_ROOT = Path(
+    os.environ.get(
+        "BB_TOOLKIT_ROOT",
+        "/home/mich45/bb-toolkit",
+    )
+)
 PI_ROOT = TOOLKIT_ROOT / "program-intelligence"
 if str(PI_ROOT) not in sys.path:
     sys.path.insert(0, str(PI_ROOT))
@@ -961,6 +966,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(process.exitcode, 0)
         self.assertEqual(queue.get(timeout=10)[0], "ok")
         self.assertEqual(len(all_receipts(self.root)), 1)
+
+    def test_tests_follow_the_deployment_toolkit_root(self):
+        """The suite must run against the deployed release, not a fixed path."""
+
+        import bbprogram.jsonio as jsonio
+
+        configured = os.environ.get("BB_TOOLKIT_ROOT")
+        if configured is None:
+            # Unset: the local developer fallback, same as production.
+            self.assertEqual(TOOLKIT_ROOT, Path("/home/mich45/bb-toolkit"))
+        else:
+            # Set: exactly the deployed release, nothing else.
+            self.assertEqual(TOOLKIT_ROOT, Path(configured))
+        # And the toolkit these tests actually imported came from that root.
+        self.assertEqual(
+            Path(jsonio.__file__).resolve().parent.parent,
+            (TOOLKIT_ROOT / "program-intelligence").resolve(),
+        )
 
     def test_git_trusts_exactly_the_resolved_toolkit_root(self):
         """A root-owned release must be readable without weakening ownership."""

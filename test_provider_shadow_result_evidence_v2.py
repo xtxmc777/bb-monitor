@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 TOOLKIT_FIXTURES = (
-    Path("/home/mich45/bb-toolkit")
+    Path(
+        os.environ.get(
+            "BB_TOOLKIT_ROOT",
+            "/home/mich45/bb-toolkit",
+        )
+    )
     / "program-intelligence"
     / "tests"
     / "fixtures"

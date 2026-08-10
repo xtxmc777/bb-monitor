@@ -13,7 +13,12 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parent
-TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
+TOOLKIT_ROOT = Path(
+    os.environ.get(
+        "BB_TOOLKIT_ROOT",
+        "/home/mich45/bb-toolkit",
+    )
+)
 PI_ROOT = TOOLKIT_ROOT / "program-intelligence"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

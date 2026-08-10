@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -14,7 +15,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 TOOLKIT_FIXTURES = (
-    Path("/home/mich45/bb-toolkit")
+    Path(
+        os.environ.get(
+            "BB_TOOLKIT_ROOT",
+            "/home/mich45/bb-toolkit",
+        )
+    )
     / "program-intelligence"
     / "tests"
     / "fixtures"
