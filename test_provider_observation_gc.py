@@ -1265,9 +1265,9 @@ class CapacityObservationTests(PlannerTestCase):
                 guard.stop()
 
         plan = gc.plan_store(store_root, toolkit=self.toolkit)
-        self.assertEqual(plan["totals"]["receipt_count"], 12)
+        self.assertEqual(plan["totals"]["receipt_count"], 10)
         # Two runs over identical upstream bodies produced no new object.
-        self.assertEqual(plan["totals"]["object_count"], 6)
+        self.assertEqual(plan["totals"]["object_count"], 5)
         self.assertEqual(plan["totals"]["unreferenced_object_count"], 0)
 
         sizes = {}
@@ -1289,7 +1289,7 @@ class CapacityObservationTests(PlannerTestCase):
                 reference["object_kind"],
                 object_file.stat().st_size,
             )
-        self.assertEqual(len(sizes), 6)
+        self.assertEqual(len(sizes), 5)
 
         ordered = sorted(size for _kind, size in sizes.values())
         report = {

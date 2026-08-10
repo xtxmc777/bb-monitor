@@ -188,7 +188,6 @@ class EvidenceV2IntegrationTests(unittest.TestCase):
                 self.assertCountEqual(
                     runner.calls,
                     [
-                        "hackerone",
                         "bugcrowd",
                         "intigriti",
                         "federacy",
@@ -206,17 +205,17 @@ class EvidenceV2IntegrationTests(unittest.TestCase):
                         "COMPLETE_CANDIDATE": 2,
                         "EXECUTION_FAILED": 0,
                         "FORMAT_DRIFT": 0,
-                        "INCOMPLETE_CANDIDATE": 4,
+                        "INCOMPLETE_CANDIDATE": 3,
                         "NOT_RUN": 0,
                         "REJECTED": 0,
                     },
                 )
                 self.assertEqual(
                     manifest["decision_status_counts"],
-                    {"HOLD": 4, "NOT_EVALUATED": 2},
+                    {"HOLD": 3, "NOT_EVALUATED": 2},
                 )
                 receipts = read_receipts(final)
-                for partition in ("hackerone", "intigriti", "yeswehack"):
+                for partition in ("bugcrowd", "intigriti", "yeswehack"):
                     receipt = receipts[partition]
                     self.assertEqual(
                         receipt["normalization_status"], "INCOMPLETE_CANDIDATE"
@@ -323,7 +322,7 @@ class EvidenceV2IntegrationTests(unittest.TestCase):
             )
             manifest = json.loads((final / "run.json").read_text())
             self.assertEqual(
-                manifest["normalization_status_counts"]["EXECUTION_FAILED"], 6
+                manifest["normalization_status_counts"]["EXECUTION_FAILED"], 5
             )
             for artifact in final.rglob("*.json"):
                 self.assertNotIn(MARKER, artifact.read_text(encoding="utf-8"))

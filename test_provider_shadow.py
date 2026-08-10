@@ -625,6 +625,188 @@ class PinnedCurlBinaryTests(unittest.TestCase):
         self.assertEqual(shadow.MINIMUM_CURL_VERSION, (8, 4, 0))
 
 
+class DeferredSourceTests(unittest.TestCase):
+    """A deferred source stays configured and reviewed but never runs."""
+
+    @staticmethod
+    def candidate_normalizer(source, body_path, fetched_at, spool):
+        return shadow.NormalizationOutcome(
+            shadow.NORMALIZATION_COMPLETE,
+            "complete_candidate_validation_only",
+            valid_candidate_summary(source),
+        )
+
+    def run_once(self, parent, *, runner=None, normalizer=None, sources=None):
+        return shadow.run_shadow(
+            evidence_root=parent / "evidence",
+            run_id="deferred-source-run",
+            sources=sources,
+            process_runner=runner if runner is not None else FakeCurl(),
+            normalizer=normalizer or self.candidate_normalizer,
+            temp_parent=parent,
+        )
+
+    def test_hackerone_stays_configured_while_deferred(self):
+        """The registry must still know HackerOne exists."""
+
+        sources = shadow.load_registry()
+        self.assertEqual(len(sources), 6)
+        hackerone = next(row for row in sources if row.partition == "hackerone")
+        self.assertFalse(hackerone.enabled)
+        self.assertEqual(
+            hackerone.source_id, "arkadiyt:bounty-targets-data:hackerone"
+        )
+        self.assertEqual(hackerone.schema_variant, "arkadiyt-hackerone-v2")
+        self.assertEqual(
+            hackerone.normalization_contract, shadow.CONTRACT_RESULT_V1
+        )
+        self.assertEqual(hackerone.normalizer_version, shadow.NORMALIZER_VERSION)
+        self.assertTrue(hackerone.endpoint.endswith("hackerone_data.json"))
+        self.assertIn(
+            ("arkadiyt/bounty-targets-data", "hackerone"),
+            shadow.EXPECTED_SOURCES,
+        )
+        active = [row for row in sources if row.enabled]
+        self.assertEqual(
+            sorted(row.partition for row in active),
+            ["bugcrowd", "catalog", "federacy", "intigriti", "yeswehack"],
+        )
+
+    def test_deferred_source_is_never_fetched_and_leaves_no_evidence(self):
+        runner = FakeCurl()
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            final = self.run_once(parent, runner=runner)
+            self.assertEqual(len(runner.calls), 5)
+            endpoints = [call["argv"][-1] for call in runner.calls]
+            self.assertTrue(
+                all("hackerone_data.json" not in item for item in endpoints)
+            )
+            manifest = json.loads((final / "run.json").read_text())
+            self.assertEqual(manifest["source_count"], 5)
+            partitions = {row["partition"] for row in manifest["sources"]}
+            self.assertNotIn("hackerone", partitions)
+            # No status is invented for it: it is simply absent.
+            self.assertEqual(len(list(final.glob("sources/*/evidence.json"))), 5)
+            hackerone = next(
+                row for row in shadow.load_registry()
+                if row.partition == "hackerone"
+            )
+            self.assertFalse(
+                (final / "sources" / hackerone.source_key).exists()
+            )
+
+    def test_success_follows_the_active_count_not_a_constant(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            final = self.run_once(parent)
+            manifest = json.loads((final / "run.json").read_text())
+            counts = manifest["normalization_status_counts"]
+            candidates = (
+                counts[shadow.NORMALIZATION_COMPLETE]
+                + counts[shadow.NORMALIZATION_INCOMPLETE]
+            )
+            self.assertEqual(candidates, manifest["source_count"])
+            self.assertEqual(self.exit_code_for(manifest), 0)
+
+    def test_one_short_candidate_of_five_is_not_success(self):
+        def one_failure(source, body_path, fetched_at, spool):
+            if source.partition == "yeswehack":
+                return shadow.NormalizationOutcome(
+                    shadow.NORMALIZATION_EXECUTION_FAILED, "normalizer_timeout"
+                )
+            return self.candidate_normalizer(source, body_path, fetched_at, spool)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            final = self.run_once(parent, normalizer=one_failure)
+            manifest = json.loads((final / "run.json").read_text())
+            counts = manifest["normalization_status_counts"]
+            candidates = (
+                counts[shadow.NORMALIZATION_COMPLETE]
+                + counts[shadow.NORMALIZATION_INCOMPLETE]
+            )
+            self.assertEqual(manifest["source_count"], 5)
+            self.assertEqual(candidates, 4)
+            self.assertEqual(self.exit_code_for(manifest), 1)
+
+    @staticmethod
+    def exit_code_for(manifest):
+        """The success rule main() applies, evaluated on a real manifest."""
+
+        counts = manifest["normalization_status_counts"]
+        candidates = (
+            counts[shadow.NORMALIZATION_COMPLETE]
+            + counts[shadow.NORMALIZATION_INCOMPLETE]
+        )
+        return 0 if candidates == manifest["source_count"] else 1
+
+    def test_an_empty_active_set_fails_closed(self):
+        deferred = tuple(
+            dataclasses.replace(row, enabled=False)
+            for row in shadow.load_registry()
+        )
+        runner = FakeCurl()
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            with unittest.mock.patch.object(
+                shadow, "load_registry", return_value=deferred
+            ), self.assertRaisesRegex(
+                shadow.ShadowError, "at least one active source"
+            ):
+                self.run_once(parent, runner=runner)
+            self.assertEqual(runner.calls, [])
+            self.assertEqual(
+                list((parent / "evidence" / "v2" / "runs").iterdir()), []
+            )
+
+    def test_a_caller_may_not_flip_the_reviewed_active_decision(self):
+        """Active/deferred is the registry's call, not the caller's."""
+
+        enabled = tuple(
+            dataclasses.replace(row, enabled=True)
+            for row in shadow.load_registry()
+        )
+        runner = FakeCurl()
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            with self.assertRaisesRegex(
+                shadow.ShadowError, "exactly the reviewed sources"
+            ):
+                self.run_once(parent, runner=runner, sources=enabled)
+            self.assertEqual(runner.calls, [])
+
+    def test_enabled_flag_is_validated_and_defaults_to_active(self):
+        document = json.loads(
+            (ROOT / "provider_shadow_sources.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "registry.json"
+
+            # Absent means active: the five other rows carry no flag at all.
+            self.assertEqual(
+                sum(1 for row in document["sources"] if "enabled" in row), 1
+            )
+
+            for row in document["sources"]:
+                row.pop("enabled", None)
+            path.write_text(json.dumps(document), encoding="utf-8")
+            self.assertTrue(all(row.enabled for row in shadow.load_registry(path)))
+
+            for row in document["sources"]:
+                row["enabled"] = "false"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaisesRegex(shadow.ShadowError, "enabled flag"):
+                shadow.load_registry(path)
+
+            for row in document["sources"]:
+                row.pop("enabled")
+                row["unreviewed"] = "value"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaisesRegex(shadow.ShadowError, "contract changed"):
+                shadow.load_registry(path)
+
+
 class PortableToolkitRootTests(unittest.TestCase):
     """BB_TOOLKIT_ROOT moves where the release is, never what is accepted."""
 
@@ -1180,7 +1362,7 @@ class EvidenceTests(unittest.TestCase):
                 normalizer=self.fake_normalizer,
                 temp_parent=parent,
             )
-            self.assertEqual(len(runner.calls), 6)
+            self.assertEqual(len(runner.calls), 5)
             self.assertEqual(stat_mode(evidence_root), 0o700)
             self.assertTrue(
                 all(call["body_mode_before_transfer"] == 0o600 for call in runner.calls)
@@ -1191,22 +1373,22 @@ class EvidenceTests(unittest.TestCase):
             manifest = json.loads((final / "run.json").read_text())
             self.assertEqual(stat_mode(final), 0o700)
             self.assertEqual(stat_mode(final / "run.json"), 0o600)
-            self.assertEqual(manifest["source_count"], 6)
+            self.assertEqual(manifest["source_count"], 5)
             self.assertEqual(manifest["run_manifest_version"], 2)
-            self.assertEqual(manifest["transport_status_counts"]["FETCHED"], 6)
+            self.assertEqual(manifest["transport_status_counts"]["FETCHED"], 5)
             self.assertEqual(
                 manifest["normalization_status_counts"]["COMPLETE_CANDIDATE"],
-                6,
+                5,
             )
             self.assertEqual(
-                manifest["decision_status_counts"]["NOT_EVALUATED"], 6
+                manifest["decision_status_counts"]["NOT_EVALUATED"], 5
             )
             self.assertEqual(manifest["reject_code_counts"], {})
             self.assertEqual(manifest["reject_subreason_counts"], {})
             self.assertEqual(
                 manifest["upstream_normalization_status_counts"]["arkadiyt"]
                 ["COMPLETE_CANDIDATE"],
-                5,
+                4,
             )
             self.assertEqual(
                 manifest["upstream_normalization_status_counts"]
@@ -1220,7 +1402,7 @@ class EvidenceTests(unittest.TestCase):
                 {"arkadiyt", "projectdiscovery"},
             )
             receipts = sorted(final.glob("sources/*/evidence.json"))
-            self.assertEqual(len(receipts), 6)
+            self.assertEqual(len(receipts), 5)
             for path in receipts:
                 self.assertEqual(stat_mode(path), 0o600)
                 self.assertEqual(stat_mode(path.parent), 0o700)
@@ -1326,11 +1508,9 @@ class EvidenceTests(unittest.TestCase):
         expected_codes = {
             "provider_contract_rejected": 1,
             "provider_metadata_rejected": 1,
-            "provider_scope_membership_conflict": 1,
             "provider_target_canonicalization_rejected": 2,
         }
         expected_subreasons = {
-            "provider_scope_membership_conflict:in_out_conflict": 1,
             "provider_target_canonicalization_rejected:invalid_dns_host": 2,
         }
         for manifest in manifests:
@@ -1423,7 +1603,7 @@ class EvidenceTests(unittest.TestCase):
         class PartitionFailure(FakeCurl):
             def __call__(self, **kwargs):
                 endpoint = kwargs["argv"][-1]
-                self.http_code = 500 if "hackerone_data.json" in endpoint else 200
+                self.http_code = 500 if "bugcrowd_data.json" in endpoint else 200
                 return super().__call__(**kwargs)
 
         runner = PartitionFailure()
@@ -1444,9 +1624,9 @@ class EvidenceTests(unittest.TestCase):
                 "upstream_normalization_status_counts"
             ]["arkadiyt"]
             self.assertEqual(arkadiyt_transport["SOURCE_UNAVAILABLE"], 1)
-            self.assertEqual(arkadiyt_transport["FETCHED"], 4)
+            self.assertEqual(arkadiyt_transport["FETCHED"], 3)
             self.assertEqual(
-                arkadiyt_normalization["COMPLETE_CANDIDATE"], 4
+                arkadiyt_normalization["COMPLETE_CANDIDATE"], 3
             )
             self.assertEqual(arkadiyt_normalization["NOT_RUN"], 1)
             self.assertEqual(
@@ -1454,20 +1634,20 @@ class EvidenceTests(unittest.TestCase):
                 ["projectdiscovery"]["COMPLETE_CANDIDATE"],
                 1,
             )
-            self.assertEqual(len(runner.calls), 6)
-            hackerone = next(
+            self.assertEqual(len(runner.calls), 5)
+            failed = next(
                 row for row in manifest["sources"]
-                if row["logical_provider"] == "hackerone"
+                if row["logical_provider"] == "bugcrowd"
             )
-            self.assertEqual(hackerone["upstream_id"], "arkadiyt")
+            self.assertEqual(failed["upstream_id"], "arkadiyt")
             self.assertEqual(
-                hackerone["transport_status"], "SOURCE_UNAVAILABLE"
+                failed["transport_status"], "SOURCE_UNAVAILABLE"
             )
-            self.assertEqual(hackerone["normalization_status"], "NOT_RUN")
-            self.assertIsNone(hackerone["reject_code"])
-            self.assertIsNone(hackerone["reject_subreason"])
+            self.assertEqual(failed["normalization_status"], "NOT_RUN")
+            self.assertIsNone(failed["reject_code"])
+            self.assertIsNone(failed["reject_subreason"])
             receipt = json.loads(
-                (final / hackerone["evidence"]).read_text(encoding="utf-8")
+                (final / failed["evidence"]).read_text(encoding="utf-8")
             )
             self.assertIsNone(receipt["reject_code"])
             self.assertIsNone(receipt["reject_subreason"])

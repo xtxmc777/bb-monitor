@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bounded provider transport and summary-only shadow evidence.
 
-This command is deliberately separate from monitor.sh.  It fetches the six
+This command is deliberately separate from monitor.sh.  It fetches the active
 reviewed public sources, invokes one exact offline bb-toolkit normalizer, and
 publishes only bounded receipts outside both repositories.  It does not read
 or write production state and has no alert/event execution path.
@@ -327,6 +327,13 @@ REGISTRY_FIELDS = frozenset(
     }
 )
 
+# Optional per-source fields. A source with "enabled": false stays fully
+# configured and reviewed — identity, endpoint, schema variant and normalizer
+# contract are unchanged — but it is left out of the active run set. The only
+# current case is deferred_resource_limit: HackerOne needs more CPU and RAM
+# than this deployment has. An absent flag means the source is active.
+REGISTRY_OPTIONAL_FIELDS = frozenset({"enabled"})
+
 EXPECTED_SOURCES = {
     ("arkadiyt/bounty-targets-data", "bugcrowd"): {
         "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/bugcrowd_data.json",
@@ -411,6 +418,8 @@ class Source:
     upstream_id: str
     logical_provider: str
     normalization_contract: str
+    # Deferred sources stay configured and reviewed but never join a run set.
+    enabled: bool = True
 
     @property
     def source_key(self) -> str:
@@ -595,10 +604,18 @@ def load_registry(path: Path = REGISTRY_PATH) -> tuple[Source, ...]:
     seen_ids = set()
 
     for row in rows:
-        if not isinstance(row, dict) or set(row) != REGISTRY_FIELDS:
+        if (
+            not isinstance(row, dict)
+            or set(row) - REGISTRY_OPTIONAL_FIELDS != REGISTRY_FIELDS
+        ):
             raise ShadowError("provider registry source contract changed")
-        if not all(isinstance(row[field], str) and row[field] for field in row):
+        if not all(
+            isinstance(row[field], str) and row[field]
+            for field in REGISTRY_FIELDS
+        ):
             raise ShadowError("provider registry source fields must be strings")
+        if not isinstance(row.get("enabled", True), bool):
+            raise ShadowError("provider registry enabled flag must be boolean")
 
         key = (row["provider"], row["partition"])
         expected = EXPECTED_SOURCES.get(key)
@@ -2310,6 +2327,13 @@ def run_shadow(
     ):
         raise ShadowError("shadow run requires exactly the reviewed sources")
 
+    # The reviewed set is what must be present; the active set is what runs.
+    # A deferred source contributes no request, no receipt and no evidence
+    # entry — it is simply not part of this run, not a status.
+    active = tuple(item for item in selected if item.enabled)
+    if not active:
+        raise ShadowError("shadow run requires at least one active source")
+
     runs = root / "v2" / "runs"
     final = runs / run_id
     if final.exists() or final.is_symlink():
@@ -2320,7 +2344,7 @@ def run_shadow(
     source_root.mkdir(mode=DIR_MODE)
     rows = []
     try:
-        for source in selected:
+        for source in active:
             receipt = process_source(
                 source,
                 process_runner=process_runner,
@@ -2424,7 +2448,7 @@ def run_shadow(
                 reject_subreason_counts[key] = (
                     reject_subreason_counts.get(key, 0) + 1
                 )
-        for source in selected:
+        for source in active:
             evidence_path = (
                 source_root / source.source_key / "evidence.json"
             )
@@ -2499,7 +2523,7 @@ def run_shadow(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Fetch the six reviewed providers into summary-only local "
+            "Fetch the active reviewed providers into summary-only local "
             "shadow evidence. No production state or alert integration."
         )
     )
@@ -2562,7 +2586,10 @@ def main(argv: list[str] | None = None) -> int:
         normalization_counts[NORMALIZATION_COMPLETE]
         + normalization_counts[NORMALIZATION_INCOMPLETE]
     )
-    return 0 if candidates == 6 else 1
+    # Success is every active source producing a candidate, whatever the
+    # active count is; run_shadow already refuses an empty active set.
+    active_source_count = manifest["source_count"]
+    return 0 if candidates == active_source_count else 1
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@
     },
     {
       "endpoint": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/hackerone_data.json",
+      "enabled": false,
       "logical_provider": "hackerone",
       "normalization_contract": "provider_normalization_result_v1",
       "normalizer_version": "bb-provider-normalize-v2",

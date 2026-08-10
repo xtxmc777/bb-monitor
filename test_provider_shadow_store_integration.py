@@ -403,15 +403,15 @@ class ShadowStoreIntegrationTests(unittest.TestCase):
             )
             receipts = receipt_files(store_root)
             objects = object_files(store_root)
-            self.assertEqual(len(receipts), 6)
-            self.assertEqual(len(objects), 6)
+            self.assertEqual(len(receipts), 5)
+            self.assertEqual(len(objects), 5)
             evidence = {
                 json.loads(path.read_text())["partition"]: json.loads(path.read_text())
                 for path in final.glob("sources/*/evidence.json")
             }
             self.assertEqual(evidence["federacy"]["normalization_status"], "COMPLETE_CANDIDATE")
-            self.assertEqual(evidence["hackerone"]["normalization_status"], "INCOMPLETE_CANDIDATE")
-            self.assertEqual(evidence["hackerone"]["decision_status"], "HOLD")
+            self.assertEqual(evidence["bugcrowd"]["normalization_status"], "INCOMPLETE_CANDIDATE")
+            self.assertEqual(evidence["bugcrowd"]["decision_status"], "HOLD")
             self.assertEqual(evidence["catalog"]["scope_record_count"], 0)
 
             store = FilesystemObservationStore(store_root)
@@ -705,7 +705,7 @@ class ShadowStoreIntegrationTests(unittest.TestCase):
                 store_root=store_root,
             )
             self.assertTrue((final / "run.json").is_file())
-            self.assertEqual(len(receipt_files(store_root)), 6)
+            self.assertEqual(len(receipt_files(store_root)), 5)
 
     def test_verified_sensitive_temp_cleanup_and_forced_failure(self):
         source = next(row for row in shadow.load_registry() if row.partition == "hackerone")
@@ -764,7 +764,7 @@ class ShadowStoreIntegrationTests(unittest.TestCase):
                 persister=persister,
             )
             self.assertTrue(final.is_dir())
-            self.assertEqual(active, {"current": 0, "maximum": 1, "calls": 6})
+            self.assertEqual(active, {"current": 0, "maximum": 1, "calls": 5})
 
         parent_tree = ast.parse((ROOT / "provider_shadow.py").read_text())
         helper_text = (ROOT / "provider_shadow_store_observation.py").read_text()
