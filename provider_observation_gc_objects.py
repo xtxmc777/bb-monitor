@@ -94,7 +94,7 @@ def _bounded_batch(value):
 
 def _split_object_key(key):
     match = _gc._OBJECT_KEY_RE.fullmatch(key) if isinstance(key, str) else None
-    if match is None or match.group(1) not in _store.OBJECT_KINDS:
+    if match is None or match.group(1) not in _store.STORE_OBJECT_KINDS:
         raise ObservationGCObjectError("object key is unsupported")
     return match.group(1), match.group(2)
 

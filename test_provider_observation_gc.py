@@ -123,10 +123,11 @@ ALLOWED_STORE_ATTRIBUTES = frozenset(
         "GC_LOCK_NAME",
         "MAX_OBJECT_BYTES",
         "MAX_RECEIPT_BYTES",
-        "OBJECT_KINDS",
         "ObservationStoreError",
         "RECEIPT_SCHEMA_VERSION",
         "STORE_NAMESPACE",
+        # 7k: the physical object namespace, which also holds accepted views.
+        "STORE_OBJECT_KINDS",
         "STORE_SCHEMA_VERSION",
         "TOOLKIT_HEAD",
         "_DIR_FLAGS",
@@ -155,6 +156,17 @@ ALLOWED_PIN_ATTRIBUTES = frozenset(
         "PIN_NAME_RE",
         "PIN_SCHEMA_VERSION",
         "validate_pin_document",
+    }
+)
+
+# The same rule for acceptance: contract and pure validator only, never a
+# function that writes an accepted root.
+ALLOWED_ACCEPT_ATTRIBUTES = frozenset(
+    {
+        "MAX_ACCEPTED_ROOT_BYTES",
+        "ObservationAcceptError",
+        "ROOT_NAME_RE",
+        "validate_accepted_root",
     }
 )
 
@@ -378,6 +390,7 @@ class ConstructionTests(PlannerTestCase):
         attributes = set()
         class_attributes = set()
         pin_attributes = set()
+        accept_attributes = set()
         for node in ast.walk(GC_SOURCE_TREE):
             if not isinstance(node, ast.Attribute):
                 continue
@@ -386,6 +399,8 @@ class ConstructionTests(PlannerTestCase):
                 attributes.add(node.attr)
             if isinstance(value, ast.Name) and value.id == "_pin":
                 pin_attributes.add(node.attr)
+            if isinstance(value, ast.Name) and value.id == "_accept":
+                accept_attributes.add(node.attr)
             if (
                 isinstance(value, ast.Attribute)
                 and value.attr == "FilesystemObservationStore"
@@ -396,9 +411,11 @@ class ConstructionTests(PlannerTestCase):
         self.assertTrue(attributes)
         self.assertTrue(class_attributes)
         self.assertTrue(pin_attributes)
+        self.assertTrue(accept_attributes)
         self.assertLessEqual(attributes, ALLOWED_STORE_ATTRIBUTES)
         self.assertLessEqual(class_attributes, ALLOWED_STORE_CLASS_ATTRIBUTES)
         self.assertLessEqual(pin_attributes, ALLOWED_PIN_ATTRIBUTES)
+        self.assertLessEqual(accept_attributes, ALLOWED_ACCEPT_ATTRIBUTES)
 
     def test_no_commit_mode_exists(self):
         parser = gc.build_parser()
@@ -447,8 +464,11 @@ class PlanShapeTests(PlannerTestCase):
         self.assertIs(plan["advisory_only"]["age_is_deletion_criterion"], False)
         self.assertIs(plan["advisory_only"]["pin_expiry_is_enforced"], False)
         self.assertIs(plan["advisory_only"]["wall_clock_used"], False)
-        self.assertEqual(plan["contract"]["active_root_kinds"], ["pin", "receipt"])
-        self.assertEqual(plan["contract"]["reserved_root_kinds"], ["accepted"])
+        self.assertEqual(
+            plan["contract"]["active_root_kinds"],
+            ["accepted", "pin", "receipt"],
+        )
+        self.assertEqual(plan["contract"]["reserved_root_kinds"], [])
 
     def test_single_receipt_and_object(self):
         store = self.new_store()
@@ -772,7 +792,7 @@ class ProtectionTests(PlannerTestCase):
         self.assertEqual(entry["candidate_receipt_ids"], [hold["receipt_id"]])
         self.assertNotEqual(hold["receipt_id"], newer_hold["receipt_id"])
 
-    def test_pin_root_is_active_and_accepted_stays_reserved(self):
+    def test_pin_and_accepted_roots_are_both_active(self):
         store = self.new_store()
         self.put(store, build_result(), "run-a")
         plan = self.plan()
@@ -780,20 +800,30 @@ class ProtectionTests(PlannerTestCase):
         self.assertEqual(entry["protected"]["pin_protected_receipt_ids"], [])
         self.assertEqual(entry["protected"]["accepted_protected_receipt_ids"], [])
         self.assertEqual(gc.ROOT_KINDS, ("receipt", "pin", "accepted"))
-        self.assertEqual(gc.ACTIVE_ROOT_KINDS, frozenset({"receipt", "pin"}))
-        self.assertEqual(plan["contract"]["active_root_kinds"], ["pin", "receipt"])
-        self.assertEqual(plan["contract"]["reserved_root_kinds"], ["accepted"])
+        self.assertEqual(
+            gc.ACTIVE_ROOT_KINDS, frozenset({"receipt", "pin", "accepted"})
+        )
+        self.assertEqual(
+            plan["contract"]["active_root_kinds"],
+            ["accepted", "pin", "receipt"],
+        )
+        self.assertEqual(plan["contract"]["reserved_root_kinds"], [])
         self.assertEqual(plan["contract"]["pin_schema_version"], 1)
+        self.assertEqual(plan["totals"]["accepted_root_count"], 0)
+        self.assertEqual(plan["totals"]["accepted_protected_receipt_count"], 0)
+        self.assertEqual(plan["totals"]["accepted_view_object_count"], 0)
 
 
 class ReservedNamespaceTests(PlannerTestCase):
-    def test_empty_reserved_namespaces_are_accepted_and_reported(self):
+    def test_empty_root_namespaces_are_accepted_and_reported(self):
         self.new_store()
         for name in ("gc", "pins", "refs"):
             (self.root / "v1" / name).mkdir(mode=0o700)
         plan = self.plan()
-        self.assertEqual(plan["contract"]["reserved_namespaces_present"], ["refs"])
+        # Nothing is reserved-and-empty any more; refs holds accepted roots.
+        self.assertEqual(plan["contract"]["reserved_namespaces_present"], [])
         self.assertEqual(plan["totals"]["pin_count"], 0)
+        self.assertEqual(plan["totals"]["accepted_root_count"], 0)
         self.assertIs(plan["contract"]["gc_state_present"], False)
 
     def test_populated_reserved_namespace_fails_closed(self):

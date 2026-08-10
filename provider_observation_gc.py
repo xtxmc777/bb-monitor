@@ -91,10 +91,13 @@ PLAN_CONSISTENCIES = frozenset(
 
 ROOT_KIND_RECEIPT = "receipt"
 ROOT_KIND_PIN = "pin"
-# Reserved root kind.  Not resolved in this slice.
+# Active since slice 2A-2b.7k: an accepted root protects both the view object
+# it names and the receipt that promoted it.
 ROOT_KIND_ACCEPTED = "accepted"
 ROOT_KINDS = (ROOT_KIND_RECEIPT, ROOT_KIND_PIN, ROOT_KIND_ACCEPTED)
-ACTIVE_ROOT_KINDS = frozenset({ROOT_KIND_RECEIPT, ROOT_KIND_PIN})
+ACTIVE_ROOT_KINDS = frozenset(
+    {ROOT_KIND_RECEIPT, ROOT_KIND_PIN, ROOT_KIND_ACCEPTED}
+)
 
 # A retention target, not a hard maximum.  Protections and tie safety may
 # legitimately keep more than this; capacity bounds are slice 6c.6.
@@ -103,13 +106,15 @@ ADVISORY_AGE_DAYS = 7
 MAX_SCAN_ENTRIES = 1000000
 
 V1_REQUIRED_ENTRIES = frozenset({"locks", "objects", "sources"})
-V1_RESERVED_EMPTY_ENTRIES = frozenset({"refs"})
+# Nothing is reserved-and-empty any more: ``refs`` now holds accepted roots.
+V1_RESERVED_EMPTY_ENTRIES = frozenset()
 V1_PIN_ENTRY = "pins"
 V1_GC_ENTRY = "gc"
+V1_REFS_ENTRY = "refs"
 V1_KNOWN_ENTRIES = (
     V1_REQUIRED_ENTRIES
     | V1_RESERVED_EMPTY_ENTRIES
-    | {V1_PIN_ENTRY, V1_GC_ENTRY}
+    | {V1_PIN_ENTRY, V1_GC_ENTRY, V1_REFS_ENTRY}
 )
 
 # The collector's own durable state.  This planner reads and validates it; only
@@ -130,7 +135,7 @@ _LOCK_NAME_RE = re.compile(r"^(?:[0-9a-f]{64}|gc|capacity)\.lock$")
 # Left behind only by a hard-killed writer.  Counted, never classified as
 # corruption, never removed here.
 _TEMPORARY_NAME_RE = re.compile(
-    r"^\.(object|receipt|pin|gc)\.tmp-[0-9]{1,10}-[0-9a-f]{32}$"
+    r"^\.(object|receipt|pin|gc|accept)\.tmp-[0-9]{1,10}-[0-9a-f]{32}$"
 )
 _OBJECT_KEY_RE = re.compile(r"^([a-z0-9_]{1,64})/([0-9a-f]{64})$")
 
@@ -170,6 +175,9 @@ _store = _load_repository_module(
 )
 _pin = _load_repository_module(
     "provider_observation_pin.py", "provider_observation_pin"
+)
+_accept = _load_repository_module(
+    "provider_observation_accept.py", "provider_observation_accept"
 )
 
 _DIR_FLAGS = _store._DIR_FLAGS
@@ -475,7 +483,7 @@ def validate_orphan_state(document):
         if not isinstance(key, str):
             raise ObservationGCError("GC orphan state key is not text")
         match = _OBJECT_KEY_RE.fullmatch(key)
-        if match is None or match.group(1) not in _store.OBJECT_KINDS:
+        if match is None or match.group(1) not in _store.STORE_OBJECT_KINDS:
             raise ObservationGCError("GC orphan state key is unsupported")
         if previous is not None and key <= previous:
             raise ObservationGCError("GC orphan state keys are not sorted")
@@ -526,6 +534,54 @@ def read_orphan_state(v1_fd, *, toolkit, budget=None):
     if document is None:
         return False, ()
     return True, tuple(document["unreferenced_object_keys"])
+
+
+def _scan_accepted(v1_fd, toolkit, budget):
+    """Read every accepted root.  A malformed root is never quietly ignored."""
+
+    try:
+        refs_fd = os.open(V1_REFS_ENTRY, _DIR_FLAGS, dir_fd=v1_fd)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ObservationGCError("accepted namespace is unsafe") from exc
+    documents = []
+    try:
+        _store._validate_directory_stat(
+            os.fstat(refs_fd), label="accepted namespace"
+        )
+        for filename in _listing(refs_fd, budget):
+            if _TEMPORARY_NAME_RE.fullmatch(filename):
+                budget.note_temporary()
+                continue
+            match = _accept.ROOT_NAME_RE.fullmatch(filename)
+            if match is None:
+                raise ObservationGCError("accepted root filename is unsupported")
+            payload = _read_bounded_file(
+                refs_fd,
+                filename,
+                maximum=_accept.MAX_ACCEPTED_ROOT_BYTES,
+                label="accepted root",
+            )
+            try:
+                text = payload.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ObservationGCError("accepted root is not UTF-8") from exc
+            document = toolkit.loads(text)
+            try:
+                _accept.validate_accepted_root(document)
+            except _accept.ObservationAcceptError as exc:
+                raise ObservationGCError("accepted root is invalid") from exc
+            if document["accepted_root_id"] != match.group(1):
+                raise ObservationGCError(
+                    "accepted root identity does not match its path"
+                )
+            if _store._canonical_bytes(document) != payload:
+                raise ObservationGCError("accepted root is not canonical")
+            documents.append(document)
+    finally:
+        os.close(refs_fd)
+    return documents
 
 
 def _scan_pins(v1_fd, toolkit, budget):
@@ -632,7 +688,7 @@ def _scan_objects(v1_fd, budget):
     sizes = {}
     with _child_directory(v1_fd, "objects") as objects_fd:
         for object_kind in _listing(objects_fd, budget):
-            if object_kind not in _store.OBJECT_KINDS:
+            if object_kind not in _store.STORE_OBJECT_KINDS:
                 raise ObservationGCError("store object kind is unsupported")
             with _child_directory(objects_fd, object_kind) as kind_fd:
                 names = _listing(kind_fd, budget)
@@ -697,7 +753,9 @@ def _descending_groups(records):
     return groups
 
 
-def _source_plan(source_key, records, *, retention_target, pinned_ids=()):
+def _source_plan(
+    source_key, records, *, retention_target, pinned_ids=(), accepted_ids=()
+):
     groups = _descending_groups(records)
     latest_set = sorted(record.receipt_id for record in groups[0][1]) if groups else []
 
@@ -723,7 +781,8 @@ def _source_plan(source_key, records, *, retention_target, pinned_ids=()):
             beyond_window.extend(group)
 
     pinned = sorted(set(pinned_ids))
-    protected = set(latest_set) | set(pinned)
+    accepted = sorted(set(accepted_ids))
+    protected = set(latest_set) | set(pinned) | set(accepted)
     if latest_hold is not None:
         protected.add(latest_hold)
 
@@ -763,7 +822,7 @@ def _source_plan(source_key, records, *, retention_target, pinned_ids=()):
         "candidate_receipt_count": len(candidates),
         "candidate_receipt_ids": candidates,
         "protected": {
-            "accepted_protected_receipt_ids": [],
+            "accepted_protected_receipt_ids": accepted,
             "latest_hold_receipt_id": latest_hold,
             "latest_set_receipt_ids": latest_set,
             "pin_protected_receipt_ids": pinned,
@@ -890,6 +949,7 @@ def _plan_locked(v1_fd, *, retention_target, budget, toolkit):
     )
     # Pins, then receipts, then objects: the reverse of the order in
     # which they are created.  See the module docstring.
+    accepted = _scan_accepted(v1_fd, toolkit, budget)
     pins = _scan_pins(v1_fd, toolkit, budget)
     records = _scan_sources(v1_fd, toolkit, budget)
     sizes = _scan_objects(v1_fd, budget)
@@ -903,10 +963,34 @@ def _plan_locked(v1_fd, *, retention_target, budget, toolkit):
             raise ObservationGCError("safety pin targets a missing receipt")
         pinned_by_source.setdefault(source_key, set()).add(receipt_id)
 
+    accepted_by_source = {}
+    accepted_object_keys = set()
+    for document in accepted:
+        source_key = document["source_key"]
+        receipt_id = document["receipt_id"]
+        known = {record.receipt_id for record in records.get(source_key, ())}
+        if receipt_id not in known:
+            raise ObservationGCError("accepted root targets a missing receipt")
+        accepted_by_source.setdefault(source_key, set()).add(receipt_id)
+        view = document["view"]
+        accepted_object_keys.add(
+            (view["object_kind"], view["semantic_sha256"])
+        )
+
     marked = set()
     for source_records in records.values():
         for record in source_records:
             marked.add(record.object_key)
+    # An accepted view is a root in its own right: retention may never orphan
+    # the object an accepted state is reconstructed from.
+    marked |= accepted_object_keys
+    missing_views = sorted(
+        f"{kind}/{digest}"
+        for kind, digest in accepted_object_keys
+        if (kind, digest) not in sizes
+    )
+    if missing_views:
+        raise ObservationGCError("accepted root references a missing view")
 
     dangling = sorted(
         {f"{kind}/{digest}" for kind, digest in marked if (kind, digest) not in sizes}
@@ -928,6 +1012,7 @@ def _plan_locked(v1_fd, *, retention_target, budget, toolkit):
             records[source_key],
             retention_target=retention_target,
             pinned_ids=pinned_by_source.get(source_key, ()),
+            accepted_ids=accepted_by_source.get(source_key, ()),
         )
         for source_key in sorted(records)
     ]
@@ -983,6 +1068,12 @@ def _plan_locked(v1_fd, *, retention_target, budget, toolkit):
         "plan_schema_version": PLAN_SCHEMA_VERSION,
         "sources": sources,
         "totals": {
+            "accepted_root_count": len(accepted),
+            "accepted_protected_receipt_count": sum(
+                len(entry["protected"]["accepted_protected_receipt_ids"])
+                for entry in sources
+            ),
+            "accepted_view_object_count": len(accepted_object_keys),
             "object_byte_total": sum(all_sizes),
             "object_count": len(sizes),
             "pin_count": len(pins),

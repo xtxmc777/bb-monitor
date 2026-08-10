@@ -46,7 +46,15 @@ LEGACY_TOOLKIT_ROOT = Path("/home/mich45/bb-toolkit")
 
 RESULT_OBJECT_KIND = "provider_normalization_result_v1"
 SNAPSHOT_OBJECT_KIND = "normalized_source_snapshot_v1"
+# The observation contract, pinned to the toolkit's artifact module. Only these
+# two kinds may ever appear in a receipt's artifact reference.
 OBJECT_KINDS = frozenset({RESULT_OBJECT_KIND, SNAPSHOT_OBJECT_KIND})
+# Locally derived object kinds. They share the content-addressed object
+# namespace and its immutability, but they are not observations and can never
+# be referenced by a receipt.
+ACCEPTED_VIEW_OBJECT_KIND = "accepted_source_view_v1"
+LOCAL_OBJECT_KINDS = frozenset({ACCEPTED_VIEW_OBJECT_KIND})
+STORE_OBJECT_KINDS = OBJECT_KINDS | LOCAL_OBJECT_KINDS
 
 MAX_OBJECT_BYTES = 256 * 1024 * 1024
 MAX_RECEIPT_BYTES = 32 * 1024
@@ -641,7 +649,7 @@ class FilesystemObservationStore:
         return f".{prefix}.tmp-{os.getpid()}-{secrets.token_hex(16)}"
 
     def _object_directory(self, object_kind, semantic_sha, *, create):
-        if object_kind not in OBJECT_KINDS:
+        if object_kind not in STORE_OBJECT_KINDS:
             raise ObservationStoreError("object kind is unsupported")
         _expect_sha(semantic_sha, label="semantic SHA")
         return self._path_directory(
