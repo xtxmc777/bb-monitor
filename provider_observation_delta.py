@@ -45,7 +45,13 @@ MAX_DELTA_PROGRAMS = 512
 MAX_DELTA_ASSETS = 256
 
 ASSET_DISPLAY_FIELDS = ("asset_type", "canonical_value", "scope_status")
-PROGRAM_DISPLAY_FIELDS = ("platform", "program_name", "program_slug")
+# Carried so an event can link to the program without inventing a URL.
+PROGRAM_DISPLAY_FIELDS = (
+    "platform",
+    "program_name",
+    "program_slug",
+    "program_url",
+)
 
 
 class ObservationDeltaError(ValueError):
