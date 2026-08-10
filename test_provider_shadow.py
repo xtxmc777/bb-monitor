@@ -82,9 +82,33 @@ def valid_snapshot(source, raw: bytes, fetched_at: str, *, records=None):
     return snapshot
 
 
+def program_eligibility(total, held_programs=(), *, unattributable=None):
+    unattributable = dict(unattributable or {})
+    rows = [
+        {
+            "provider_program_key": key,
+            "reason_counts": {name: counts[name] for name in sorted(counts)},
+        }
+        for key, counts in sorted(held_programs)
+    ]
+    return {
+        "eligible_program_count": total - len(rows),
+        "held_program_count": len(rows),
+        "held_programs": rows,
+        "program_eligibility_schema_version": 1,
+        "source_hold_required": bool(unattributable),
+        "total_program_count": total,
+        "unattributable_reason_counts": {
+            key: unattributable[key] for key in sorted(unattributable)
+        },
+        "unattributable_record_count": sum(unattributable.values()),
+    }
+
+
 def valid_candidate_summary(source):
     scope_count = 0 if source.semantics == "catalog_discovery" else 1
     return {
+        "program_eligibility": program_eligibility(1),
         "candidate_program_count": 1,
         "candidate_scope_observation_count": scope_count,
         "canonical_candidate_record_count": scope_count,
@@ -623,6 +647,241 @@ class PinnedCurlBinaryTests(unittest.TestCase):
             with self.assertRaises(shadow.ShadowError):
                 shadow.verify_curl_capability(old_curl)
         self.assertEqual(shadow.MINIMUM_CURL_VERSION, (8, 4, 0))
+
+
+def load_result_receipt_helper():
+    """Load the helper and bind the closed vocabulary without the toolkit.
+
+    The attribution logic is pure; only the reason vocabulary comes from the
+    pinned release, so the shadow's own copy of it stands in here and keeps
+    the two sides of the contract honest about each other.
+    """
+
+    path = ROOT / "provider_shadow_result_receipt.py"
+    spec = importlib.util.spec_from_file_location(
+        "provider_shadow_result_receipt_test", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.ContractError = ValueError
+    module.CLOSED_REASON_CODES = shadow.CLOSED_REJECT_CODES
+    module.CLOSED_REASON_SUBREASONS = shadow.CLOSED_REJECT_SUBREASONS
+    return module
+
+
+QUARANTINE_REASON = "provider_target_canonicalization_rejected"
+QUARANTINE_SUBREASON = "invalid_dns_host"
+CONFLICT_REASON = "provider_scope_membership_conflict"
+CONFLICT_SUBREASON = "in_out_conflict"
+
+
+class ProgramLocalHoldTests(unittest.TestCase):
+    """A problem holds its own program, not the whole feed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.helper = load_result_receipt_helper()
+
+    def result(self, keys, *, quarantine=(), conflicts=()):
+        return {
+            "canonical_candidate": {
+                "programs": [
+                    {"provider_program_key": key} for key in keys
+                ],
+            },
+            "quarantine_bundle": {
+                "records": [
+                    {
+                        "provider_program_key": key,
+                        "reason_code": QUARANTINE_REASON,
+                        "subreason": QUARANTINE_SUBREASON,
+                        "occurrence_count": occurrences,
+                    }
+                    for key, occurrences in quarantine
+                ],
+            },
+            "conflict_bundle": {
+                "groups": [
+                    {
+                        "provider_program_key": key,
+                        "reason_code": CONFLICT_REASON,
+                        "subreason": CONFLICT_SUBREASON,
+                    }
+                    for key in conflicts
+                ],
+            },
+        }
+
+    def eligibility(self, *args, **kwargs):
+        return self.helper.build_program_eligibility(
+            self.result(*args, **kwargs)
+        )
+
+    def held_keys(self, document):
+        return [row["provider_program_key"] for row in document["held_programs"]]
+
+    def test_a_clean_feed_holds_nothing(self):
+        document = self.eligibility(["p:a", "p:b", "p:c"])
+        self.assertEqual(document["total_program_count"], 3)
+        self.assertEqual(document["eligible_program_count"], 3)
+        self.assertEqual(document["held_program_count"], 0)
+        self.assertEqual(document["held_programs"], [])
+        self.assertFalse(document["source_hold_required"])
+
+    def test_b_quarantine_holds_only_its_own_program(self):
+        document = self.eligibility(
+            ["p:a", "p:b", "p:c"], quarantine=[("p:b", 2)]
+        )
+        self.assertEqual(self.held_keys(document), ["p:b"])
+        self.assertEqual(document["eligible_program_count"], 2)
+        self.assertEqual(
+            document["held_programs"][0]["reason_counts"],
+            {f"{QUARANTINE_REASON}:{QUARANTINE_SUBREASON}": 2},
+        )
+        self.assertFalse(document["source_hold_required"])
+
+    def test_c_conflict_holds_only_its_own_program(self):
+        document = self.eligibility(["p:a", "p:b"], conflicts=["p:a"])
+        self.assertEqual(self.held_keys(document), ["p:a"])
+        self.assertEqual(document["eligible_program_count"], 1)
+        self.assertEqual(
+            document["held_programs"][0]["reason_counts"],
+            {f"{CONFLICT_REASON}:{CONFLICT_SUBREASON}": 1},
+        )
+
+    def test_d_other_programs_in_the_same_feed_stay_eligible(self):
+        document = self.eligibility(
+            ["p:a", "p:b", "p:c", "p:d"],
+            quarantine=[("p:b", 1)],
+            conflicts=["p:d"],
+        )
+        self.assertEqual(self.held_keys(document), ["p:b", "p:d"])
+        self.assertEqual(document["held_program_count"], 2)
+        self.assertEqual(document["eligible_program_count"], 2)
+        self.assertFalse(document["source_hold_required"])
+
+    def test_e_an_unattributable_record_is_never_silently_dropped(self):
+        for missing in (None, "", "p:not-a-known-program", 7):
+            with self.subTest(key=missing):
+                document = self.eligibility(
+                    ["p:a", "p:b"], quarantine=[(missing, 3)]
+                )
+                # Not attributed to any program, and never discarded either.
+                self.assertEqual(document["held_program_count"], 0)
+                self.assertEqual(document["unattributable_record_count"], 3)
+                self.assertEqual(
+                    document["unattributable_reason_counts"],
+                    {f"{QUARANTINE_REASON}:{QUARANTINE_SUBREASON}": 3},
+                )
+                # The undecidable part keeps the whole source on hold.
+                self.assertTrue(document["source_hold_required"])
+
+    def test_f_output_is_deterministically_ordered(self):
+        keys = ["p:c", "p:a", "p:b"]
+        first = self.eligibility(
+            keys,
+            quarantine=[("p:c", 1), ("p:a", 1)],
+            conflicts=["p:b"],
+        )
+        second = self.eligibility(
+            list(reversed(keys)),
+            conflicts=["p:b"],
+            quarantine=[("p:a", 1), ("p:c", 1)],
+        )
+        self.assertEqual(first, second)
+        self.assertEqual(self.held_keys(first), ["p:a", "p:b", "p:c"])
+        self.assertEqual(
+            json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True)
+        )
+
+    def test_g_one_program_may_carry_several_reasons(self):
+        document = self.eligibility(
+            ["p:a", "p:b"], quarantine=[("p:a", 2)], conflicts=["p:a"]
+        )
+        self.assertEqual(self.held_keys(document), ["p:a"])
+        self.assertEqual(
+            document["held_programs"][0]["reason_counts"],
+            {
+                f"{CONFLICT_REASON}:{CONFLICT_SUBREASON}": 1,
+                f"{QUARANTINE_REASON}:{QUARANTINE_SUBREASON}": 2,
+            },
+        )
+        self.assertEqual(document["eligible_program_count"], 1)
+
+    def test_h_too_many_held_programs_keeps_the_whole_source_on_hold(self):
+        bound = self.helper.MAX_HELD_PROGRAM_IDENTITIES
+        keys = [f"p:{index:05d}" for index in range(bound + 1)]
+        document = self.eligibility(
+            keys, quarantine=[(key, 1) for key in keys]
+        )
+        self.assertEqual(document["held_program_count"], bound + 1)
+        self.assertEqual(document["held_programs"], [])
+        self.assertTrue(document["source_hold_required"])
+
+    def test_duplicate_program_keys_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.eligibility(["p:a", "p:a"])
+
+    def test_the_parent_refuses_an_inconsistent_helper_answer(self):
+        accounting = {"candidate_program_count": 3}
+        good = program_eligibility(3, [("p:b", {f"{QUARANTINE_REASON}:{QUARANTINE_SUBREASON}": 1})])
+        self.assertEqual(
+            shadow._validate_program_eligibility(good, accounting=accounting),
+            good,
+        )
+        for label, mutate in (
+            ("counts do not add up", lambda d: d.update(eligible_program_count=3)),
+            ("total disagrees", lambda d: d.update(total_program_count=4)),
+            ("held rows lie", lambda d: d.update(held_programs=[])),
+            ("unsorted", lambda d: d["held_programs"].append(
+                {"provider_program_key": "p:a", "reason_counts": {
+                    f"{QUARANTINE_REASON}:{QUARANTINE_SUBREASON}": 1}}
+            )),
+            ("hold flag missing", lambda d: d.update(
+                unattributable_record_count=1,
+                unattributable_reason_counts={
+                    f"{QUARANTINE_REASON}:{QUARANTINE_SUBREASON}": 1},
+            )),
+            ("reason free hold", lambda d: d["held_programs"][0].update(
+                reason_counts={}
+            )),
+            ("unknown field", lambda d: d.update(extra=1)),
+        ):
+            with self.subTest(case=label):
+                broken = json.loads(json.dumps(good))
+                mutate(broken)
+                with self.assertRaises(shadow.ShadowError):
+                    shadow._validate_program_eligibility(
+                        broken, accounting=accounting
+                    )
+
+    def test_a_deferred_source_contributes_no_eligibility_at_all(self):
+        runner = FakeCurl()
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            final = shadow.run_shadow(
+                evidence_root=parent / "evidence",
+                run_id="program-local-active-only",
+                process_runner=runner,
+                normalizer=EvidenceTests.fake_normalizer,
+                temp_parent=parent,
+            )
+            receipts = [
+                json.loads(path.read_text(encoding="utf-8"))
+                for path in sorted(final.glob("sources/*/evidence.json"))
+            ]
+            self.assertEqual(len(receipts), 5)
+            self.assertNotIn(
+                "hackerone", {row["partition"] for row in receipts}
+            )
+            for receipt in receipts:
+                document = receipt["program_eligibility"]
+                self.assertEqual(document["held_program_count"], 0)
+                self.assertFalse(document["source_hold_required"])
+                self.assertEqual(
+                    document["eligible_program_count"],
+                    document["total_program_count"],
+                )
 
 
 class DeferredSourceTests(unittest.TestCase):

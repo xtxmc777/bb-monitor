@@ -182,6 +182,7 @@ RECEIPT_FIELDS = frozenset(
         "normalization_status",
         "normalizer_version",
         "partition",
+        "program_eligibility",
         "provider",
         "quarantine_reason_counts",
         "quarantine_record_count",
@@ -302,6 +303,7 @@ RESULT_RECEIPT_FIELDS = frozenset(
         "accounting",
         "completeness",
         "hold_reason_counts",
+        "program_eligibility",
         "quarantine_reason_counts",
         "receipt_schema_version",
         "source",
@@ -1467,6 +1469,109 @@ def _validate_reason_counts(document, *, label: str, quarantine=False) -> dict:
     return prepared
 
 
+PROGRAM_ELIGIBILITY_FIELDS = frozenset(
+    {
+        "eligible_program_count",
+        "held_program_count",
+        "held_programs",
+        "program_eligibility_schema_version",
+        "source_hold_required",
+        "total_program_count",
+        "unattributable_reason_counts",
+        "unattributable_record_count",
+    }
+)
+HELD_PROGRAM_FIELDS = frozenset({"provider_program_key", "reason_counts"})
+MAX_HELD_PROGRAM_IDENTITIES = 512
+MAX_PROGRAM_KEY_BYTES = 512
+
+
+def _validate_program_eligibility(document, *, accounting: dict) -> dict:
+    """Validate the helper's program attribution against its own accounting."""
+
+    if not isinstance(document, dict) or set(document) != (
+        PROGRAM_ELIGIBILITY_FIELDS
+    ):
+        raise ShadowError("program eligibility schema mismatch")
+    if document["program_eligibility_schema_version"] != 1:
+        raise ShadowError("program eligibility schema version mismatch")
+
+    total = _nonnegative_integer(
+        document["total_program_count"], label="total_program_count"
+    )
+    eligible = _nonnegative_integer(
+        document["eligible_program_count"], label="eligible_program_count"
+    )
+    held = _nonnegative_integer(
+        document["held_program_count"], label="held_program_count"
+    )
+    if total != accounting["candidate_program_count"]:
+        raise ShadowError("program eligibility disagrees with accounting")
+    if eligible + held != total:
+        raise ShadowError("program eligibility counts do not add up")
+
+    source_hold = document["source_hold_required"]
+    if not isinstance(source_hold, bool):
+        raise ShadowError("program eligibility hold flag is not boolean")
+
+    unattributable_counts = _validate_reason_counts(
+        document["unattributable_reason_counts"],
+        label="unattributable_reason_counts",
+    )
+    unattributable = _nonnegative_integer(
+        document["unattributable_record_count"],
+        label="unattributable_record_count",
+    )
+    if sum(unattributable_counts.values()) != unattributable:
+        raise ShadowError("unattributable counts disagree with their total")
+    # Anything unattributable, or too many held programs to list, must keep
+    # the whole source on hold: a partial answer may never look complete.
+    enumerated = held <= MAX_HELD_PROGRAM_IDENTITIES
+    if (unattributable or not enumerated) and not source_hold:
+        raise ShadowError("program eligibility must hold the whole source")
+
+    rows = document["held_programs"]
+    if not isinstance(rows, list):
+        raise ShadowError("held programs is not a list")
+    if len(rows) != (held if enumerated else 0):
+        raise ShadowError("held programs do not match the held count")
+
+    keys = []
+    prepared = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != HELD_PROGRAM_FIELDS:
+            raise ShadowError("held program schema mismatch")
+        key = row["provider_program_key"]
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key.encode("utf-8")) > MAX_PROGRAM_KEY_BYTES
+        ):
+            raise ShadowError("held program key is outside its bound")
+        counts = _validate_reason_counts(
+            row["reason_counts"], label="held program reason_counts"
+        )
+        if not counts:
+            raise ShadowError("held program carries no reason")
+        keys.append(key)
+        prepared.append(
+            {"provider_program_key": key, "reason_counts": counts}
+        )
+    if keys != sorted(set(keys)):
+        raise ShadowError("held programs are not deterministically sorted")
+
+    return {
+        "eligible_program_count": eligible,
+        "held_program_count": held,
+        "held_programs": prepared,
+        "program_eligibility_schema_version": 1,
+        "source_hold_required": source_hold,
+        "total_program_count": total,
+        "unattributable_reason_counts": unattributable_counts,
+        "unattributable_record_count": unattributable,
+    }
+
+
 def validate_result_receipt(
     receipt,
     *,
@@ -1550,6 +1655,9 @@ def validate_result_receipt(
         **accounting,
         "completeness": completeness,
         "hold_reason_counts": hold_counts,
+        "program_eligibility": _validate_program_eligibility(
+            receipt["program_eligibility"], accounting=accounting
+        ),
         "quarantine_reason_counts": quarantine_counts,
         "scope_record_count": accounting["canonical_candidate_record_count"],
     }
@@ -1644,6 +1752,16 @@ def validate_snapshot_output(
         "candidate_scope_observation_count": scope_count,
         "canonical_candidate_record_count": scope_count,
         "completeness": True,
+        "program_eligibility": {
+            "eligible_program_count": program_count,
+            "held_program_count": 0,
+            "held_programs": [],
+            "program_eligibility_schema_version": 1,
+            "source_hold_required": False,
+            "total_program_count": program_count,
+            "unattributable_reason_counts": {},
+            "unattributable_record_count": 0,
+        },
         "conflict_group_count": 0,
         "conflict_scope_observation_count": 0,
         "hold_reason_counts": {},
@@ -1913,6 +2031,7 @@ def _receipt_base(source: Source) -> dict:
         "normalization_status": NORMALIZATION_NOT_RUN,
         "normalizer_version": source.normalizer_version,
         "partition": source.partition,
+        "program_eligibility": None,
         "provider": source.provider,
         "quarantine_reason_counts": None,
         "quarantine_record_count": None,

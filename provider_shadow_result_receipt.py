@@ -16,6 +16,9 @@ from pathlib import Path
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
 MAX_RESULT_BYTES = 256 * 1024 * 1024
+# Held identities are bounded evidence; beyond this the source keeps a
+# whole-feed hold instead of a truncated program-local answer.
+MAX_HELD_PROGRAM_IDENTITIES = 512
 TRUST_CLASS = "untrusted_upstream"
 
 # Bound lazily by _load_toolkit_api(); see the note there for why this helper
@@ -134,6 +137,68 @@ def _reason_key(reason_code, subreason) -> str:
     return reason_code if subreason is None else f"{reason_code}:{subreason}"
 
 
+def build_program_eligibility(result: dict) -> dict:
+    """Attribute every quarantine record and conflict group to its program.
+
+    A program is held when it owns at least one of them; the rest of the feed
+    stays eligible. Nothing is resolved, restored or ignored here — this only
+    decides how far a problem reaches. Anything that cannot be attributed to a
+    known program keeps a conservative source-wide hold instead of a guess.
+    """
+
+    programs = result["canonical_candidate"]["programs"]
+    known = {program["provider_program_key"] for program in programs}
+    if len(known) != len(programs):
+        raise ContractError("candidate program keys are not unique")
+
+    held = {}
+    unattributable = Counter()
+
+    def attribute(key, reason, occurrences):
+        if not isinstance(key, str) or key not in known:
+            unattributable[reason] += occurrences
+            return
+        held.setdefault(key, Counter())[reason] += occurrences
+
+    for record in result["quarantine_bundle"]["records"]:
+        attribute(
+            record.get("provider_program_key"),
+            _reason_key(record["reason_code"], record["subreason"]),
+            record["occurrence_count"],
+        )
+    for group in result["conflict_bundle"]["groups"]:
+        attribute(
+            group.get("provider_program_key"),
+            _reason_key(group["reason_code"], group["subreason"]),
+            1,
+        )
+
+    # Identities are bounded output. If a feed ever holds more programs than
+    # can be listed, program-local eligibility is not claimed at all: the
+    # source keeps its whole-feed hold rather than a truncated answer.
+    enumerable = len(held) <= MAX_HELD_PROGRAM_IDENTITIES
+    return {
+        "eligible_program_count": len(known) - len(held),
+        "held_program_count": len(held),
+        "held_programs": [
+            {
+                "provider_program_key": key,
+                "reason_counts": {
+                    reason: held[key][reason] for reason in sorted(held[key])
+                },
+            }
+            for key in sorted(held)
+        ] if enumerable else [],
+        "program_eligibility_schema_version": 1,
+        "source_hold_required": bool(unattributable) or not enumerable,
+        "total_program_count": len(known),
+        "unattributable_reason_counts": {
+            reason: unattributable[reason] for reason in sorted(unattributable)
+        },
+        "unattributable_record_count": sum(unattributable.values()),
+    }
+
+
 def build_scrubbed_receipt(result: dict) -> dict:
     validate_normalization_result(result)
     source = result["source"]
@@ -160,6 +225,7 @@ def build_scrubbed_receipt(result: dict) -> dict:
         "hold_reason_counts": {
             key: hold_counts[key] for key in sorted(hold_counts)
         },
+        "program_eligibility": build_program_eligibility(result),
         "quarantine_reason_counts": {
             key: quarantine_counts[key]
             for key in sorted(quarantine_counts)
