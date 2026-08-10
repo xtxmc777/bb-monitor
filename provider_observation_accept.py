@@ -248,19 +248,35 @@ def build_accepted_view(
     version was accepted before, if any.  Everything else is absent.
     """
 
-    entries = {}
-    for key in eligible:
-        entries[key] = {
-            "accepted_from": dict(promoted_from),
-            "program": programs[key],
-            "provider_program_key": key,
-            "records": records[key],
-        }
+    carried = {}
     if previous is not None:
         carried = {
             entry["provider_program_key"]: entry
             for entry in previous["programs"]
         }
+
+    entries = {}
+    for key in eligible:
+        entry = {
+            "accepted_from": dict(promoted_from),
+            "program": programs[key],
+            "provider_program_key": key,
+            "records": records[key],
+        }
+        earlier = carried.get(key)
+        if earlier is not None and (
+            earlier["program"] == entry["program"]
+            and earlier["records"] == entry["records"]
+        ):
+            # Nothing about this program's accepted state moved, so neither
+            # does its provenance: accepted_from names the run whose data
+            # this is, not the last run that happened to see it again.
+            # Without this an unchanged feed would mint a new generation and
+            # a second full copy of the view on every single run.
+            entry = earlier
+        entries[key] = entry
+
+    if previous is not None:
         for key in held:
             # A held program is never a removal. Its last accepted version
             # survives untouched, including where it was accepted from.
