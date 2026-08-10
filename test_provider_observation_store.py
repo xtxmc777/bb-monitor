@@ -962,6 +962,110 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(queue.get(timeout=10)[0], "ok")
         self.assertEqual(len(all_receipts(self.root)), 1)
 
+    def test_git_trusts_exactly_the_resolved_toolkit_root(self):
+        """A root-owned release must be readable without weakening ownership."""
+
+        import provider_observation_store as module
+
+        calls = []
+
+        class Completed:
+            returncode = 0
+            stderr = ""
+
+            def __init__(self, stdout=""):
+                self.stdout = stdout
+
+        def fake_run(argv, **_kwargs):
+            calls.append(list(argv))
+            if "branch" in argv:
+                return Completed("main\n")
+            if "rev-parse" in argv:
+                return Completed(f"{TOOLKIT_HEAD}\n")
+            return Completed("")
+
+        with mock.patch.object(module.subprocess, "run", fake_run):
+            module._ToolkitArtifactCodec()
+
+        root = str(module.resolve_toolkit_root())
+        self.assertGreaterEqual(len(calls), 4)
+        for argv in calls:
+            self.assertEqual(argv[:5], [
+                "/usr/bin/git", "-c", f"safe.directory={root}", "-C", root
+            ])
+            # Never a wildcard, never a parent, never anything unresolved.
+            self.assertNotIn("safe.directory=*", argv)
+            for entry in argv:
+                if entry.startswith("safe.directory="):
+                    self.assertEqual(entry, f"safe.directory={root}")
+        subcommands = {argv[5] for argv in calls}
+        self.assertEqual(subcommands, {"branch", "rev-parse", "status", "remote"})
+
+    def test_pin_still_requires_branch_head_clean_and_no_remotes(self):
+        import provider_observation_store as module
+
+        good = {
+            "branch": "main\n",
+            "rev-parse": f"{TOOLKIT_HEAD}\n",
+            "status": "",
+            "remote": "",
+        }
+
+        class Completed:
+            returncode = 0
+            stderr = ""
+
+            def __init__(self, stdout=""):
+                self.stdout = stdout
+
+        def runner_for(overrides):
+            answers = dict(good, **overrides)
+
+            def fake_run(argv, **_kwargs):
+                for key, value in answers.items():
+                    if key in argv:
+                        return Completed(value)
+                return Completed("")
+
+            return fake_run
+
+        for label, override in (
+            ("branch", {"branch": "release\n"}),
+            ("head", {"rev-parse": f"{'0' * 40}\n"}),
+            ("dirty", {"status": " M program-intelligence/x\n"}),
+            ("untracked", {"status": "?? stray.txt\n"}),
+            ("remotes", {"remote": "origin\n"}),
+        ):
+            with self.subTest(case=label), mock.patch.object(
+                module.subprocess, "run", runner_for(override)
+            ):
+                with self.assertRaises(ObservationStoreError):
+                    module._ToolkitArtifactCodec()
+
+    def test_invalid_toolkit_root_fails_before_any_git_process(self):
+        import provider_observation_store as module
+
+        calls = []
+
+        def never_run(argv, **_kwargs):
+            calls.append(list(argv))
+            raise AssertionError("git must not run for an invalid toolkit root")
+
+        parent = Path(self.temporary.name)
+        regular = parent / "not-a-directory"
+        write_exact(regular, b"")
+        for label, value in (
+            ("relative", "release"),
+            ("nonexistent", str(parent / "absent")),
+            ("regular-file", str(regular)),
+        ):
+            with self.subTest(case=label), mock.patch.dict(
+                os.environ, {"BB_TOOLKIT_ROOT": value}, clear=False
+            ), mock.patch.object(module.subprocess, "run", never_run):
+                with self.assertRaises(ObservationStoreError):
+                    module._ToolkitArtifactCodec()
+        self.assertEqual(calls, [])
+
     def test_toolkit_root_resolution_contract(self):
         from provider_observation_store import (
             LEGACY_TOOLKIT_ROOT,

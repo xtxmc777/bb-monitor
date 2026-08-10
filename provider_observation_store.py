@@ -323,7 +323,20 @@ class _ToolkitArtifactCodec:
         }
         try:
             completed = subprocess.run(
-                ["/usr/bin/git", "-C", str(self.root), *args],
+                [
+                    "/usr/bin/git",
+                    # A production release is deliberately owned by root while
+                    # the service runs as someone else, which git refuses by
+                    # default.  Trusting exactly this one already-validated
+                    # root keeps the release root-owned and needs no global or
+                    # system git configuration -- neither of which this
+                    # environment can even reach.
+                    "-c",
+                    f"safe.directory={self.root}",
+                    "-C",
+                    str(self.root),
+                    *args,
+                ],
                 check=False,
                 capture_output=True,
                 env=environment,
