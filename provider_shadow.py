@@ -56,6 +56,8 @@ NORMALIZER_BY_CONTRACT = {
 }
 
 PYTHON = Path("/usr/bin/python3")
+CURL_PATH_ENV = "BB_CURL_PATH"
+# The only fallback, kept so an unset environment behaves exactly as before.
 CURL = Path("/usr/bin/curl")
 GIT = Path("/usr/bin/git")
 MINIMUM_CURL_VERSION = (8, 4, 0)
@@ -701,6 +703,55 @@ def resolve_toolkit_root() -> Path:
         raise ToolkitError("toolkit_pin_mismatch", "toolkit root is invalid") from exc
 
 
+def resolve_curl_path() -> Path:
+    """Return the curl binary this run must use, fail-closed.
+
+    ``BB_CURL_PATH`` selects *which* binary, never what the binary must
+    satisfy: ``verify_curl_capability`` still refuses anything below
+    ``MINIMUM_CURL_VERSION``.  A distribution may ship a curl too old to
+    enforce ``--max-filesize`` during an unknown-size transfer, so a
+    deployment can point at an isolated release without replacing the system
+    binary.  Resolution is lazy and every invalid value is refused before any
+    process is spawned.
+
+    A symlinked component is refused so the binary cannot be swapped
+    underneath a running fetch; point the variable at the exact release.
+    """
+
+    configured = os.environ.get(CURL_PATH_ENV)
+    if configured is None:
+        return CURL
+    if not isinstance(configured, str) or not configured:
+        raise ShadowError("curl path override is empty")
+    if not os.path.isabs(configured):
+        raise ShadowError("curl path override must be absolute")
+    if os.path.normpath(configured) != configured:
+        raise ShadowError("curl path override is not canonical")
+    path = Path(configured)
+    components = path.parts[1:]
+    if not components:
+        raise ShadowError("curl path override is a filesystem root")
+    current = Path(path.parts[0])
+    for index, component in enumerate(components):
+        current = current / component
+        try:
+            status = os.lstat(current)
+        except OSError as exc:
+            raise ShadowError("curl path override is unavailable") from exc
+        if stat.S_ISLNK(status.st_mode):
+            raise ShadowError("curl path override traverses a symlink")
+        final = index == len(components) - 1
+        if not final:
+            if not stat.S_ISDIR(status.st_mode):
+                raise ShadowError("curl path override is not a directory path")
+        else:
+            if not stat.S_ISREG(status.st_mode):
+                raise ShadowError("curl path override is not a regular file")
+            if not os.access(current, os.X_OK):
+                raise ShadowError("curl path override is not executable")
+    return path
+
+
 def _minimal_environment(*, python: bool = False, git: bool = False) -> dict:
     environment = {
         "LANG": "C.UTF-8",
@@ -736,7 +787,7 @@ def verify_curl_capability(command_runner=subprocess.run) -> tuple[int, int, int
 
     try:
         result = command_runner(
-            [str(CURL), "--version"],
+            [str(resolve_curl_path()), "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
@@ -1186,7 +1237,8 @@ def fetch_source(
     metadata_path = spool / "curl-status.txt"
     stderr_path = spool / "curl-stderr.txt"
     argv = [
-        str(CURL),
+        # The same binary the capability check validated.
+        str(resolve_curl_path()),
         "--disable",
         "--silent",
         "--show-error",

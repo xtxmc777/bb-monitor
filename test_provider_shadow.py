@@ -521,6 +521,110 @@ class ToolkitPinTests(unittest.TestCase):
                 )
 
 
+class PinnedCurlBinaryTests(unittest.TestCase):
+    """BB_CURL_PATH selects which curl, never what is accepted of it."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="bb-pinned-curl.")
+        self.parent = Path(self.temporary.name)
+        self.release = self.parent / "release" / "bin"
+        self.release.mkdir(parents=True)
+        self.binary = self.release / "curl"
+        self.binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.binary.chmod(0o755)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_unset_keeps_the_system_binary(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(shadow.resolve_curl_path(), Path("/usr/bin/curl"))
+
+    def test_valid_override_is_used_by_the_capability_check(self):
+        calls = []
+
+        def fake_curl(argv, **_kwargs):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=b"curl 8.21.0 fixture\n", stderr=b""
+            )
+
+        with unittest.mock.patch.dict(
+            os.environ, {"BB_CURL_PATH": str(self.binary)}, clear=False
+        ):
+            self.assertEqual(shadow.resolve_curl_path(), self.binary)
+            self.assertEqual(shadow.verify_curl_capability(fake_curl), (8, 21, 0))
+        self.assertEqual(calls[0], [str(self.binary), "--version"])
+
+    def test_transport_uses_the_same_binary(self):
+        source = shadow.load_registry()[0]
+        curl = FakeCurl()
+        with unittest.mock.patch.dict(
+            os.environ, {"BB_CURL_PATH": str(self.binary)}, clear=False
+        ), tempfile.TemporaryDirectory(prefix="bb-pinned-curl-spool.") as spool:
+            spool = Path(spool)
+            spool.chmod(0o700)
+            shadow.fetch_source(
+                source, body_path=spool / "body.json", spool=spool,
+                process_runner=curl,
+            )
+        self.assertEqual(curl.calls[0]["argv"][0], str(self.binary))
+
+    def test_capability_check_and_transport_share_one_resolver(self):
+        """Neither call site may reach for /usr/bin/curl on its own."""
+
+        text = (ROOT / "provider_shadow.py").read_text(encoding="utf-8")
+        self.assertEqual(text.count("str(resolve_curl_path())"), 2)
+        self.assertEqual(text.count("str(CURL)"), 0)
+
+    def test_invalid_overrides_are_refused_before_any_process(self):
+        directory = self.parent / "release"
+        link_file = self.parent / "curl-link"
+        link_file.symlink_to(self.binary)
+        link_dir = self.parent / "bin-link"
+        link_dir.symlink_to(self.release, target_is_directory=True)
+        not_executable = self.parent / "curl-noexec"
+        not_executable.write_text("", encoding="utf-8")
+        not_executable.chmod(0o644)
+
+        cases = {
+            "empty": "",
+            "relative": "release/bin/curl",
+            "nonexistent": str(self.parent / "absent"),
+            "directory": str(directory),
+            "symlink-file": str(link_file),
+            "symlink-component": str(link_dir / "curl"),
+            "not-executable": str(not_executable),
+            "non-canonical": f"{self.release}/./curl",
+            "filesystem-root": "/",
+        }
+
+        def never(*_args, **_kwargs):
+            raise AssertionError("no process may run for an invalid curl path")
+
+        for label, value in cases.items():
+            with self.subTest(case=label), unittest.mock.patch.dict(
+                os.environ, {"BB_CURL_PATH": value}, clear=False
+            ):
+                with self.assertRaises(shadow.ShadowError):
+                    shadow.resolve_curl_path()
+                with self.assertRaises(shadow.ShadowError):
+                    shadow.verify_curl_capability(never)
+
+    def test_override_cannot_bypass_the_minimum_version(self):
+        def old_curl(argv, **_kwargs):
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=b"curl 8.3.9 fixture\n", stderr=b""
+            )
+
+        with unittest.mock.patch.dict(
+            os.environ, {"BB_CURL_PATH": str(self.binary)}, clear=False
+        ):
+            with self.assertRaises(shadow.ShadowError):
+                shadow.verify_curl_capability(old_curl)
+        self.assertEqual(shadow.MINIMUM_CURL_VERSION, (8, 4, 0))
+
+
 class PortableToolkitRootTests(unittest.TestCase):
     """BB_TOOLKIT_ROOT moves where the release is, never what is accepted."""
 
