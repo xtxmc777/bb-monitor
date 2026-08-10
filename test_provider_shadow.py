@@ -604,6 +604,45 @@ class PortableToolkitRootTests(unittest.TestCase):
                     )
                 self.assertEqual(runner.calls, 0)
 
+    def test_both_git_call_sites_trust_exactly_the_resolved_toolkit_root(self):
+        """Two independent call sites run git; both must trust only the pin."""
+
+        root = shadow.resolve_toolkit_root().resolve()
+        calls = []
+
+        class Completed:
+            returncode = 0
+            stderr = ""
+
+            def __init__(self, stdout=""):
+                self.stdout = stdout
+
+        def fake_run(argv, **_kwargs):
+            calls.append(list(argv))
+            if "--show-toplevel" in argv:
+                return Completed(f"{root}\n")
+            if "HEAD" in argv:
+                return Completed(f"{shadow.TOOLKIT_HEAD}\n")
+            return Completed("")
+
+        with unittest.mock.patch.object(shadow.subprocess, "run", fake_run):
+            shadow.verify_toolkit_pin()
+
+        self.assertGreaterEqual(len(calls), 3)
+        for argv in calls:
+            self.assertEqual(argv[:5], [
+                str(shadow.GIT), "-c", f"safe.directory={root}", "-C", str(root)
+            ])
+            self.assertNotIn("safe.directory=*", argv)
+
+        # Source-level guard for both production call sites at once.
+        for name in ("provider_shadow.py", "provider_observation_store.py"):
+            with self.subTest(module=name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertIn('"-c",', text)
+                self.assertIn('f"safe.directory={', text)
+                self.assertNotIn("safe.directory=*", text)
+
     def test_every_production_consumer_shares_one_resolution_contract(self):
         sources = {
             name: (ROOT / name).read_text(encoding="utf-8")

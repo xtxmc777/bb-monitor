@@ -856,7 +856,19 @@ def run_bounded_process(
 def _git_output(root: Path, *arguments: str) -> str:
     try:
         result = subprocess.run(
-            [str(GIT), "-C", str(root), *arguments],
+            [
+                str(GIT),
+                # Same model as the store codec: a production release is owned
+                # by root while the service runs as someone else, which git
+                # refuses by default.  Trusting exactly this one root -- the
+                # caller has already resolved and pinned it -- keeps the
+                # release root-owned and needs no git configuration at all.
+                "-c",
+                f"safe.directory={root}",
+                "-C",
+                str(root),
+                *arguments,
+            ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
