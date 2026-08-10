@@ -367,7 +367,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(result.raw_sha256, hashlib.sha256(runner.body).hexdigest())
         self.assertEqual(len(calls), 1)
         argv = calls[0]["argv"]
-        self.assertEqual(argv[0], "/usr/bin/curl")
+        self.assertEqual(argv[0], str(shadow.resolve_curl_path()))
         self.assertEqual(argv.count(source.endpoint), 1)
         self.assertNotIn("-L", argv)
         self.assertNotIn("--location", argv)
@@ -636,11 +636,13 @@ class PortableToolkitRootTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_unset_environment_keeps_the_legacy_developer_root(self):
+        # Both halves must observe the same unset environment; a deployment
+        # that exports BB_TOOLKIT_ROOT must not decide what this test sees.
         with unittest.mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(
                 shadow.resolve_toolkit_root(), Path("/home/mich45/bb-toolkit")
             )
-        environment = shadow._minimal_environment(python=True)
+            environment = shadow._minimal_environment(python=True)
         self.assertNotIn("BB_TOOLKIT_ROOT", environment)
 
     def test_validated_root_is_the_only_variable_added_for_children(self):
@@ -820,7 +822,9 @@ class ProcessBoundaryTests(unittest.TestCase):
 
         with self.assertRaisesRegex(shadow.ShadowError, "too old"):
             shadow.verify_curl_capability(old_curl)
-        self.assertEqual(calls[0][0], ["/usr/bin/curl", "--version"])
+        self.assertEqual(
+            calls[0][0], [str(shadow.resolve_curl_path()), "--version"]
+        )
         self.assertEqual(
             set(calls[0][1]["env"]), {"LANG", "LC_ALL", "PATH"}
         )
@@ -854,6 +858,22 @@ class NormalizerTests(unittest.TestCase):
         return result, calls
 
     def test_isolated_fixed_python_and_sanitized_environment(self):
+        # What a deployment with no overrides set passes on, asserted without
+        # a normalizer run: clearing the environment around invoke() would
+        # send resolve_toolkit_root() to the legacy developer path, which only
+        # exists on a developer machine.
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                set(shadow._minimal_environment(python=True)),
+                {
+                    "LANG",
+                    "LC_ALL",
+                    "PATH",
+                    "PYTHONDONTWRITEBYTECODE",
+                    "PYTHONIOENCODING",
+                    "PYTHONNOUSERSITE",
+                },
+            )
         result, calls = self.invoke(None)
         self.assertEqual(
             result.normalization_status, shadow.NORMALIZATION_COMPLETE
@@ -872,17 +892,20 @@ class NormalizerTests(unittest.TestCase):
         self.assertNotIn("HOME", environment)
         self.assertNotIn("GITHUB_TOKEN", environment)
         self.assertNotIn("TELEGRAM_BOT_TOKEN", environment)
-        self.assertEqual(
-            set(environment),
-            {
-                "LANG",
-                "LC_ALL",
-                "PATH",
-                "PYTHONDONTWRITEBYTECODE",
-                "PYTHONIOENCODING",
-                "PYTHONNOUSERSITE",
-            },
-        )
+        expected = {
+            "LANG",
+            "LC_ALL",
+            "PATH",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONIOENCODING",
+            "PYTHONNOUSERSITE",
+        }
+        if os.environ.get("BB_TOOLKIT_ROOT") is not None:
+            # A deployment that pins the release passes exactly that on, and
+            # test_validated_root_is_the_only_variable_added_for_children
+            # pins the value; nothing else may ever be added here.
+            expected.add("BB_TOOLKIT_ROOT")
+        self.assertEqual(set(environment), expected)
 
     def test_exit_1_2_and_non_format_exit_3_are_rejected(self):
         for code in (1, 2, 3):
