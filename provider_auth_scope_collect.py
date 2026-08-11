@@ -57,11 +57,21 @@ BUGCROWD_HOST = "bugcrowd.com"
 BRIEF_URL_TEMPLATE = (
     "https://bugcrowd.com/engagements/{slug}/changelog/{uuid}.json"
 )
+# The route the logged-in frontend itself uses to list a program's brief
+# revisions. The query is fixed here, exactly as observed, and is never
+# assembled from configuration: the only value a watch entry contributes to
+# any URL this module builds is its validated slug.
+CHANGELOG_LIST_URL_TEMPLATE = (
+    "https://bugcrowd.com/engagements/{slug}/changelog.json"
+    "?page=1&starts_at=&ends_at=&publishers=&publisher_types=&tags="
+)
 
 PYTHON = Path("/usr/bin/python3")
 
 # A brief is a small document. A response far past this is not a brief.
 MAX_BODY_BYTES = 8 * 1024 * 1024
+# One page of revision metadata. The observed page of 24 records is ~6 KB.
+MAX_CHANGELOG_LIST_BYTES = 2 * 1024 * 1024
 MAX_NORMALIZER_STDOUT_BYTES = 32 * 1024 * 1024
 MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
 MAX_HELPER_STDOUT_BYTES = 64 * 1024
@@ -92,10 +102,21 @@ REASON_CODES = frozenset(
         "auth_profile_unavailable",
         "auth_required",
         "body_too_large",
+        # The changelog list arrived but is not a list this collector can
+        # read: not JSON, not the expected shape, or a record without a
+        # usable id or timestamp.
+        "changelog_list_invalid",
+        # The list could not be read at all. Transport failures keep their
+        # own, more precise codes; this is the residue.
+        "changelog_list_unavailable",
         # Something inside this collector failed in a way it does not model.
         # It is deliberately not "transport_error": calling a bug in our own
         # code a network problem would send the reader to the wrong place.
         "collector_internal_error",
+        # Two records claim the newest timestamp, or the newest record is not
+        # the one the provider put first. Either way the current brief is not
+        # identifiable, and guessing it would mean guessing a program's scope.
+        "current_record_ambiguous",
         "empty_body",
         "forbidden",
         "html_body",
@@ -286,22 +307,37 @@ def source_id_for(entry):
     return f"bugcrowd:auth-scope:{entry['account_alias']}:{entry['slug']}"
 
 
-def brief_url_for(entry):
-    """The only URL this collector will ever build.
-
-    The scheme, host and every fixed path segment are literals in the
-    template. The two substituted values are re-matched against their
-    strict patterns here, not only at config load, so no watch entry can
-    introduce a path segment and redirect the collector somewhere else.
-    """
-
+def _validated_slug(entry):
     slug = entry["slug"]
-    uuid = entry["uuid"]
     if not SLUG_RE.fullmatch(slug):
         raise CollectError("watched program slug is invalid")
-    if not UUID_RE.fullmatch(uuid):
-        raise CollectError("watched program uuid is invalid")
-    return BRIEF_URL_TEMPLATE.format(slug=slug, uuid=uuid)
+    return slug
+
+
+def changelog_list_url_for(entry):
+    """The revision-list URL for one watched program.
+
+    Scheme, host, every fixed path segment and the whole query string are
+    literals in the template. The slug is the single substitution and is
+    re-matched here, so no watch entry can introduce a path segment or a
+    query parameter.
+    """
+
+    return CHANGELOG_LIST_URL_TEMPLATE.format(slug=_validated_slug(entry))
+
+
+def brief_url_for(entry, record_id):
+    """The brief-document URL for one discovered record.
+
+    `record_id` comes from the changelog list, never from configuration.
+    Both substituted values are re-matched against their strict patterns
+    here, not only where they were produced, so neither a watch entry nor a
+    provider response can introduce a path segment.
+    """
+
+    if not UUID_RE.fullmatch(record_id):
+        raise CollectError("discovered record id is invalid")
+    return BRIEF_URL_TEMPLATE.format(slug=_validated_slug(entry), uuid=record_id)
 
 
 def auth_profile_path(account_alias, *, auth_root):
@@ -408,14 +444,22 @@ def _run(argv, *, stdout_path, stderr_path, timeout, stdout_limit, environment, 
     )
 
 
-def fetch_brief(entry, *, jar_path, body_path, spool):
-    """One bounded GET. Returns (reason_code_or_None, http_code, byte_count)."""
+def _fetch_bounded(url, *, jar_path, body_path, spool, max_bytes, label):
+    """One bounded GET. Returns (reason_code_or_None, http_code, byte_count).
 
-    url = brief_url_for(entry)
+    Both authenticated requests a program needs — the changelog list and the
+    brief document it points at — are the same request with a different URL
+    and a different size bound, so they share this one argv and one mapping
+    from HTTP status to a closed reason code. Two copies of that mapping
+    would be two places for the redirect-to-login rule to drift.
+    """
+
     body_path.touch(mode=FILE_MODE, exist_ok=False)
     body_path.chmod(FILE_MODE)
-    metadata_path = spool / "curl-status.txt"
-    stderr_path = spool / "curl-stderr.txt"
+    # One program now makes two requests into the same spool, and the bounded
+    # process runner refuses to reuse an output path. The label keeps them apart.
+    metadata_path = spool / f"curl-status-{label}.txt"
+    stderr_path = spool / f"curl-stderr-{label}.txt"
     argv = [
         str(_shadow.resolve_curl_path()),
         "--disable",
@@ -433,7 +477,7 @@ def fetch_brief(entry, *, jar_path, body_path, spool):
         "--max-time",
         str(TOTAL_TIMEOUT_SECONDS),
         "--max-filesize",
-        str(MAX_BODY_BYTES),
+        str(max_bytes),
         "--request",
         "GET",
         "--header",
@@ -467,7 +511,7 @@ def fetch_brief(entry, *, jar_path, body_path, spool):
     except (OSError, UnicodeError, ValueError):
         http_code = None
 
-    if byte_count > MAX_BODY_BYTES or outcome.returncode == 63:
+    if byte_count > max_bytes or outcome.returncode == 63:
         return "body_too_large", http_code, byte_count
     if outcome.stdout_too_large or outcome.stderr_too_large:
         return "transport_output_too_large", http_code, byte_count
@@ -488,6 +532,144 @@ def fetch_brief(entry, *, jar_path, body_path, spool):
         return "http_non_2xx", http_code, byte_count
 
     return None, http_code, byte_count
+
+
+def fetch_changelog_list(entry, *, jar_path, body_path, spool):
+    """Fetch page 1 of one program's changelog list."""
+
+    return _fetch_bounded(
+        changelog_list_url_for(entry),
+        jar_path=jar_path,
+        body_path=body_path,
+        spool=spool,
+        max_bytes=MAX_CHANGELOG_LIST_BYTES,
+        label="changelog-list",
+    )
+
+
+def fetch_brief(entry, *, record_id, jar_path, body_path, spool):
+    """Fetch the one brief document the changelog list selected.
+
+    The record id is the discovered one, never the configured one: a watch
+    entry's `uuid` is deprecated and is not consulted here.
+    """
+
+    return _fetch_bounded(
+        brief_url_for(entry, record_id),
+        jar_path=jar_path,
+        body_path=body_path,
+        spool=spool,
+        max_bytes=MAX_BODY_BYTES,
+        label="brief",
+    )
+
+
+def _parse_published_at(value):
+    """One RFC3339 UTC instant, or None.
+
+    Deliberately local and deliberately small. The two existing parsers in
+    reach are `provider_shadow._parse_timestamp`, which is another module's
+    private name, and the toolkit's `bbprogram.clock`, which lives behind
+    the subprocess boundary this module keeps. Ten lines cost less than
+    breaking either.
+
+    Only an explicit UTC instant is accepted. A naive timestamp, or one
+    carrying a non-UTC offset, is refused rather than converted: a provider
+    that starts stating local time is a change we want to notice, not
+    silently normalise.
+    """
+
+    if not isinstance(value, str) or not value:
+        return None
+
+    # `Z` is spelled out for Python 3.10, where fromisoformat does not take it.
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+    if moment.utcoffset() is None or moment.utcoffset() != timezone.utc.utcoffset(None):
+        return None
+
+    return moment
+
+
+def read_changelog_list(body_path):
+    """Returns (reason_code_or_None, document_or_None). Never raises."""
+
+    try:
+        payload = body_path.read_bytes()
+    except OSError:
+        return "changelog_list_unavailable", None
+
+    if not payload:
+        return "changelog_list_invalid", None
+
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return "changelog_list_invalid", None
+
+    if text.lstrip().lower().startswith(HTML_PREFIXES):
+        # A login page where a revision list was expected.
+        return "changelog_list_invalid", None
+
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        return "changelog_list_invalid", None
+
+    if not isinstance(document, dict):
+        return "changelog_list_invalid", None
+
+    return None, document
+
+
+def select_current_record_id(document):
+    """The one record the provider currently presents. Returns (reason, id).
+
+    Two independent criteria have to agree. The newest `publishedAt` decides
+    on content; position zero decides on the order the provider chose. When
+    they disagree — or when two records tie for newest — the current brief
+    is not identifiable, and this returns a reason instead of a guess. A
+    wrong guess here would not be a wrong field: it would be a program's
+    whole scope taken from the wrong revision.
+
+    History pages 2..N are never fetched. The newest record is on page 1 by
+    the provider's own ordering, and reading the rest would cost requests
+    without changing the answer.
+    """
+
+    changelogs = document.get("changelogs")
+    if not isinstance(changelogs, list) or not changelogs:
+        return "changelog_list_invalid", None
+
+    meta = document.get("paginationMeta")
+    if not isinstance(meta, dict) or meta.get("currentPage") != 1:
+        return "changelog_list_invalid", None
+
+    candidates = []
+    for record in changelogs:
+        if not isinstance(record, dict):
+            return "changelog_list_invalid", None
+        record_id = record.get("id")
+        if not isinstance(record_id, str) or not UUID_RE.fullmatch(record_id):
+            return "changelog_list_invalid", None
+        published_at = _parse_published_at(record.get("publishedAt"))
+        if published_at is None:
+            return "changelog_list_invalid", None
+        candidates.append((published_at, record_id))
+
+    newest = max(moment for moment, _ in candidates)
+    winners = [record_id for moment, record_id in candidates if moment == newest]
+    if len(winners) != 1:
+        return "current_record_ambiguous", None
+
+    if winners[0] != candidates[0][1]:
+        return "current_record_ambiguous", None
+
+    return None, winners[0]
 
 
 def validate_body(body_path):
@@ -717,6 +899,7 @@ def collect_entry(
         spool = Path(raw_spool)
         spool.chmod(DIR_MODE)
         jar_path = spool / "cookies.txt"
+        list_path = spool / "changelog-list.json"
         body_path = spool / "brief.json"
         observation_path = spool / "observation.json"
 
@@ -732,11 +915,38 @@ def collect_entry(
             return _failed(entry, reason_code="auth_profile_unavailable")
 
         try:
+            # Discovery first. The configured `uuid` is deprecated and is not
+            # consulted: if discovery fails there is no fallback to it, because
+            # falling back would quietly fetch a stale revision at exactly the
+            # moment the current one became unreachable.
+            reason, http_code, byte_count = fetch_changelog_list(
+                entry, jar_path=jar_path, body_path=list_path, spool=spool
+            )
+            if reason is not None:
+                return _failed(
+                    entry,
+                    reason_code=reason,
+                    http_code=http_code,
+                    byte_count=byte_count,
+                )
+
+            reason, listing = read_changelog_list(list_path)
+            if reason is None:
+                reason, record_id = select_current_record_id(listing)
+            if reason is not None:
+                # No scope request is made: without an identified record there
+                # is nothing safe to ask for.
+                return _failed(entry, reason_code=reason, http_code=http_code)
+
             reason, http_code, byte_count = fetch_brief(
-                entry, jar_path=jar_path, body_path=body_path, spool=spool
+                entry,
+                record_id=record_id,
+                jar_path=jar_path,
+                body_path=body_path,
+                spool=spool,
             )
         finally:
-            # The jar exists for exactly one request.
+            # The jar exists for exactly the requests above.
             jar_path.unlink(missing_ok=True)
 
         if reason is not None:
