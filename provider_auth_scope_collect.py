@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+"""Collect authenticated Bugcrowd engagement briefs for watched programs.
+
+One watched program is one Observation Store lineage. That is the whole
+design: a program whose brief fails to fetch, whose UUID has rotated, or
+which the operator quietly drops from the watch config, cannot move any
+other program's accepted state, because it never shared one.
+
+What this module refuses to do is as important as what it does.
+
+It never decides that a source is HELD. Acceptance decides that, from a
+receipt. A failure here produces *no receipt at all*, and the report says
+exactly that: the source failed, nothing was written, the accepted state
+of that program is untouched. Calling it SOURCE_HELD would be reporting
+a decision that was never made.
+
+It never treats an unexpected response as data. A redirect to a login
+page, a 401, a 403, a 404 and an HTML body are all the same thing here:
+this program produced no observation this run. An expired session must
+never be able to empty a program's scope.
+
+It never logs session material. The profile is read, converted into a
+private cookie jar inside a 0700 spool, and the jar is unlinked before
+the process exits. No cookie name, value, header or storage-state
+content reaches stdout, stderr or the returned report.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parent
+SHADOW_MODULE_PATH = REPOSITORY_ROOT / "provider_shadow.py"
+STORE_HELPER_PATH = REPOSITORY_ROOT / "provider_shadow_store_observation.py"
+
+NORMALIZER_RELATIVE = Path("program-intelligence/bin/bb-provider-normalize-auth-scope")
+
+COLLECT_SCHEMA_VERSION = 1
+WATCH_SCHEMA_VERSION = 1
+
+PROVIDER = "bugcrowd"
+PARTITION = "bugcrowd-auth-scope"
+SCHEMA_VARIANT = "bugcrowd-engagement-brief-v1"
+OBJECT_KIND = "normalized_source_snapshot_v1"
+
+BUGCROWD_HOST = "bugcrowd.com"
+BRIEF_URL_TEMPLATE = (
+    "https://bugcrowd.com/engagements/{slug}/changelog/{uuid}.json"
+)
+
+PYTHON = Path("/usr/bin/python3")
+
+# A brief is a small document. A response far past this is not a brief.
+MAX_BODY_BYTES = 8 * 1024 * 1024
+MAX_NORMALIZER_STDOUT_BYTES = 32 * 1024 * 1024
+MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
+MAX_HELPER_STDOUT_BYTES = 64 * 1024
+MAX_CURL_STDOUT_BYTES = 32
+MAX_CURL_STDERR_BYTES = 64 * 1024
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_PROFILE_BYTES = 4 * 1024 * 1024
+MAX_WATCH_ENTRIES = 64
+
+CONNECT_TIMEOUT_SECONDS = 10
+TOTAL_TIMEOUT_SECONDS = 30
+NORMALIZER_TIMEOUT_SECONDS = 120
+HELPER_TIMEOUT_SECONDS = 120
+
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+STATUS_OBSERVED = "OBSERVED"
+STATUS_SOURCE_FAILED = "SOURCE_FAILED"
+
+RECEIPT_NONE = "NONE"
+ACCEPTED_STATE_UNCHANGED = "UNCHANGED"
+ACCEPTED_STATE_NOT_EVALUATED = "NOT_EVALUATED_BY_COLLECTOR"
+
+# Closed set. A reason that is not here is a bug, not a new string.
+REASON_CODES = frozenset(
+    {
+        "auth_profile_unavailable",
+        "auth_required",
+        "body_too_large",
+        # Something inside this collector failed in a way it does not model.
+        # It is deliberately not "transport_error": calling a bug in our own
+        # code a network problem would send the reader to the wrong place.
+        "collector_internal_error",
+        "empty_body",
+        "forbidden",
+        "html_body",
+        "http_non_2xx",
+        "invalid_json",
+        "invalid_utf8",
+        "normalizer_execution_failed",
+        "normalizer_output_invalid",
+        "normalizer_rejected",
+        "not_found",
+        "persistence_failed",
+        "redirect_not_followed",
+        "transport_error",
+        "transport_output_too_large",
+        "transport_timeout",
+    }
+)
+
+HTML_PREFIXES = ("<!doctype html", "<html", "<head", "<body")
+
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TOOLKIT_HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
+
+WATCH_ENTRY_FIELDS = frozenset({"account_alias", "enabled", "slug", "uuid"})
+
+
+class CollectError(ValueError):
+    """A bounded, operator-safe collector contract failure."""
+
+
+class SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, _message):
+        raise CollectError("collector arguments are invalid")
+
+
+def _load_repository_module(path, private_name):
+    """Import a sibling repository module without following a symlink."""
+
+    import importlib.util
+
+    status = path.lstat()
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise CollectError("repository module is not regular")
+    if path.resolve().parent != REPOSITORY_ROOT:
+        raise CollectError("repository module escaped repository")
+    spec = importlib.util.spec_from_file_location(private_name, path)
+    if spec is None or spec.loader is None:
+        raise CollectError("repository module cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    # Registered before execution: the module defines frozen dataclasses, and
+    # dataclasses resolves annotations through sys.modules while the class
+    # body runs.
+    sys.modules[private_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(private_name, None)
+        raise
+    return module
+
+
+_shadow = _load_repository_module(
+    SHADOW_MODULE_PATH, "provider_shadow_auth_collect_private"
+)
+
+
+def _utc_now():
+    """One RFC3339 UTC stamp, to milliseconds, with an explicit Z."""
+
+    moment = datetime.now(timezone.utc)
+
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def _minimal_environment(*, python: bool = False, toolkit_root=None) -> dict:
+    """A fixed environment. Nothing is inherited except what is named."""
+
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "HOME": "/nonexistent",
+    }
+    if python:
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONIOENCODING"] = "utf-8"
+    if toolkit_root is not None:
+        environment["BB_TOOLKIT_ROOT"] = str(toolkit_root)
+    return environment
+
+
+def _strict_json(text, *, label):
+    def reject_duplicates(pairs):
+        seen = {}
+        for key, value in pairs:
+            if key in seen:
+                raise CollectError(f"{label} repeats an object key")
+            seen[key] = value
+        return seen
+
+    try:
+        return json.loads(text, object_pairs_hook=reject_duplicates)
+    except (ValueError, RecursionError) as exc:
+        raise CollectError(f"{label} is not strict JSON") from exc
+
+
+def _read_private_file(path, *, maximum, label):
+    """Read an operator-private file, refusing anything shared or linked."""
+
+    try:
+        status = path.lstat()
+    except OSError as exc:
+        raise CollectError(f"{label} is unavailable") from exc
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise CollectError(f"{label} is not a regular file")
+    if status.st_uid != os.geteuid():
+        raise CollectError(f"{label} is not owned by this user")
+    if stat.S_IMODE(status.st_mode) & 0o077:
+        raise CollectError(f"{label} is group or world accessible")
+    if status.st_size > maximum:
+        raise CollectError(f"{label} is too large")
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise CollectError(f"{label} is unreadable") from exc
+
+
+def load_watch_config(path):
+    """Load and validate the operator's private watch config.
+
+    The config names programs and their brief UUIDs. It must never carry
+    session material, so any field beyond the four reviewed ones is a
+    contract failure rather than something to ignore politely.
+    """
+
+    document = _strict_json(
+        _read_private_file(
+            path, maximum=MAX_CONFIG_BYTES, label="watch config"
+        ),
+        label="watch config",
+    )
+    if not isinstance(document, dict) or set(document) != {
+        "schema_version",
+        "watch",
+    }:
+        raise CollectError("watch config root contract changed")
+    if document["schema_version"] != WATCH_SCHEMA_VERSION:
+        raise CollectError("watch config schema_version must be 1")
+
+    rows = document["watch"]
+    if not isinstance(rows, list) or len(rows) > MAX_WATCH_ENTRIES:
+        raise CollectError("watch config watch list is invalid")
+
+    entries = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != WATCH_ENTRY_FIELDS:
+            raise CollectError("watch config entry contract changed")
+        if not isinstance(row["enabled"], bool):
+            raise CollectError("watch config enabled flag must be boolean")
+        for field, pattern in (
+            ("account_alias", ALIAS_RE),
+            ("slug", SLUG_RE),
+            ("uuid", UUID_RE),
+        ):
+            value = row[field]
+            if not isinstance(value, str) or not pattern.fullmatch(value):
+                raise CollectError(f"watch config {field} is invalid")
+
+        identity = (row["account_alias"], row["slug"])
+        if identity in seen:
+            raise CollectError("watch config repeats a watched program")
+        seen.add(identity)
+        entries.append(dict(row))
+
+    return tuple(
+        sorted(entries, key=lambda item: (item["account_alias"], item["slug"]))
+    )
+
+
+def source_id_for(entry):
+    return f"bugcrowd:auth-scope:{entry['account_alias']}:{entry['slug']}"
+
+
+def brief_url_for(entry):
+    """The only URL this collector will ever build.
+
+    The scheme, host and every fixed path segment are literals in the
+    template. The two substituted values are re-matched against their
+    strict patterns here, not only at config load, so no watch entry can
+    introduce a path segment and redirect the collector somewhere else.
+    """
+
+    slug = entry["slug"]
+    uuid = entry["uuid"]
+    if not SLUG_RE.fullmatch(slug):
+        raise CollectError("watched program slug is invalid")
+    if not UUID_RE.fullmatch(uuid):
+        raise CollectError("watched program uuid is invalid")
+    return BRIEF_URL_TEMPLATE.format(slug=slug, uuid=uuid)
+
+
+def auth_profile_path(account_alias, *, auth_root):
+    if not ALIAS_RE.fullmatch(account_alias):
+        raise CollectError("account alias is invalid")
+    return Path(auth_root) / f"{account_alias}.json"
+
+
+def cookie_jar_from_profile(profile_path, *, jar_path):
+    """Write a private Netscape cookie jar for exactly one host.
+
+    Only bugcrowd.com cookies are copied. A profile captured for one site
+    must not leak into a request to another, and a session file is not an
+    invitation to send everything it holds.
+
+    Nothing about the jar's contents is returned, logged or raised.
+
+    Session material exists in process memory only for the duration of this
+    function; Python does not guarantee memory zeroization, and this code
+    does not pretend otherwise.
+    """
+
+    text = _read_private_file(
+        profile_path, maximum=MAX_PROFILE_BYTES, label="auth profile"
+    )
+    # RecursionError as well as ValueError: a deeply nested document is a
+    # parse failure like any other, and letting it escape would abort the
+    # whole run instead of failing this one program.
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise CollectError("auth profile is not strict JSON") from exc
+
+    if not isinstance(document, dict) or not isinstance(
+        document.get("cookies"), list
+    ):
+        raise CollectError("auth profile contract changed")
+
+    lines = ["# Netscape HTTP Cookie File", ""]
+    kept = 0
+    for cookie in document["cookies"]:
+        if not isinstance(cookie, dict):
+            continue
+        domain = cookie.get("domain")
+        name = cookie.get("name")
+        value = cookie.get("value")
+        if not isinstance(domain, str) or not isinstance(name, str):
+            continue
+        if not isinstance(value, str):
+            continue
+        host = domain.lstrip(".")
+        if host != BUGCROWD_HOST and not host.endswith(f".{BUGCROWD_HOST}"):
+            continue
+        if any(character in name or character in value for character in "\t\n\r"):
+            continue
+        path_value = cookie.get("path") if isinstance(cookie.get("path"), str) else "/"
+        expires = cookie.get("expires")
+        expiry = (
+            str(int(expires))
+            if isinstance(expires, (int, float)) and expires > 0
+            else "0"
+        )
+        include_subdomains = "TRUE" if domain.startswith(".") else "FALSE"
+        secure = "TRUE" if cookie.get("secure") is True else "FALSE"
+        lines.append(
+            "\t".join(
+                (
+                    domain,
+                    include_subdomains,
+                    path_value,
+                    secure,
+                    expiry,
+                    name,
+                    value,
+                )
+            )
+        )
+        kept += 1
+
+    if not kept:
+        raise CollectError("auth profile carries no bugcrowd session")
+
+    descriptor = os.open(
+        jar_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+        FILE_MODE,
+    )
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+    return kept
+
+
+def _run(argv, *, stdout_path, stderr_path, timeout, stdout_limit, environment, spool):
+    return _shadow.run_bounded_process(
+        argv=argv,
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+        timeout_seconds=timeout,
+        stdout_limit=stdout_limit,
+        stderr_limit=MAX_NORMALIZER_STDERR_BYTES,
+        environment=environment,
+        cwd=spool,
+    )
+
+
+def fetch_brief(entry, *, jar_path, body_path, spool):
+    """One bounded GET. Returns (reason_code_or_None, http_code, byte_count)."""
+
+    url = brief_url_for(entry)
+    body_path.touch(mode=FILE_MODE, exist_ok=False)
+    body_path.chmod(FILE_MODE)
+    metadata_path = spool / "curl-status.txt"
+    stderr_path = spool / "curl-stderr.txt"
+    argv = [
+        str(_shadow.resolve_curl_path()),
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        # A redirect is never followed: a redirect to the login page is the
+        # normal shape of an expired session, and following it would turn
+        # "we lost access" into "the scope is now an HTML document".
+        "--max-redirs",
+        "0",
+        "--connect-timeout",
+        str(CONNECT_TIMEOUT_SECONDS),
+        "--max-time",
+        str(TOTAL_TIMEOUT_SECONDS),
+        "--max-filesize",
+        str(MAX_BODY_BYTES),
+        "--request",
+        "GET",
+        "--header",
+        "Accept: application/json",
+        "--cookie",
+        str(jar_path),
+        "--output",
+        str(body_path),
+        "--write-out",
+        "%{http_code}",
+        url,
+    ]
+    outcome = _shadow.run_bounded_process(
+        argv=argv,
+        stdout_path=metadata_path,
+        stderr_path=stderr_path,
+        timeout_seconds=TOTAL_TIMEOUT_SECONDS + 1,
+        stdout_limit=MAX_CURL_STDOUT_BYTES,
+        stderr_limit=MAX_CURL_STDERR_BYTES,
+        environment=_minimal_environment(),
+        cwd=spool,
+    )
+    body_path.chmod(FILE_MODE)
+    byte_count = body_path.stat().st_size
+
+    http_code = None
+    try:
+        metadata = metadata_path.read_text(encoding="ascii")
+        if re.fullmatch(r"[0-9]{3}", metadata.strip()):
+            http_code = int(metadata.strip())
+    except (OSError, UnicodeError, ValueError):
+        http_code = None
+
+    if byte_count > MAX_BODY_BYTES or outcome.returncode == 63:
+        return "body_too_large", http_code, byte_count
+    if outcome.stdout_too_large or outcome.stderr_too_large:
+        return "transport_output_too_large", http_code, byte_count
+    if outcome.timed_out or outcome.returncode == 28:
+        return "transport_timeout", http_code, byte_count
+    if outcome.spawn_failed or http_code is None:
+        return "transport_error", http_code, byte_count
+
+    if http_code == 401:
+        return "auth_required", http_code, byte_count
+    if http_code == 403:
+        return "forbidden", http_code, byte_count
+    if http_code == 404:
+        return "not_found", http_code, byte_count
+    if 300 <= http_code < 400:
+        return "redirect_not_followed", http_code, byte_count
+    if http_code != 200:
+        return "http_non_2xx", http_code, byte_count
+
+    return None, http_code, byte_count
+
+
+def validate_body(body_path):
+    """Returns (reason_code_or_None, raw_sha256_or_None)."""
+
+    try:
+        payload = body_path.read_bytes()
+    except OSError:
+        return "transport_error", None
+
+    if not payload:
+        return "empty_body", None
+
+    digest = hashlib.sha256(payload).hexdigest()
+
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return "invalid_utf8", digest
+
+    stripped = text.lstrip()
+    if stripped.lower().startswith(HTML_PREFIXES):
+        # The login page, almost always. Never an observation.
+        return "html_body", digest
+
+    # This is the one place the parent parses provider input, and it is a
+    # deliberate exception to the rule the rest of the pipeline follows: it
+    # buys a precise reason code before a subprocess is spawned, on a body
+    # already bounded to MAX_BODY_BYTES. RecursionError is caught alongside
+    # ValueError because a deeply nested body is a parse failure, not a
+    # reason to abandon every other watched program.
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        return "invalid_json", digest
+
+    if not isinstance(document, dict):
+        return "invalid_json", digest
+
+    return None, digest
+
+
+def normalize_brief(entry, *, body_path, output_path, fetched_at, spool, toolkit_root):
+    """Run the offline normalizer as a bounded subprocess."""
+
+    normalizer = toolkit_root / NORMALIZER_RELATIVE
+    if not normalizer.is_file():
+        return "normalizer_execution_failed"
+
+    argv = [
+        str(PYTHON),
+        str(normalizer),
+        "--source-id",
+        source_id_for(entry),
+        "--slug",
+        entry["slug"],
+        "--fetched-at",
+        fetched_at,
+        "--schema-variant",
+        SCHEMA_VARIANT,
+        str(body_path),
+    ]
+    outcome = _run(
+        argv,
+        stdout_path=output_path,
+        stderr_path=spool / "normalizer-stderr.txt",
+        timeout=NORMALIZER_TIMEOUT_SECONDS,
+        stdout_limit=MAX_NORMALIZER_STDOUT_BYTES,
+        environment=_minimal_environment(python=True),
+        spool=spool,
+    )
+    if outcome.timed_out or outcome.spawn_failed:
+        return "normalizer_execution_failed"
+    if outcome.stdout_too_large:
+        return "normalizer_output_invalid"
+    if outcome.returncode == 3:
+        # The closed provider reject protocol: drift or a controlled reject.
+        return "normalizer_rejected"
+    if outcome.returncode != 0:
+        return "normalizer_execution_failed"
+
+    try:
+        output_path.chmod(FILE_MODE)
+        document = _strict_json(
+            output_path.read_text(encoding="utf-8"),
+            label="normalizer output",
+        )
+    except (OSError, UnicodeError, CollectError):
+        return "normalizer_output_invalid"
+
+    if (
+        not isinstance(document, dict)
+        or document.get("provider") != PROVIDER
+        or document.get("partition") != PARTITION
+        or document.get("source_id") != source_id_for(entry)
+        or document.get("schema_variant") != SCHEMA_VARIANT
+    ):
+        return "normalizer_output_invalid"
+
+    return None
+
+
+def persist_observation(
+    entry,
+    *,
+    observation_path,
+    store_root,
+    run_id,
+    toolkit_head,
+    raw_byte_count,
+    spool,
+    toolkit_root,
+):
+    """Hand the validated snapshot to the existing store helper.
+
+    The store verifies that its toolkit checkout sits on the pinned commit
+    with a clean worktree, and it means it. One checkout serves both the
+    normalizer and the store, so a receipt's toolkit_head always describes
+    the code that produced the document it belongs to.
+    """
+
+    argv = [
+        str(PYTHON),
+        str(STORE_HELPER_PATH),
+        "put",
+        "--store-root",
+        str(store_root),
+        "--run-id",
+        run_id,
+        "--toolkit-head",
+        toolkit_head,
+        "--raw-byte-count",
+        str(raw_byte_count),
+        "--expected-object-kind",
+        OBJECT_KIND,
+        "--expected-provider",
+        PROVIDER,
+        "--expected-source-id",
+        source_id_for(entry),
+        "--expected-partition",
+        PARTITION,
+        str(observation_path),
+    ]
+    stdout_path = spool / "store-put.json"
+    outcome = _run(
+        argv,
+        stdout_path=stdout_path,
+        stderr_path=spool / "store-put-stderr.txt",
+        timeout=HELPER_TIMEOUT_SECONDS,
+        stdout_limit=MAX_HELPER_STDOUT_BYTES,
+        environment=_minimal_environment(python=True, toolkit_root=toolkit_root),
+        spool=spool,
+    )
+    if outcome.returncode != 0 or outcome.timed_out or outcome.spawn_failed:
+        return "persistence_failed", None
+
+    try:
+        acknowledgement = _strict_json(
+            stdout_path.read_text(encoding="utf-8"),
+            label="store acknowledgement",
+        )
+    except (OSError, UnicodeError, CollectError):
+        return "persistence_failed", None
+
+    receipt_id = acknowledgement.get("receipt_id")
+    if not isinstance(receipt_id, str) or not SHA256_RE.fullmatch(receipt_id):
+        return "persistence_failed", None
+
+    return None, receipt_id
+
+
+def prepare_store(store_root, *, spool, toolkit_root):
+    argv = [
+        str(PYTHON),
+        str(STORE_HELPER_PATH),
+        "prepare",
+        "--store-root",
+        str(store_root),
+    ]
+    outcome = _run(
+        argv,
+        stdout_path=spool / "store-prepare.json",
+        stderr_path=spool / "store-prepare-stderr.txt",
+        timeout=HELPER_TIMEOUT_SECONDS,
+        stdout_limit=MAX_HELPER_STDOUT_BYTES,
+        environment=_minimal_environment(python=True, toolkit_root=toolkit_root),
+        spool=spool,
+    )
+    if outcome.returncode != 0:
+        raise CollectError("shadow observation store could not be prepared")
+
+
+def _failed(entry, *, reason_code, http_code=None, byte_count=0, raw_sha256=None):
+    if reason_code not in REASON_CODES:
+        raise CollectError("collector produced an unreviewed reason code")
+    return {
+        # No receipt was written, so acceptance never ran and never decided
+        # anything. This is a source failure, not a HOLD.
+        "accepted_state": ACCEPTED_STATE_UNCHANGED,
+        "account_alias": entry["account_alias"],
+        "byte_count": byte_count,
+        "http_code": http_code,
+        "raw_sha256": raw_sha256,
+        "reason_code": reason_code,
+        "receipt": RECEIPT_NONE,
+        "receipt_id": None,
+        "slug": entry["slug"],
+        "source_id": source_id_for(entry),
+        "status": STATUS_SOURCE_FAILED,
+    }
+
+
+def collect_entry(
+    entry,
+    *,
+    store_root,
+    run_id,
+    toolkit_head,
+    toolkit_root,
+    auth_root,
+    fetched_at,
+    spool_root,
+):
+    """Collect exactly one watched program. Never raises for its failures."""
+
+    with tempfile.TemporaryDirectory(dir=spool_root) as raw_spool:
+        spool = Path(raw_spool)
+        spool.chmod(DIR_MODE)
+        jar_path = spool / "cookies.txt"
+        body_path = spool / "brief.json"
+        observation_path = spool / "observation.json"
+
+        try:
+            cookie_jar_from_profile(
+                auth_profile_path(
+                    entry["account_alias"], auth_root=auth_root
+                ),
+                jar_path=jar_path,
+            )
+        except CollectError:
+            # Nothing about the profile's contents may reach the report.
+            return _failed(entry, reason_code="auth_profile_unavailable")
+
+        try:
+            reason, http_code, byte_count = fetch_brief(
+                entry, jar_path=jar_path, body_path=body_path, spool=spool
+            )
+        finally:
+            # The jar exists for exactly one request.
+            jar_path.unlink(missing_ok=True)
+
+        if reason is not None:
+            return _failed(
+                entry,
+                reason_code=reason,
+                http_code=http_code,
+                byte_count=byte_count,
+            )
+
+        reason, raw_sha256 = validate_body(body_path)
+        if reason is not None:
+            return _failed(
+                entry,
+                reason_code=reason,
+                http_code=http_code,
+                byte_count=byte_count,
+                raw_sha256=raw_sha256,
+            )
+
+        reason = normalize_brief(
+            entry,
+            body_path=body_path,
+            output_path=observation_path,
+            fetched_at=fetched_at,
+            spool=spool,
+            toolkit_root=toolkit_root,
+        )
+        if reason is not None:
+            return _failed(
+                entry,
+                reason_code=reason,
+                http_code=http_code,
+                byte_count=byte_count,
+                raw_sha256=raw_sha256,
+            )
+
+        reason, receipt_id = persist_observation(
+            entry,
+            observation_path=observation_path,
+            store_root=store_root,
+            run_id=run_id,
+            toolkit_head=toolkit_head,
+            raw_byte_count=byte_count,
+            spool=spool,
+            toolkit_root=toolkit_root,
+        )
+        if reason is not None:
+            return _failed(
+                entry,
+                reason_code=reason,
+                http_code=http_code,
+                byte_count=byte_count,
+                raw_sha256=raw_sha256,
+            )
+
+    return {
+        # Acceptance has not run yet; this collector does not speak for it.
+        "accepted_state": ACCEPTED_STATE_NOT_EVALUATED,
+        "account_alias": entry["account_alias"],
+        "byte_count": byte_count,
+        "http_code": http_code,
+        "raw_sha256": raw_sha256,
+        "reason_code": None,
+        "receipt": "WRITTEN",
+        "receipt_id": receipt_id,
+        "slug": entry["slug"],
+        "source_id": source_id_for(entry),
+        "status": STATUS_OBSERVED,
+    }
+
+
+def collect(
+    *,
+    config_path,
+    store_root,
+    run_id,
+    toolkit_head,
+    toolkit_root=None,
+    auth_root=None,
+    fetched_at=None,
+    clock=None,
+):
+    """Collect every enabled watched program and report each one exactly."""
+
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+        raise CollectError("run id is invalid")
+    if not isinstance(toolkit_head, str) or not TOOLKIT_HEAD_RE.fullmatch(
+        toolkit_head
+    ):
+        raise CollectError("toolkit head is invalid")
+
+    entries = load_watch_config(Path(config_path))
+    resolved_toolkit = (
+        Path(toolkit_root)
+        if toolkit_root is not None
+        else _shadow.resolve_toolkit_root()
+    )
+    resolved_auth = (
+        Path(auth_root)
+        if auth_root is not None
+        else resolved_toolkit / "auth-harness" / ".auth"
+    )
+    stamp = fetched_at if fetched_at is not None else _utc_now()
+
+    store_root = Path(store_root)
+    store_root.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+
+    results = []
+    with tempfile.TemporaryDirectory() as raw_root:
+        spool_root = Path(raw_root)
+        spool_root.chmod(DIR_MODE)
+        prepare_store(store_root, spool=spool_root, toolkit_root=resolved_toolkit)
+
+        for entry in entries:
+            if not entry["enabled"]:
+                continue
+            try:
+                results.append(
+                    collect_entry(
+                        entry,
+                        store_root=store_root,
+                        run_id=run_id,
+                        toolkit_head=toolkit_head,
+                        toolkit_root=resolved_toolkit,
+                        auth_root=resolved_auth,
+                        fetched_at=stamp,
+                        spool_root=spool_root,
+                    )
+                )
+            except CollectError:
+                results.append(_failed(entry, reason_code="transport_error"))
+            except Exception:
+                # One watched program can never stop the rest of the run, and
+                # that has to hold for failures this collector does not model
+                # as well as the ones it does. Nothing about the exception —
+                # message, type, traceback, or any payload value it may
+                # carry — reaches the report; the fixed reason code is the
+                # whole story an operator gets, and it is enough to know that
+                # nothing was written and no accepted state moved.
+                #
+                # Exception, never BaseException: KeyboardInterrupt and
+                # SystemExit must still stop the run.
+                results.append(
+                    _failed(entry, reason_code="collector_internal_error")
+                )
+
+    observed = sum(1 for row in results if row["status"] == STATUS_OBSERVED)
+    return {
+        "collect_schema_version": COLLECT_SCHEMA_VERSION,
+        "entries": results,
+        "failed_source_count": len(results) - observed,
+        "fetched_at": stamp,
+        "observed_source_count": observed,
+        "run_id": run_id,
+        "store_root": str(store_root),
+        "watched_enabled_count": len(results),
+    }
+
+
+def build_parser():
+    parser = SafeArgumentParser(add_help=False)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--store-root", required=True, type=Path)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--toolkit-head", required=True)
+    parser.add_argument("--toolkit-root", default=None, type=Path)
+    parser.add_argument("--auth-root", default=None, type=Path)
+    parser.add_argument("--fetched-at", default=None)
+    return parser
+
+
+def main(argv=None):
+    try:
+        args = build_parser().parse_args(argv)
+        report = collect(
+            config_path=args.config,
+            store_root=args.store_root,
+            run_id=args.run_id,
+            toolkit_head=args.toolkit_head,
+            toolkit_root=args.toolkit_root,
+            auth_root=args.auth_root,
+            fetched_at=args.fetched_at,
+        )
+    except CollectError as exc:
+        sys.stderr.write(f"BLOCKED: {exc}\n")
+        return 2
+
+    sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    return 0 if report["failed_source_count"] == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
