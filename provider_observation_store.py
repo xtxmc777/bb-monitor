@@ -32,7 +32,7 @@ RECEIPT_SCHEMA_VERSION = 1
 STORE_NAMESPACE = f"v{STORE_SCHEMA_VERSION}"
 
 TOOLKIT_BRANCH = "main"
-TOOLKIT_HEAD = "57df06204d528da849944b5039a96c34480c0c04"
+TOOLKIT_HEAD = "084c9661c0fb298cccf469947353f2acaa1b9b6e"
 
 # The monitor root is never configurable: it is wherever this file actually
 # lives, so the "store must be outside the repository" check follows the
