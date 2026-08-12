@@ -33,7 +33,7 @@ REGISTRY_PATH = REPOSITORY_ROOT / "provider_shadow_sources.json"
 
 STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
 TOOLKIT_ROOT_ENV = "BB_TOOLKIT_ROOT"
-TOOLKIT_HEAD = "d9723384dd4d8344cc886b72e0713debf0c3bed1"
+TOOLKIT_HEAD = "17596611a298397eb26e01b14a6fe0264cc29492"
 SNAPSHOT_NORMALIZER_RELATIVE = Path(
     "program-intelligence/bin/bb-provider-normalize"
 )

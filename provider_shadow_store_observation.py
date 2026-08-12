@@ -15,7 +15,7 @@ import sys
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
-TOOLKIT_HEAD = "d9723384dd4d8344cc886b72e0713debf0c3bed1"
+TOOLKIT_HEAD = "17596611a298397eb26e01b14a6fe0264cc29492"
 
 ACK_SCHEMA_VERSION = 1
 MAX_INPUT_BYTES = 256 * 1024 * 1024
