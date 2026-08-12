@@ -86,8 +86,58 @@ REASON_CODES = frozenset(
         "batch_aborted",
         "rotation_state_unavailable",
         "rotation_state_write_failed",
+        # The session was already dead before this cycle sent a program
+        # anywhere, or it died while the batch was running. Either way no
+        # attempt is recorded: a program that failed because we were logged
+        # out has not been visited, and marking it visited would spend the
+        # sweep on nothing.
+        "auth_preflight_failed",
+        "batch_auth_failed",
     }
 )
+
+PREFLIGHT_PASS = "PASS"
+PREFLIGHT_FAILED = "FAILED"
+
+# One sick program must not be able to halt every cycle, and asking the whole
+# catalog would turn an authentication check into a crawl. Three is enough to
+# survive a few broken engagements and still bound the cost.
+MAX_AUTH_ORACLE_CANDIDATES = 3
+
+# Collector verdicts that look like an authentication problem but came from
+# a *per-program* request, so they cannot settle the state of the session on
+# their own. Each demands opposite responses depending on which it is:
+# treating them as always-fatal would deadlock the sweep, because
+# deterministic selection puts the same program at the head of every batch
+# forever; treating them as never-fatal lets an expired session retire
+# identities it never visited. So they are neither. One confirming probe
+# against the fixed catalog endpoint decides, and only when one appears.
+#
+# 401 is here because one engagement answering "unauthenticated" is not
+# proof the account is; 3xx is here because the collector reports a generic
+# redirect and never inspects Location, so "redirect" is not evidence the
+# destination was the login page. The probe answers that question directly
+# instead of the runner guessing from a header it does not read.
+AMBIGUOUS_AUTH_REASONS = frozenset(
+    {
+        "auth_required",
+        "forbidden",
+        "redirect_not_followed",
+    }
+)
+
+# The one verdict that needs no second opinion: it is about our own profile,
+# not about any program, and the confirming probe would need the very file
+# that could not be read.
+GLOBAL_AUTH_REASONS = frozenset({"auth_profile_unavailable"})
+
+
+class _BatchAuthFailure(Exception):
+    """The session is gone. Carries the bounded verdict and nothing else."""
+
+    def __init__(self, auth_reason_code):
+        super().__init__(auth_reason_code)
+        self.auth_reason_code = auth_reason_code
 
 
 class CycleError(ValueError):
@@ -364,6 +414,44 @@ def _catalog_request_count(report, complete):
     return page if isinstance(page, int) else 0
 
 
+def _trusted_auth(view, *, account_alias, auth_root):
+    """Is this account still logged in? Returns AUTH_OK or a bounded reason.
+
+    Asks engagements from the catalog we already hold, in canonical slug
+    order, until one gives an explicit answer. Several candidates because a
+    single program can go private, vanish, or serve a broken changelog
+    without any of that meaning the session died — deciding from one
+    engagement would let one sick program halt every cycle forever.
+
+    An explicit `false` stops immediately: that is the provider telling us,
+    from behind our own cookies, that nobody is logged in. No later
+    candidate can soften it.
+
+    No candidate is ever recorded. These requests exist to answer one
+    question and touch no rotation state, no attempt count and no store.
+    """
+
+    programs = view["programs"]
+    if not programs:
+        # Nothing to ask, so nothing is proved. A catalog with no programs
+        # is not evidence of a working session, and inventing a fallback
+        # slug would be inventing evidence.
+        return "auth_oracle_unavailable"
+
+    for canonical in sorted(programs)[:MAX_AUTH_ORACLE_CANDIDATES]:
+        verdict = _collector.probe_entry_auth(
+            {"account_alias": account_alias, "slug": programs[canonical]},
+            auth_root=auth_root,
+        )
+        if verdict == _collector.AUTH_OK:
+            return _collector.AUTH_OK
+        if verdict == _collector.AUTH_REQUIRED:
+            return "auth_required"
+        # Unavailable: this engagement could not answer. Ask another.
+
+    return "auth_oracle_unavailable"
+
+
 def _outcome_counts(outcomes):
     """Structured verdicts the collector actually returned.
 
@@ -384,7 +472,7 @@ def _outcome_counts(outcomes):
 
 
 def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
-                   toolkit_root, auth_root, fetched_at, run_id):
+                   toolkit_root, auth_root, fetched_at, run_id, confirm_auth):
     """Attempt each selected program, appending one structured outcome each.
 
     `outcomes` and `progress` belong to the caller and are written as the
@@ -429,6 +517,27 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                 # Only the collector's own two verdicts may become an
                 # attempt. An unrecognised status is not silently a failure.
                 raise CycleError("collector returned an unreviewed status")
+            reason_code = result.get("reason_code")
+            if status == _rotation.OUTCOME_SOURCE_FAILED:
+                if reason_code in GLOBAL_AUTH_REASONS:
+                    # Nothing to confirm: the probe would need the same
+                    # profile that could not be read.
+                    raise _BatchAuthFailure(reason_code)
+                if reason_code in AMBIGUOUS_AUTH_REASONS:
+                    # One probe settles whether the session or the program
+                    # is the problem. It runs only for these verdicts, never
+                    # after an ordinary failure.
+                    progress["confirmations"] += 1
+                    verdict = confirm_auth()
+                    if verdict != _collector.AUTH_OK:
+                        # Either the session is gone, or we cannot establish
+                        # that it is not. Both are fail-closed: stamping an
+                        # identity while authentication is in doubt is the
+                        # one outcome that cannot be undone by rerunning.
+                        raise _BatchAuthFailure(verdict)
+                    # Authentication demonstrably still works, so this
+                    # failure belongs to the program. It stays an ordinary
+                    # per-program outcome and the batch carries on.
             outcomes.append(
                 {
                     "canonical_slug": record["canonical_slug"],
@@ -549,16 +658,6 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
                 catalog_reason_code=report["reason_code"],
                 attempted_count=0,
             )
-        try:
-            _catalog.write_private_snapshot(document, paths["catalog"])
-        except _catalog.CatalogError:
-            return _failure(
-                "catalog_unavailable",
-                account_alias=account_alias,
-                catalog_action=CATALOG_FETCHED,
-                catalog_request_count=catalog_requests,
-                attempted_count=0,
-            )
         catalog_action = CATALOG_FETCHED
         catalog_counts = {
             "native_program_count": report["native_program_count"],
@@ -568,7 +667,6 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
 
     try:
         view = _rotation.catalog_view(document)
-        base = _rotation.begin_sweep(state, view)
     except _rotation.RotationError:
         return _failure(
             "frozen_catalog_unavailable" if reuse else "catalog_unavailable",
@@ -576,6 +674,57 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
             catalog_action=catalog_action,
             catalog_request_count=catalog_requests,
             attempted_count=0,
+        )
+
+    # Authentication is proved here, before anything this cycle fetched can
+    # become durable. A complete catalog is not proof of a session: the
+    # listing serves the same usable JSON to a request carrying none, so a
+    # fetched-but-unauthenticated document would be a *public* inventory,
+    # and persisting it would quietly replace the account-visible catalog
+    # and retire every program only a logged-in account can see.
+    verdict = _trusted_auth(view, account_alias=account_alias,
+                            auth_root=auth_root)
+    if verdict != _collector.AUTH_OK:
+        return _failure(
+            "auth_preflight_failed",
+            account_alias=account_alias,
+            attempted_count=0,
+            auth_preflight=PREFLIGHT_FAILED,
+            auth_reason_code=verdict,
+            batch_requested=batch_size,
+            catalog_action=catalog_action,
+            catalog_request_count=catalog_requests,
+            observed_count=0,
+            source_failed_count=0,
+        )
+    preflight = PREFLIGHT_PASS
+    auth_reason = None
+
+    if not reuse:
+        # Only now, with the session proved, may this document replace the
+        # artifact a previous sweep was bound to.
+        try:
+            _catalog.write_private_snapshot(document, paths["catalog"])
+        except _catalog.CatalogError:
+            return _failure(
+                "catalog_unavailable",
+                account_alias=account_alias,
+                attempted_count=0,
+                auth_preflight=preflight,
+                catalog_action=CATALOG_FETCHED,
+                catalog_request_count=catalog_requests,
+            )
+
+    try:
+        base = _rotation.begin_sweep(state, view)
+    except _rotation.RotationError:
+        return _failure(
+            "frozen_catalog_unavailable" if reuse else "catalog_unavailable",
+            account_alias=account_alias,
+            attempted_count=0,
+            auth_preflight=preflight,
+            catalog_action=catalog_action,
+            catalog_request_count=catalog_requests,
         )
 
     pending_before = _rotation.summary(base)["pending_count"]
@@ -599,7 +748,7 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
     batch = _rotation.select_batch(base, view, batch_size)
 
     outcomes = []
-    progress = {"started": 0}
+    progress = {"started": 0, "confirmations": 0}
     try:
         _collect_batch(
             batch,
@@ -611,6 +760,29 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
             auth_root=auth_root,
             fetched_at=stamp,
             run_id=_run_id_for(stamp),
+            # Confirmation asks the same deterministic candidates as the
+            # preflight -- never the engagement that just failed, which is
+            # precisely the object whose meaning is in doubt.
+            confirm_auth=lambda: _trusted_auth(
+                view, account_alias=account_alias, auth_root=auth_root
+            ),
+        )
+    except _BatchAuthFailure as failure:
+        # The session died with the batch half-run. Nothing is applied — not
+        # even the programs that succeeded before it — for the same reason an
+        # unexpected exception applies nothing: repeating a fetch is cheap,
+        # and retiring a program that was never really visited is not.
+        return _failure(
+            "batch_auth_failed",
+            account_alias=account_alias,
+            attempted_count=progress["started"],
+            auth_preflight=preflight,
+            auth_reason_code=failure.auth_reason_code,
+            batch_requested=batch_size,
+            catalog_action=catalog_action,
+            catalog_request_count=catalog_requests,
+            pending_before=pending_before,
+            **_outcome_counts(outcomes),
         )
     except Exception:
         # Nothing about the exception reaches the report — but what the cycle
@@ -622,6 +794,7 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
             "batch_aborted",
             account_alias=account_alias,
             attempted_count=progress["started"],
+            auth_preflight=preflight,
             batch_requested=batch_size,
             catalog_action=catalog_action,
             catalog_request_count=catalog_requests,
@@ -641,6 +814,7 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
             "rotation_state_write_failed",
             account_alias=account_alias,
             attempted_count=progress["started"],
+            auth_preflight=preflight,
             batch_requested=batch_size,
             catalog_action=catalog_action,
             catalog_request_count=catalog_requests,
@@ -659,6 +833,9 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
         # not report which — so a name promising HTTP requests would be
         # telemetry that reads true and is not.
         "attempted_count": progress["started"],
+        # Whether this cycle had to re-prove the session, and what it found.
+        "auth_preflight": preflight,
+        "auth_reason_code": auth_reason,
         # The bound asked for, not the number selected. A sweep with fewer
         # programs left than the bound reports the same number it was given.
         "batch_requested": batch_size,

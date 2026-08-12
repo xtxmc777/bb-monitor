@@ -752,6 +752,101 @@ def validate_body(body_path):
     return None, digest
 
 
+AUTH_OK = "AUTH_OK"
+AUTH_REQUIRED = "AUTH_REQUIRED"
+# This engagement could not answer the question. It says nothing about the
+# session, so a caller must ask a different one rather than conclude.
+AUTH_CANDIDATE_UNAVAILABLE = "AUTH_CANDIDATE_UNAVAILABLE"
+
+
+def probe_entry_auth(entry, *, auth_root, spool_root=None):
+    """Ask one engagement whether we are logged in. Never raises.
+
+    The catalog listing cannot answer this: it serves the same usable JSON
+    to a request carrying no valid session, so a successful page proves the
+    endpoint is up and nothing about who is asking. A brief document does
+    answer it, in a top-level boolean the provider sets from the session
+    behind the request -- verified both ways, and both answers arrive as a
+    plain 200, so the field is the signal and the status code is not.
+
+    Read-only by construction: this discovers the current record and fetches
+    the brief exactly as a collection would, then reads one boolean and
+    throws the document away. Nothing is normalised, no receipt is written,
+    the Observation Store is never opened, and no rotation state is touched.
+
+    Returns AUTH_OK, AUTH_REQUIRED, or AUTH_CANDIDATE_UNAVAILABLE. Only an
+    explicit boolean is evidence; anything else -- an unreachable
+    engagement, an unparsable body, a missing or non-boolean field -- is
+    unavailability, because none of them distinguish a dead session from a
+    program this account simply cannot read today.
+    """
+
+    with tempfile.TemporaryDirectory(dir=spool_root) as raw_spool:
+        spool = Path(raw_spool)
+        spool.chmod(DIR_MODE)
+        jar_path = spool / "cookies.txt"
+        list_path = spool / "changelog-list.json"
+        body_path = spool / "brief.json"
+
+        try:
+            cookie_jar_from_profile(
+                auth_profile_path(entry["account_alias"], auth_root=auth_root),
+                jar_path=jar_path,
+            )
+        except Exception:
+            # Nothing about the profile's contents may reach the caller, and
+            # an unreadable profile is not this engagement's fault.
+            return AUTH_CANDIDATE_UNAVAILABLE
+
+        try:
+            reason, _http, _bytes = fetch_changelog_list(
+                entry, jar_path=jar_path, body_path=list_path, spool=spool
+            )
+            if reason is not None:
+                return AUTH_CANDIDATE_UNAVAILABLE
+
+            reason, document = read_changelog_list(list_path)
+            if reason is not None:
+                return AUTH_CANDIDATE_UNAVAILABLE
+
+            reason, record_id = select_current_record_id(document)
+            if reason is not None:
+                return AUTH_CANDIDATE_UNAVAILABLE
+
+            reason, _http, _bytes = fetch_brief(
+                entry,
+                record_id=record_id,
+                jar_path=jar_path,
+                body_path=body_path,
+                spool=spool,
+            )
+            if reason is not None:
+                return AUTH_CANDIDATE_UNAVAILABLE
+
+            reason, _digest = validate_body(body_path)
+            if reason is not None:
+                return AUTH_CANDIDATE_UNAVAILABLE
+
+            try:
+                brief = json.loads(body_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError, RecursionError):
+                return AUTH_CANDIDATE_UNAVAILABLE
+
+            flag = brief.get("isLoggedIn")
+            if flag is True:
+                return AUTH_OK
+            if flag is False:
+                return AUTH_REQUIRED
+            # Missing, or some other type. The provider changed its envelope
+            # and this module will not guess what the change meant.
+            return AUTH_CANDIDATE_UNAVAILABLE
+        except Exception:
+            # Fail closed: an unmodelled failure is never proof of a session.
+            return AUTH_CANDIDATE_UNAVAILABLE
+        finally:
+            jar_path.unlink(missing_ok=True)
+
+
 def normalize_brief(entry, *, body_path, output_path, fetched_at, spool, toolkit_root):
     """Run the offline normalizer as a bounded subprocess."""
 

@@ -39,6 +39,7 @@ RUN_ID = "2026-08-11T12-00-00Z"
 FETCHED_AT = "2026-08-11T12:00:00Z"
 
 # The record the changelog list points at. Everything real flows from here.
+_ABSENT = object()
 CURRENT_UUID = "11111111-1111-4111-8111-111111111111"
 OLDER_UUID = "22222222-2222-4222-8222-222222222222"
 # What a v1 watch entry still carries. It is deprecated, and no request this
@@ -842,6 +843,100 @@ class SecretHygieneTests(CollectorTestCase):
         self.assertEqual(
             self.only(report)["reason_code"], "auth_profile_unavailable"
         )
+
+
+class EntryAuthOracleTests(CollectorTestCase):
+    """The one signal that distinguishes a live session from a dead one."""
+
+    def probe(self, spec, *, slug="oracle-target", auth_root=None):
+        self.scenarios[slug] = spec
+        os.environ["BB_CURL_PATH"] = str(
+            write_curl_stub(self.root, self.scenarios)
+        )
+        return collector.probe_entry_auth(
+            {"account_alias": "pilot", "slug": slug},
+            auth_root=auth_root or self.auth_root,
+            spool_root=self.root,
+        )
+
+    def brief_with(self, value):
+        """A well-formed brief whose envelope carries `value`."""
+
+        document = dict(BRIEF)
+        if value is not _ABSENT:
+            document["isLoggedIn"] = value
+        else:
+            document.pop("isLoggedIn", None)
+        return {
+            "list": {
+                "status": 200,
+                "doc": listing([(CURRENT_UUID, "2026-06-26T16:31:32.866Z")]),
+            },
+            "brief": {"status": 200, "doc": document},
+        }
+
+    def test_an_explicit_true_is_the_only_proof_of_a_session(self):
+        self.assertEqual(self.probe(self.brief_with(True)), collector.AUTH_OK)
+
+    def test_an_explicit_false_says_nobody_is_logged_in(self):
+        self.assertEqual(
+            self.probe(self.brief_with(False)), collector.AUTH_REQUIRED
+        )
+
+    def test_a_missing_or_non_boolean_field_proves_nothing(self):
+        for value in (_ABSENT, "true", 1, None, {}):
+            with self.subTest(value=repr(value)):
+                self.assertEqual(
+                    self.probe(self.brief_with(value)),
+                    collector.AUTH_CANDIDATE_UNAVAILABLE,
+                )
+
+    def test_an_unreachable_engagement_is_unavailable_not_unauthenticated(self):
+        """One broken program must never be read as a dead session."""
+
+        for spec in (failing_list(500), failing_list(404),
+                     failing_brief(500), bad_list({"changelogs": []})):
+            with self.subTest(spec=sorted(spec)):
+                self.assertEqual(
+                    self.probe(spec), collector.AUTH_CANDIDATE_UNAVAILABLE
+                )
+
+    def test_a_login_page_body_is_unavailable(self):
+        self.assertEqual(
+            self.probe(failing_brief(200, raw="<!doctype html><html>hi</html>")),
+            collector.AUTH_CANDIDATE_UNAVAILABLE,
+        )
+
+    def test_an_unusable_profile_is_unavailable_and_sends_nothing(self):
+        empty = self.root / "empty-auth"
+        empty.mkdir(mode=0o700)
+
+        verdict = self.probe(self.brief_with(True), auth_root=empty)
+
+        self.assertEqual(verdict, collector.AUTH_CANDIDATE_UNAVAILABLE)
+        self.assertEqual(requested_urls(self.root), [])
+
+    def test_the_oracle_writes_no_store_and_leaves_no_spool(self):
+        # The stub and its scenario file belong to this harness, not to the
+        # probe; the request log is written by the stub itself.
+        harness = {"curl-stub.py", "scenarios.json", "requests.log", ".auth"}
+
+        self.assertEqual(self.probe(self.brief_with(True)), collector.AUTH_OK)
+
+        self.assertFalse(self.store_root.exists(), "no Observation Store")
+        leftovers = sorted(
+            entry.name for entry in self.root.iterdir()
+            if entry.name not in harness
+        )
+        self.assertEqual(leftovers, [], "no spool or jar survives the probe")
+
+    def test_the_oracle_targets_only_bugcrowd(self):
+        self.probe(self.brief_with(True))
+
+        urls = requested_urls(self.root)
+        self.assertEqual(len(urls), 2, "discovery plus brief")
+        for url in urls:
+            self.assertTrue(url.startswith("https://bugcrowd.com/"))
 
 
 class WatchConfigTests(CollectorTestCase):

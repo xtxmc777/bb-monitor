@@ -102,9 +102,13 @@ class CatalogStub:
 class CollectorStub:
     """Stands in for collect_entry, recording each program it was given."""
 
-    def __init__(self, outcomes=None, explode_on=None):
+    def __init__(self, outcomes=None, explode_on=None, auth_failure_on=None,
+                 reason_codes=None):
         self.outcomes = dict(outcomes or {})
+        self.reason_codes = dict(reason_codes or {})
         self.explode_on = explode_on
+        # `__first__` means whichever program the batch reaches first.
+        self.auth_failure_on = auth_failure_on
         self.seen = []
         self.prepared = 0
 
@@ -117,11 +121,25 @@ class CollectorStub:
         self.seen.append(raw)
         if self.explode_on is not None and raw == self.explode_on:
             raise RuntimeError(f"boom for https://bugcrowd.com/{raw}")
+        if self.auth_failure_on is not None and (
+            raw == self.auth_failure_on
+            or (self.auth_failure_on == "__first__" and len(self.seen) == 1)
+        ):
+            return {
+                "accepted_state": "UNCHANGED",
+                "account_alias": entry["account_alias"],
+                "reason_code": "auth_required",
+                "receipt": "NONE",
+                "slug": raw,
+                "source_id": f"bugcrowd:auth-scope:{ALIAS}:{raw.lower()}",
+                "status": "SOURCE_FAILED",
+            }
         status = self.outcomes.get(raw, "OBSERVED")
         return {
             "accepted_state": "NOT_EVALUATED",
             "account_alias": entry["account_alias"],
-            "reason_code": None if status == "OBSERVED" else "transport_error",
+            "reason_code": self.reason_codes.get(raw) or (
+                None if status == "OBSERVED" else "transport_error"),
             "receipt": "WRITTEN" if status == "OBSERVED" else "NONE",
             "slug": raw,
             "source_id": f"bugcrowd:auth-scope:{ALIAS}:{raw.lower()}",
@@ -141,12 +159,20 @@ class CycleTestCase(unittest.TestCase):
         )
         self._saved = (cycle._catalog.snapshot,
                        cycle._collector.collect_entry,
-                       cycle._collector.prepare_store)
+                       cycle._collector.prepare_store,
+                       cycle._collector.probe_entry_auth)
+        # Every cycle now proves the session before it spends anything, so a
+        # passing oracle is the neutral default; AuthGuardTests installs its
+        # own to exercise the interesting verdicts.
+        cycle._collector.probe_entry_auth = (
+            lambda entry, **_k: cycle._collector.AUTH_OK
+        )
 
     def tearDown(self):
         (cycle._catalog.snapshot,
          cycle._collector.collect_entry,
-         cycle._collector.prepare_store) = self._saved
+         cycle._collector.prepare_store,
+         cycle._collector.probe_entry_auth) = self._saved
         for path in sorted(self.directory.rglob("*"), reverse=True):
             if path.is_dir() and not path.is_symlink():
                 path.rmdir()
@@ -713,6 +739,598 @@ class LockTests(CycleTestCase):
         self.assertEqual(report["status"], "CYCLE_COMPLETE")
 
 
+class AuthGuardTests(CycleTestCase):
+    """An expired session must never spend a sweep on programs it never saw."""
+
+    def probe(self, verdict):
+        """Install a counting oracle whose every candidate returns `verdict`."""
+
+        calls = {"n": 0}
+        original = cycle._collector.probe_entry_auth
+
+        def stub(entry, **_kwargs):
+            calls["n"] += 1
+            return verdict
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+        return calls
+
+    def started_sweep(self, slugs, *, batch_size=2):
+        """Run one cycle so the next one resumes a frozen sweep."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(slugs)]), CollectorStub()
+        )
+        self.probe(cycle._collector.AUTH_OK)
+        self.run_cycle(batch_size=batch_size)
+        return self.paths()["rotation"].read_bytes()
+
+    def test_a_fresh_catalog_is_not_proof_of_a_session(self):
+        """A complete listing proves the endpoint is up, nothing more."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo", "charlie"])]),
+            CollectorStub(),
+        )
+        calls = self.probe(cycle._collector.AUTH_OK)
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(calls["n"], 1, "a fetched catalog is still asked to prove auth")
+        self.assertEqual(report["auth_preflight"], "PASS")
+        self.assertIsNone(report["auth_reason_code"])
+        self.assertEqual(report["attempted_count"], 2)
+
+    def test_a_reused_sweep_probes_once_and_proceeds(self):
+        before = self.started_sweep(["alpha", "bravo", "charlie", "delta"])
+
+        catalog, collector = self.install(CatalogStub([]), CollectorStub())
+        calls = self.probe(cycle._collector.AUTH_OK)
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(catalog.calls, 0)
+        self.assertEqual(report["auth_preflight"], "PASS")
+        self.assertEqual(report["catalog_action"], "REUSED")
+        self.assertEqual(report["attempted_count"], 2)
+        self.assertNotEqual(self.paths()["rotation"].read_bytes(), before)
+
+    def test_a_failed_preflight_spends_nothing(self):
+        before = self.started_sweep(["alpha", "bravo", "charlie", "delta"])
+        catalog_before = self.paths()["catalog"].read_bytes()
+
+        for verdict, expected, candidates in (
+            (cycle._collector.AUTH_REQUIRED, "auth_required", 1),
+            (cycle._collector.AUTH_CANDIDATE_UNAVAILABLE,
+             "auth_oracle_unavailable", cycle.MAX_AUTH_ORACLE_CANDIDATES),
+        ):
+            catalog, collector = self.install(CatalogStub([]), CollectorStub())
+            calls = self.probe(verdict)
+            report = self.run_cycle(batch_size=2)
+
+            with self.subTest(verdict=verdict):
+                self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+                self.assertEqual(report["reason_code"], "auth_preflight_failed")
+                self.assertEqual(report["auth_preflight"], "FAILED")
+                self.assertEqual(report["auth_reason_code"], expected)
+                self.assertEqual(calls["n"], candidates)
+                self.assertEqual(catalog.calls, 0)
+                self.assertEqual(collector.seen, [])
+                self.assertEqual(report["attempted_count"], 0)
+                self.assertEqual(self.paths()["rotation"].read_bytes(), before)
+                self.assertEqual(self.paths()["catalog"].read_bytes(),
+                                 catalog_before)
+
+    def test_a_session_dying_mid_batch_applies_nothing(self):
+        """The race: preflight passes, then the session dies on program two."""
+
+        before = self.started_sweep(["p1", "p2", "p3", "p4", "p5", "p6"])
+        pending_before = cycle._rotation.summary(self.rotation_state())["pending_count"]
+
+        # p1/p2 are already done, so this batch is p3, p4, p5. The session
+        # dies on the second of them.
+        catalog, collector = self.install(
+            CatalogStub([]), CollectorStub(auth_failure_on="p4")
+        )
+        # Preflight passes, then the confirming probe finds the session gone.
+        self.sequenced_probe([cycle._collector.AUTH_OK, "auth_required"])
+        report = self.run_cycle(batch_size=3)
+
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["reason_code"], "batch_auth_failed")
+        self.assertEqual(report["auth_preflight"], "PASS")
+        # p4 raised the guard, so p5 was never contacted.
+        self.assertEqual(collector.seen, ["p3", "p4"])
+        self.assertEqual(report["attempted_count"], 2)
+        self.assertEqual(report["observed_count"], 1)
+        # The auth failure is a cycle-level verdict, not a per-program one:
+        # p4 did not fail as a program, we failed to be logged in. The gap
+        # between attempted (2) and recorded outcomes (1) is that failure,
+        # and `reason_code` names it.
+        self.assertEqual(report["source_failed_count"], 0)
+        self.assertGreaterEqual(
+            report["attempted_count"],
+            report["observed_count"] + report["source_failed_count"],
+        )
+
+        # Nothing applied — not even the program that succeeded first.
+        self.assertEqual(self.paths()["rotation"].read_bytes(), before)
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"],
+            pending_before,
+        )
+
+    def test_an_auth_failure_on_the_first_program_stops_there(self):
+        before = self.started_sweep(["p1", "p2", "p3", "p4"])
+
+        catalog, collector = self.install(
+            CatalogStub([]), CollectorStub(auth_failure_on="__first__")
+        )
+        self.sequenced_probe([cycle._collector.AUTH_OK, "auth_required"])
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["reason_code"], "batch_auth_failed")
+        self.assertEqual(report["attempted_count"], 1)
+        self.assertEqual(len(collector.seen), 1)
+        self.assertEqual(self.paths()["rotation"].read_bytes(), before)
+
+    def test_a_normal_source_failure_still_completes_the_batch(self):
+        """The guard must not make every failure fatal."""
+
+        self.started_sweep(["p1", "p2", "p3", "p4"])
+
+        catalog, collector = self.install(
+            CatalogStub([]),
+            CollectorStub(outcomes={"p3": "SOURCE_FAILED"}),
+        )
+        self.probe(cycle._collector.AUTH_OK)
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["status"], "CYCLE_COMPLETE")
+        self.assertEqual(report["attempted_count"], 2)
+        self.assertEqual(report["observed_count"], 1)
+        self.assertEqual(report["source_failed_count"], 1)
+        state = self.rotation_state()
+        self.assertEqual(state["programs"]["p3"]["last_outcome"], "SOURCE_FAILED")
+        self.assertIsNotNone(state["programs"]["p3"]["last_attempt_at"])
+
+    def sequenced_probe(self, verdicts):
+        """An oracle returning each verdict in turn, recording every call."""
+
+        seen = []
+        original = cycle._collector.probe_entry_auth
+
+        def stub(entry, **_kwargs):
+            verdict = verdicts[len(seen)] if len(seen) < len(verdicts) else verdicts[-1]
+            seen.append(verdict)
+            return verdict
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+        return seen
+
+    def test_a_program_local_403_is_confirmed_and_does_not_deadlock(self):
+        """The probe says the session is fine, so the 403 belongs to p3."""
+
+        self.started_sweep(["p1", "p2", "p3", "p4"])
+
+        catalog, collector = self.install(
+            CatalogStub([]),
+            CollectorStub(outcomes={"p3": "SOURCE_FAILED"},
+                          reason_codes={"p3": "forbidden"}),
+        )
+        # First call is the pre-batch preflight, second is the confirmation.
+        probes = self.sequenced_probe(
+            [cycle._collector.AUTH_OK, cycle._collector.AUTH_OK]
+        )
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(len(probes), 2, "one preflight, one confirmation")
+        self.assertEqual(report["status"], "CYCLE_COMPLETE")
+        self.assertEqual(report["auth_preflight"], "PASS")
+        self.assertEqual(report["attempted_count"], 2)
+        self.assertEqual(report["observed_count"], 1)
+        self.assertEqual(report["source_failed_count"], 1)
+        self.assertEqual(collector.seen, ["p3", "p4"])
+
+        state = self.rotation_state()
+        self.assertEqual(state["programs"]["p3"]["last_outcome"], "SOURCE_FAILED")
+        self.assertIsNotNone(
+            state["programs"]["p3"]["last_attempt_at"],
+            "a genuinely forbidden program must retire, not block the sweep",
+        )
+        self.assertEqual(state["programs"]["p4"]["last_outcome"], "OBSERVED")
+
+    def test_a_403_from_a_dead_session_aborts_the_batch(self):
+        """Same collector verdict, opposite meaning — the probe decides."""
+
+        before = self.started_sweep(["p1", "p2", "p3", "p4", "p5", "p6"])
+
+        for confirming in (cycle._collector.AUTH_REQUIRED,):
+            catalog, collector = self.install(
+                CatalogStub([]),
+                CollectorStub(outcomes={"p4": "SOURCE_FAILED"},
+                              reason_codes={"p4": "forbidden"}),
+            )
+            probes = self.sequenced_probe([cycle._collector.AUTH_OK, confirming])
+            report = self.run_cycle(batch_size=3)
+
+            with self.subTest(confirming=confirming):
+                self.assertEqual(len(probes), 2)
+                self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+                self.assertEqual(report["reason_code"], "batch_auth_failed")
+                self.assertEqual(report["auth_preflight"], "PASS")
+                self.assertEqual(report["auth_reason_code"], "auth_required")
+                # p5 was never contacted.
+                self.assertEqual(collector.seen, ["p3", "p4"])
+                self.assertEqual(report["attempted_count"], 2)
+                self.assertEqual(report["observed_count"], 1)
+                # Nothing applied, including p3's success.
+                self.assertEqual(self.paths()["rotation"].read_bytes(), before)
+
+    def test_an_unconfirmable_403_fails_closed(self):
+        """`transient`/`malformed` cannot prove the 403 was program-local."""
+
+        before = self.started_sweep(["p1", "p2", "p3", "p4"])
+
+        for confirming in (cycle._collector.AUTH_CANDIDATE_UNAVAILABLE,):
+            catalog, collector = self.install(
+                CatalogStub([]),
+                CollectorStub(outcomes={"p3": "SOURCE_FAILED"},
+                              reason_codes={"p3": "forbidden"}),
+            )
+            probes = self.sequenced_probe([cycle._collector.AUTH_OK, confirming])
+            report = self.run_cycle(batch_size=2)
+
+            with self.subTest(confirming=confirming):
+                # One preflight candidate, then every candidate exhausted.
+                self.assertEqual(len(probes), 1 + cycle.MAX_AUTH_ORACLE_CANDIDATES)
+                self.assertEqual(report["reason_code"], "batch_auth_failed")
+                self.assertEqual(report["auth_reason_code"],
+                                 "auth_oracle_unavailable")
+                self.assertEqual(report["attempted_count"], 1)
+                self.assertEqual(self.paths()["rotation"].read_bytes(), before)
+
+    def test_an_ordinary_failure_is_never_confirmed(self):
+        """The probe fires on 403 only, not after every failure."""
+
+        self.started_sweep(["p1", "p2", "p3", "p4"])
+
+        catalog, collector = self.install(
+            CatalogStub([]),
+            CollectorStub(outcomes={"p3": "SOURCE_FAILED"},
+                          reason_codes={"p3": "transport_error"}),
+        )
+        probes = self.sequenced_probe([cycle._collector.AUTH_OK])
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(len(probes), 1, "preflight only, no confirmation")
+        self.assertEqual(report["status"], "CYCLE_COMPLETE")
+        self.assertEqual(report["source_failed_count"], 1)
+
+    def test_an_unreadable_profile_needs_no_confirmation(self):
+        """The probe would need the very file that could not be read."""
+
+        before = self.started_sweep(["p1", "p2", "p3", "p4"])
+
+        catalog, collector = self.install(
+            CatalogStub([]),
+            CollectorStub(outcomes={"p3": "SOURCE_FAILED"},
+                          reason_codes={"p3": "auth_profile_unavailable"}),
+        )
+        probes = self.sequenced_probe([cycle._collector.AUTH_OK])
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(len(probes), 1, "preflight only, no confirmation")
+        self.assertEqual(report["reason_code"], "batch_auth_failed")
+        self.assertEqual(report["auth_reason_code"], "auth_profile_unavailable")
+        self.assertEqual(report["attempted_count"], 1)
+        self.assertEqual(self.paths()["rotation"].read_bytes(), before)
+
+    def test_every_auth_like_verdict_is_confirmed_before_it_is_believed(self):
+        """A per-program 401/403/3xx cannot settle the session on its own."""
+
+        for reason in ("auth_required", "forbidden", "redirect_not_followed"):
+            self.setUp()
+            self.started_sweep(["p1", "p2", "p3", "p4"])
+
+            catalog, collector = self.install(
+                CatalogStub([]),
+                CollectorStub(outcomes={"p3": "SOURCE_FAILED"},
+                              reason_codes={"p3": reason}),
+            )
+            probes = self.sequenced_probe(
+                [cycle._collector.AUTH_OK, cycle._collector.AUTH_OK]
+            )
+            report = self.run_cycle(batch_size=2)
+
+            with self.subTest(reason=reason, probe="PASS"):
+                self.assertEqual(len(probes), 2)
+                self.assertEqual(report["status"], "CYCLE_COMPLETE")
+                self.assertEqual(report["attempted_count"], 2)
+                self.assertEqual(report["observed_count"], 1)
+                self.assertEqual(report["source_failed_count"], 1)
+                self.assertEqual(collector.seen, ["p3", "p4"])
+                state = self.rotation_state()
+                self.assertEqual(state["programs"]["p3"]["last_outcome"],
+                                 "SOURCE_FAILED")
+                self.assertIsNotNone(
+                    state["programs"]["p3"]["last_attempt_at"],
+                    "a program-local auth failure must retire, not block",
+                )
+                self.assertEqual(state["programs"]["p4"]["last_outcome"],
+                                 "OBSERVED")
+
+    def test_a_confirmed_auth_like_verdict_aborts_whatever_its_code(self):
+        for reason in ("auth_required", "redirect_not_followed", "forbidden"):
+            self.setUp()
+            before = self.started_sweep(["p1", "p2", "p3", "p4", "p5", "p6"])
+
+            catalog, collector = self.install(
+                CatalogStub([]),
+                CollectorStub(outcomes={"p4": "SOURCE_FAILED"},
+                              reason_codes={"p4": reason}),
+            )
+            probes = self.sequenced_probe(
+                [cycle._collector.AUTH_OK, cycle._collector.AUTH_REQUIRED]
+            )
+            report = self.run_cycle(batch_size=3)
+
+            with self.subTest(reason=reason):
+                self.assertEqual(len(probes), 2)
+                self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+                self.assertEqual(report["reason_code"], "batch_auth_failed")
+                self.assertEqual(report["auth_reason_code"], "auth_required")
+                # p5 was never contacted, and p3's success is not applied.
+                self.assertEqual(collector.seen, ["p3", "p4"])
+                self.assertEqual(self.paths()["rotation"].read_bytes(), before)
+
+    def test_the_report_never_carries_endpoint_or_identity_detail(self):
+        self.started_sweep(["alpha", "bravo", "charlie", "delta"])
+        catalog, collector = self.install(CatalogStub([]), CollectorStub())
+        self.probe("auth_required")
+
+        rendered = json.dumps(self.run_cycle(batch_size=2))
+
+        for value in ("bugcrowd.com", "http", "cookie", "alpha", "bravo",
+                      "engagements", "401", "403"):
+            self.assertNotIn(value, rendered)
+
+
+class OracleCandidateTests(CycleTestCase):
+    """Which engagements get asked, and what their answers are worth."""
+
+    def recording_probe(self, verdicts):
+        """Record which raw slug each candidate call was given."""
+
+        seen = []
+        original = cycle._collector.probe_entry_auth
+
+        def stub(entry, **_kwargs):
+            verdict = (verdicts[len(seen)] if len(seen) < len(verdicts)
+                       else verdicts[-1])
+            seen.append(entry["slug"])
+            return verdict
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+        return seen
+
+    def test_the_first_candidate_answering_true_ends_the_search(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["Charlie", "alpha", "Bravo"])]),
+            CollectorStub(),
+        )
+        seen = self.recording_probe([cycle._collector.AUTH_OK])
+
+        report = self.run_cycle(batch_size=1)
+
+        self.assertEqual(len(seen), 1)
+        # Canonical order, but the raw spelling is what addresses the provider.
+        self.assertEqual(seen, ["alpha"])
+        self.assertEqual(report["auth_preflight"], "PASS")
+
+    def test_an_explicit_false_stops_without_asking_anyone_else(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo", "charlie"])]),
+            CollectorStub(),
+        )
+        seen = self.recording_probe([cycle._collector.AUTH_REQUIRED])
+
+        report = self.run_cycle(batch_size=1)
+
+        self.assertEqual(len(seen), 1, "an explicit false is definitive")
+        self.assertEqual(report["reason_code"], "auth_preflight_failed")
+        self.assertEqual(report["auth_reason_code"], "auth_required")
+        self.assertEqual(collector.seen, [])
+
+    def test_one_broken_engagement_cannot_deadlock_every_cycle(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo", "charlie"])]),
+            CollectorStub(),
+        )
+        seen = self.recording_probe(
+            [cycle._collector.AUTH_CANDIDATE_UNAVAILABLE,
+             cycle._collector.AUTH_OK]
+        )
+
+        report = self.run_cycle(batch_size=1)
+
+        self.assertEqual(seen, ["alpha", "bravo"], "candidate three untouched")
+        self.assertEqual(report["auth_preflight"], "PASS")
+        self.assertEqual(report["attempted_count"], 1)
+
+    def test_candidates_are_bounded_and_exhaustion_fails_closed(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(
+                ["a1", "a2", "a3", "a4", "a5", "a6"])]),
+            CollectorStub(),
+        )
+        seen = self.recording_probe(
+            [cycle._collector.AUTH_CANDIDATE_UNAVAILABLE]
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(len(seen), cycle.MAX_AUTH_ORACLE_CANDIDATES)
+        self.assertEqual(report["reason_code"], "auth_preflight_failed")
+        self.assertEqual(report["auth_reason_code"], "auth_oracle_unavailable")
+        self.assertEqual(collector.seen, [])
+
+    def test_an_empty_catalog_proves_nothing(self):
+        """No engagement to ask means no evidence, not a working session."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document([])]), CollectorStub()
+        )
+        calls = self.probe_counter()
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(calls["n"], 0)
+        self.assertEqual(report["reason_code"], "auth_preflight_failed")
+        self.assertEqual(report["auth_reason_code"], "auth_oracle_unavailable")
+        self.assertFalse(self.paths()["catalog"].exists())
+        self.assertFalse(self.paths()["rotation"].exists())
+
+    def probe_counter(self):
+        calls = {"n": 0}
+        original = cycle._collector.probe_entry_auth
+
+        def stub(entry, **_kwargs):
+            calls["n"] += 1
+            return cycle._collector.AUTH_OK
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+        return calls
+
+
+class CatalogPersistenceOrderTests(CycleTestCase):
+    """A public catalog must never replace the account-visible one."""
+
+    def failing_probe(self, verdict):
+        original = cycle._collector.probe_entry_auth
+        cycle._collector.probe_entry_auth = lambda entry, **_k: verdict
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+
+    def test_an_unauthenticated_fresh_catalog_is_never_persisted(self):
+        """The secondary risk from the probe-discrimination control."""
+
+        # A complete first sweep with the real inventory.
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo"])]),
+            CollectorStub(),
+        )
+        self.run_cycle(batch_size=2)
+        catalog_before = self.paths()["catalog"].read_bytes()
+        rotation_before = self.paths()["rotation"].read_bytes()
+
+        # The session dies. The next cycle fetches a *complete* catalog that
+        # is really the public view, and the oracle says so.
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha"], observed_at=EPOCH_TWO)]),
+            CollectorStub(),
+        )
+        self.failing_probe(cycle._collector.AUTH_REQUIRED)
+        report = self.run_cycle(batch_size=2,
+                                observed_at="2026-08-13T10:00:00.000Z")
+
+        self.assertEqual(report["reason_code"], "auth_preflight_failed")
+        self.assertEqual(report["auth_reason_code"], "auth_required")
+        self.assertEqual(catalog.calls, 1, "it was fetched...")
+        self.assertEqual(self.paths()["catalog"].read_bytes(), catalog_before,
+                         "...but never allowed to replace the real one")
+        self.assertEqual(self.paths()["rotation"].read_bytes(), rotation_before)
+        self.assertEqual(collector.seen, [])
+
+    def test_a_first_boot_with_an_invalid_session_writes_nothing(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo"])]),
+            CollectorStub(),
+        )
+        self.failing_probe(cycle._collector.AUTH_REQUIRED)
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["reason_code"], "auth_preflight_failed")
+        self.assertFalse(self.paths()["catalog"].exists())
+        self.assertFalse(self.paths()["rotation"].exists())
+        self.assertEqual(collector.seen, [])
+
+    def test_the_oracle_runs_before_the_catalog_artifact_exists(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo"])]),
+            CollectorStub(),
+        )
+        observed = {}
+        original = cycle._collector.probe_entry_auth
+
+        def stub(entry, **_kwargs):
+            observed["catalog_existed"] = self.paths()["catalog"].exists()
+            return cycle._collector.AUTH_OK
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertIs(observed["catalog_existed"], False,
+                      "auth is proved before anything becomes durable")
+        self.assertEqual(report["status"], "CYCLE_COMPLETE")
+        self.assertTrue(self.paths()["catalog"].exists())
+
+    def test_a_reused_sweep_still_fetches_no_catalog(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo", "charlie", "delta"])]),
+            CollectorStub(),
+        )
+        first = self.run_cycle(batch_size=2)
+
+        catalog, collector = self.install(CatalogStub([]), CollectorStub())
+        second = self.run_cycle(batch_size=2)
+
+        self.assertEqual(catalog.calls, 0)
+        self.assertEqual(second["catalog_action"], "REUSED")
+        self.assertEqual(second["catalog_request_count"], 0)
+        self.assertEqual(second["sweep_epoch"], first["sweep_epoch"])
+        self.assertEqual(second["catalog_slug_digest"],
+                         first["catalog_slug_digest"])
+
+    def test_a_reused_sweep_with_a_dead_session_spends_nothing(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["alpha", "bravo", "charlie", "delta"])]),
+            CollectorStub(),
+        )
+        self.run_cycle(batch_size=2)
+        catalog_before = self.paths()["catalog"].read_bytes()
+        rotation_before = self.paths()["rotation"].read_bytes()
+
+        catalog, collector = self.install(CatalogStub([]), CollectorStub())
+        self.failing_probe(cycle._collector.AUTH_REQUIRED)
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(catalog.calls, 0)
+        self.assertEqual(collector.seen, [])
+        self.assertEqual(report["attempted_count"], 0)
+        self.assertEqual(report["auth_reason_code"], "auth_required")
+        self.assertEqual(self.paths()["catalog"].read_bytes(), catalog_before)
+        self.assertEqual(self.paths()["rotation"].read_bytes(), rotation_before)
+
+
 class TelemetryTests(CycleTestCase):
     """Every counter must mean what its name says, or lose the name."""
 
@@ -800,7 +1418,8 @@ class PrivacyTests(CycleTestCase):
         self.assertEqual(
             set(report),
             {
-                "account_alias", "attempted_count", "batch_requested",
+                "account_alias", "attempted_count", "auth_preflight",
+                "auth_reason_code", "batch_requested",
                 "catalog_action", "catalog_request_count",
                 "catalog_slug_digest",
                 "cycle_schema_version", "native_program_count",
