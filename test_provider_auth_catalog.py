@@ -631,6 +631,105 @@ class NativeClassificationTests(CatalogTestCase):
             self.assertNotIn(secret, rendered_summary)
 
 
+class OriginRelativeBriefUrlTests(CatalogTestCase):
+    """The catalog may name its own engagements without repeating its origin.
+
+    Accepting that is safe only because the response came from the fixed
+    bugcrowd.com endpoint this module builds itself, and because a briefUrl
+    is parsed for a slug and never dereferenced. Anything that lets the
+    payload name a host is still refused.
+    """
+
+    def relative(self, slug, **kwargs):
+        entry = engagement(slug, **kwargs)
+        entry["briefUrl"] = f"/engagements/{slug}"
+        return entry
+
+    def test_an_origin_relative_native_row_is_accepted_and_kept_verbatim(self):
+        entries = [self.relative("Example-IJ"), engagement("plain-one")]
+        report, document = self.run_snapshot(
+            {"1": {"status": 200, "doc": page(entries, total=2)}}
+        )
+
+        self.assertEqual(report["status"], "COMPLETE")
+        self.assertEqual(report["native_program_count"], 2)
+        self.assertEqual(report["non_native_count"], 0)
+        self.assertEqual(
+            [row["slug"] for row in document["programs"]],
+            ["Example-IJ", "plain-one"],
+        )
+        relative_row = document["programs"][0]
+        # Inventory evidence is what upstream said, not a tidied version.
+        self.assertEqual(relative_row["briefUrl"], "/engagements/Example-IJ")
+        self.assertEqual(
+            report["slug_digest"],
+            catalog.slug_digest(["Example-IJ", "plain-one"]),
+        )
+
+    def test_a_payload_supplied_host_is_refused_in_either_spelling(self):
+        for url in ("//evil.invalid/engagements/foreign-one",
+                    "//bugcrowd.com/engagements/looks-native"):
+            entry = engagement("ignored")
+            entry["briefUrl"] = url
+            report, document, _ = self.isolated_snapshot(
+                {"1": {"status": 200, "doc": page([entry], total=1)}}
+            )
+
+            with self.subTest(url=url):
+                self.assertEqual(report["status"], "CATALOG_INCOMPLETE")
+                self.assertEqual(report["reason_code"],
+                                 "slug_contract_violated")
+                self.assertIsNone(document)
+
+    def test_relative_shapes_that_are_not_the_exact_path_are_refused(self):
+        for path in ("engagements/bare-one", "./engagements/dot-one",
+                     "../engagements/parent-one", "/other/wrong-one",
+                     "/engagements/deep-one/extra", "/engagements/",
+                     "/engagements/trailing-one/", "/engagements/query-one?x=1",
+                     "/engagements/fragment-one#x",
+                     "/engagements/encoded%2Fone"):
+            entry = engagement("ignored")
+            entry["briefUrl"] = path
+            report, document, _ = self.isolated_snapshot(
+                {"1": {"status": 200, "doc": page([entry], total=1)}}
+            )
+
+            with self.subTest(path=path):
+                self.assertEqual(report["status"], "CATALOG_INCOMPLETE")
+                self.assertEqual(report["reason_code"],
+                                 "slug_contract_violated")
+                self.assertIsNone(document)
+
+    def test_a_malformed_relative_row_is_never_demoted_to_non_native(self):
+        entry = engagement("ignored")
+        entry["briefUrl"] = "/engagements/deep-one/extra"
+        report, document, _ = self.isolated_snapshot(
+            {"1": {"status": 200, "doc": page([entry, engagement("alpha")],
+                                              total=2)}}
+        )
+
+        self.assertEqual(report["reason_code"], "slug_contract_violated")
+        self.assertIsNone(document)
+        # The closed-enum diagnostic still describes the shape and no value.
+        diagnostic = report["brief_url_diagnostic"]
+        self.assertEqual(diagnostic["scheme_class"], "missing")
+        self.assertEqual(diagnostic["host_class"], "missing")
+        self.assertNotIn("deep-one", json.dumps(report))
+
+    def test_a_foreign_absolute_host_is_still_non_native(self):
+        """Origin-relative handling must not disturb the foreign-host path."""
+
+        entries = [self.relative("relative-one"), foreign_entry()]
+        report, document = self.run_snapshot(
+            {"1": {"status": 200, "doc": page(entries, total=2)}}
+        )
+
+        self.assertEqual(report["status"], "COMPLETE")
+        self.assertEqual(report["native_program_count"], 1)
+        self.assertEqual(report["non_native_count"], 1)
+        self.assertNotIn("slug", document["non_native_entries"][0])
+
+
 class RawRowDuplicateTests(CatalogTestCase):
     """The gap native slug uniqueness cannot see.
 

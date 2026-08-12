@@ -308,33 +308,60 @@ def brief_url_diagnostic(value):
     }
 
 
+def _engagement_path_slug(path):
+    """The raw slug in a path of exactly `/engagements/<slug>`, or None.
+
+    Exact, not lenient. Splitting on "/" and discarding empty segments would
+    also accept `/engagements/foo/` and `/engagements//foo`, and a path this
+    module is about to treat as a program's identity should be the one shape
+    or nothing. Nothing is decoded: a percent sequence is a character the
+    slug pattern does not allow, not something to resolve first.
+    """
+
+    segments = path.split("/")
+    if len(segments) != 3 or segments[0] or segments[1] != "engagements":
+        return None
+    if not SLUG_RE.fullmatch(segments[2]):
+        return None
+
+    return segments[2]
+
+
 def slug_from_brief_url(value):
-    """The slug a briefUrl identifies, or None if it is not the exact shape.
+    """The slug a briefUrl identifies, or None if it is not a native shape.
 
     A separately supplied slug field is never trusted, because the URL is
-    what the provider actually resolves. Anything but
-    `https://bugcrowd.com/engagements/<slug>` — another host, a query, a
-    fragment, a deeper path — yields None rather than a best guess.
+    what the provider actually resolves. Two forms are native and no others:
+    the absolute `https://bugcrowd.com/engagements/<slug>`, and the
+    origin-relative `/engagements/<slug>` the catalog started returning.
+
+    The origin-relative form is safe here for one reason: this response came
+    from the fixed bugcrowd.com catalog endpoint, so its origin is something
+    this module already knew rather than something the payload asserted. A
+    protocol-relative `//host/engagements/<slug>` is refused for the mirror
+    of that reason — there the host is content, and content does not get to
+    name a host. Nothing is joined, resolved or fetched either way; the URL
+    is parsed for a slug and that is all.
     """
 
     if not isinstance(value, str) or not value:
         return None
 
     parts = urlsplit(value)
-    if parts.scheme != "https" or parts.hostname != "bugcrowd.com":
-        return None
-    if parts.query or parts.fragment or parts.port is not None:
+    if parts.query or parts.fragment:
         return None
     if parts.username is not None or parts.password is not None:
         return None
 
-    segments = [segment for segment in parts.path.split("/") if segment]
-    if len(segments) != 2 or segments[0] != "engagements":
-        return None
-    if not SLUG_RE.fullmatch(segments[1]):
+    if parts.scheme == "https":
+        if parts.hostname != "bugcrowd.com" or parts.port is not None:
+            return None
+    elif parts.scheme or parts.netloc:
+        # Any other scheme, or an empty scheme with a netloc — which is the
+        # protocol-relative shape.
         return None
 
-    return segments[1]
+    return _engagement_path_slug(parts.path)
 
 
 def _fetch_page(page, *, jar_path, body_path, spool):
@@ -515,13 +542,18 @@ def raw_row_fingerprint(entry):
 def classify_row(entry):
     """Sort one catalog row into native, non-native, or refusal.
 
-    The host decides first, and it decides everything. A row Bugcrowd hosts
-    itself is a program this pipeline can address, so it is held to the
-    strict path-and-slug contract: a malformed bugcrowd.com row is a
-    contract failure, never a quiet demotion to "not our problem". A row
-    pointing at some other host is a real thing the account can see and is
-    kept as inventory evidence — but it is never given a native identity and
-    its URL is never fetched.
+    The origin decides first, and it decides everything. A row Bugcrowd
+    hosts itself — named absolutely, or origin-relative against the catalog
+    endpoint this response came from — is a program this pipeline can
+    address, so it is held to the strict path-and-slug contract: a malformed
+    native row is a contract failure, never a quiet demotion to "not our
+    problem". A row naming some other host is a real thing the account can
+    see and is kept as inventory evidence — but it is never given a native
+    identity and its URL is never fetched.
+
+    Only an *empty* netloc counts as this origin. A protocol-relative
+    `//host/...` is refused rather than treated either way, because there
+    the host is something the payload said.
 
     Returns (CLASS_NATIVE, record) | (CLASS_NON_NATIVE, record) | (None, None).
     """
@@ -531,14 +563,16 @@ def classify_row(entry):
         return None, None
 
     parts = urlsplit(value)
-    if parts.scheme != "https" or not parts.hostname:
-        return None, None
     # A URL carrying credentials is refused whatever its host: it has no
     # business in an artifact, let alone in a request.
     if parts.username is not None or parts.password is not None:
         return None, None
 
-    if parts.hostname != "bugcrowd.com":
+    origin_relative = not parts.scheme and not parts.netloc
+    if not origin_relative and (parts.scheme != "https" or not parts.hostname):
+        return None, None
+
+    if not origin_relative and parts.hostname != "bugcrowd.com":
         record = {
             field: entry[field] for field in NON_NATIVE_FIELDS if field in entry
         }
