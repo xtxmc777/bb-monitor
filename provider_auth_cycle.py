@@ -459,15 +459,26 @@ def _outcome_counts(outcomes):
     is one short of `attempted_count` — the program the collector died
     inside was attempted and returned nothing. On a batch that ran to the
     end the two agree.
+
+    The histogram answers the question an unattended operator is left with
+    when a run reports failures: *why*. It carries closed reason codes and
+    counts, never an identity, so it is as safe to read in a journal as the
+    counts beside it.
     """
 
     observed = sum(
         1 for row in outcomes if row["outcome"] == _rotation.OUTCOME_OBSERVED
     )
+    reasons = {}
+    for row in outcomes:
+        if row["outcome"] == _rotation.OUTCOME_SOURCE_FAILED:
+            reason = row["reason_code"]
+            reasons[reason] = reasons.get(reason, 0) + 1
 
     return {
         "observed_count": observed,
         "source_failed_count": len(outcomes) - observed,
+        "source_failed_reason_counts": reasons,
     }
 
 
@@ -519,6 +530,11 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                 raise CycleError("collector returned an unreviewed status")
             reason_code = result.get("reason_code")
             if status == _rotation.OUTCOME_SOURCE_FAILED:
+                if reason_code not in _collector.REASON_CODES:
+                    # Every failure the collector reports comes from its own
+                    # closed set. Anything else is a contract change, and it
+                    # must not reach a report that operators read as bounded.
+                    raise CycleError("collector returned an unreviewed reason")
                 if reason_code in GLOBAL_AUTH_REASONS:
                     # Nothing to confirm: the probe would need the same
                     # profile that could not be read.
@@ -542,6 +558,10 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                 {
                     "canonical_slug": record["canonical_slug"],
                     "outcome": status,
+                    # Internal only: the rotation module is handed a copy
+                    # without it, and only the aggregated histogram is ever
+                    # reported.
+                    "reason_code": reason_code,
                 }
             )
 
@@ -802,7 +822,17 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
             **_outcome_counts(outcomes),
         )
 
-    updated = _rotation.apply_completed_batch(base, batch, outcomes, stamp)
+    updated = _rotation.apply_completed_batch(
+        base,
+        batch,
+        # The rotation contract accepts exactly two keys, and widening it for
+        # a diagnostic would be the wrong place to spend that change.
+        [
+            {"canonical_slug": row["canonical_slug"], "outcome": row["outcome"]}
+            for row in outcomes
+        ],
+        stamp,
+    )
     try:
         _rotation.write_private_state(updated, paths["rotation"])
     except _rotation.RotationError:

@@ -1378,6 +1378,164 @@ class TelemetryTests(CycleTestCase):
         self.assertEqual(second["catalog_request_count"], 0)
 
 
+class FailureTelemetryTests(CycleTestCase):
+    """An unattended run that reports failures must say what kind."""
+
+    def test_each_failure_reason_is_counted(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED", "p3": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected",
+                              "p3": "transport_timeout"},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=3)
+
+        self.assertEqual(report["attempted_count"], 3)
+        self.assertEqual(report["observed_count"], 1)
+        self.assertEqual(report["source_failed_count"], 2)
+        self.assertEqual(
+            report["source_failed_reason_counts"],
+            {"normalizer_rejected": 1, "transport_timeout": 1},
+        )
+        self.assertEqual(
+            sum(report["source_failed_reason_counts"].values()),
+            report["source_failed_count"],
+        )
+
+    def test_one_reason_twice_is_counted_twice(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED", "p2": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected",
+                              "p2": "normalizer_rejected"},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["source_failed_count"], 2)
+        self.assertEqual(report["source_failed_reason_counts"],
+                         {"normalizer_rejected": 2})
+        rendered = json.dumps(report)
+        for value in ("p1", "p2", "source_id", "bugcrowd"):
+            self.assertNotIn(value, rendered)
+
+    def test_a_clean_batch_reports_an_empty_histogram(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]), CollectorStub()
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["source_failed_count"], 0)
+        self.assertEqual(report["source_failed_reason_counts"], {})
+
+    def test_every_reported_reason_comes_from_the_collector_enum(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(outcomes={"p1": "SOURCE_FAILED"},
+                          reason_codes={"p1": "normalizer_rejected"}),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        for reason in report["source_failed_reason_counts"]:
+            self.assertIn(reason, cycle._collector.REASON_CODES)
+
+    def test_an_unreviewed_reason_is_refused_rather_than_reported(self):
+        """A provider contract change must not reach a bounded report."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(outcomes={"p1": "SOURCE_FAILED"},
+                          reason_codes={"p1": "something_new_upstream"}),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["reason_code"], "batch_aborted")
+        self.assertNotIn("something_new_upstream", json.dumps(report))
+        # Nothing applied, so the batch simply repeats.
+        state = self.rotation_state()
+        self.assertEqual(
+            cycle._rotation.summary(state)["pending_count"], 2
+        )
+
+    def test_an_auth_abort_does_not_report_the_program_as_a_source_failure(self):
+        before = self.paths()
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3"])]),
+            CollectorStub(outcomes={"p2": "SOURCE_FAILED"},
+                          reason_codes={"p2": "forbidden"}),
+        )
+        original = cycle._collector.probe_entry_auth
+        seen = []
+
+        def stub(entry, **_kwargs):
+            verdict = (cycle._collector.AUTH_OK if not seen
+                       else cycle._collector.AUTH_REQUIRED)
+            seen.append(verdict)
+            return verdict
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+
+        report = self.run_cycle(batch_size=3)
+
+        self.assertEqual(report["reason_code"], "batch_auth_failed")
+        # p2 was not a program failure; it was the session. The histogram
+        # only ever describes ordinary per-program outcomes.
+        self.assertEqual(report["source_failed_count"], 0)
+        self.assertEqual(report["source_failed_reason_counts"], {})
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"], 3
+        )
+
+    def test_a_failure_before_an_auth_abort_still_describes_work_done(self):
+        """Counters describe work performed; rotation stays unapplied."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3", "p4"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED", "p3": "SOURCE_FAILED"},
+                reason_codes={"p1": "transport_timeout", "p3": "forbidden"},
+            ),
+        )
+        original = cycle._collector.probe_entry_auth
+        seen = []
+
+        def stub(entry, **_kwargs):
+            verdict = (cycle._collector.AUTH_OK if not seen
+                       else cycle._collector.AUTH_REQUIRED)
+            seen.append(verdict)
+            return verdict
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+
+        report = self.run_cycle(batch_size=4)
+
+        self.assertEqual(report["reason_code"], "batch_auth_failed")
+        self.assertEqual(report["attempted_count"], 3)
+        # p1's ordinary failure happened and is described; p3's was the
+        # session and is not.
+        self.assertEqual(report["source_failed_count"], 1)
+        self.assertEqual(report["source_failed_reason_counts"],
+                         {"transport_timeout": 1})
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"], 4
+        )
+
+
 class PrivacyTests(CycleTestCase):
     def test_the_account_root_is_owner_only_and_derived(self):
         catalog, collector = self.install(
@@ -1425,7 +1583,8 @@ class PrivacyTests(CycleTestCase):
                 "cycle_schema_version", "native_program_count",
                 "non_native_count", "observed_count", "pending_after",
                 "pending_before", "raw_total_count", "reason_code",
-                "source_failed_count", "status", "sweep_complete",
+                "source_failed_count", "source_failed_reason_counts",
+                "status", "sweep_complete",
                 "sweep_epoch",
             },
         )
