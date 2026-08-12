@@ -141,7 +141,11 @@ UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+# Bugcrowd routes engagements by a case-preserving slug, and real catalog
+# entries do carry uppercase. The slug is therefore validated as ASCII with
+# both cases; what must never appear is anything that could change the shape
+# of a URL — slash, percent, whitespace, query separators, non-ASCII.
+SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TOOLKIT_HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -278,6 +282,7 @@ def load_watch_config(path):
 
     entries = []
     seen = set()
+    canonical_seen = set()
     for row in rows:
         if not isinstance(row, dict) or set(row) != WATCH_ENTRY_FIELDS:
             raise CollectError("watch config entry contract changed")
@@ -295,7 +300,17 @@ def load_watch_config(path):
         identity = (row["account_alias"], row["slug"])
         if identity in seen:
             raise CollectError("watch config repeats a watched program")
+        # Two different spellings of one slug fold to one source_id, so both
+        # entries would write into a single Observation Store lineage and each
+        # would overwrite the other within a run. Refused here, before any
+        # request: which of the two owns the lineage is not ours to decide.
+        canonical = (row["account_alias"], canonical_slug_for_identity(row["slug"]))
+        if canonical in canonical_seen:
+            raise CollectError(
+                "watch config maps two program slugs to one identity"
+            )
         seen.add(identity)
+        canonical_seen.add(canonical)
         entries.append(dict(row))
 
     return tuple(
@@ -303,11 +318,36 @@ def load_watch_config(path):
     )
 
 
+def canonical_slug_for_identity(raw_slug):
+    """The lowercase form used for identity, never for a request.
+
+    Two spellings of one program must not become two Observation Store
+    lineages, so identity is case-folded. The provider's own spelling is
+    kept for routing: lowercasing a URL is not ours to do, and the store's
+    source contract accepts lowercase only.
+    """
+
+    if not isinstance(raw_slug, str) or not SLUG_RE.fullmatch(raw_slug):
+        raise CollectError("watched program slug is invalid")
+
+    return raw_slug.lower()
+
+
 def source_id_for(entry):
-    return f"bugcrowd:auth-scope:{entry['account_alias']}:{entry['slug']}"
+    """Identity is canonical; the raw spelling stays out of it.
+
+    For a program whose slug was already lowercase this is byte-for-byte
+    what it produced before, so existing lineages do not move.
+    """
+
+    canonical = canonical_slug_for_identity(entry["slug"])
+
+    return f"bugcrowd:auth-scope:{entry['account_alias']}:{canonical}"
 
 
 def _validated_slug(entry):
+    """The raw, case-preserving slug used to address the provider."""
+
     slug = entry["slug"]
     if not SLUG_RE.fullmatch(slug):
         raise CollectError("watched program slug is invalid")

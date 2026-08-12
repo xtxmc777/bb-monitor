@@ -110,9 +110,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCENARIOS = json.loads((HERE / 'scenarios.json').read_text())
 
-LIST_RE = re.compile(r'/engagements/([a-z0-9._-]+)/changelog[.]json[?]')
+LIST_RE = re.compile(r'/engagements/([A-Za-z0-9._-]+)/changelog[.]json[?]')
 BRIEF_RE = re.compile(
-    r'/engagements/([a-z0-9._-]+)/changelog/([0-9a-f-]{36})[.]json$'
+    r'/engagements/([A-Za-z0-9._-]+)/changelog/([0-9a-f-]{36})[.]json$'
 )
 
 
@@ -510,6 +510,68 @@ class CurrentRecordDiscoveryTests(CollectorTestCase):
                 "ccc-ok": ("OBSERVED", None),
             },
         )
+
+
+class RawSlugCaseTests(CollectorTestCase):
+    """Provider routing keeps the raw spelling; identity is case-folded.
+
+    Real catalog entries carry uppercase slugs. Addressing the provider with
+    a lowercased slug would ask for a URL the provider never published, and
+    letting the raw spelling into source_id would put one program in two
+    Observation Store lineages the day the provider respells it.
+    """
+
+    def test_uppercase_slug_routes_raw_and_identifies_lowercase(self):
+        raw = "Example-IJ-Program"
+        self.scenario(raw, ok_scenario())
+        report = self.collect([watch_entry(raw)])
+        row = self.only(report)
+        urls = requested_urls(self.root)
+
+        self.assertEqual(row["status"], "OBSERVED")
+        self.assertEqual(row["receipt"], "WRITTEN")
+
+        self.assertEqual(len(urls), 2)
+        for url in urls:
+            self.assertIn(f"/engagements/{raw}/", url)
+            self.assertNotIn("/engagements/example-ij-program/", url)
+
+        self.assertEqual(
+            row["source_id"], "bugcrowd:auth-scope:pilot:example-ij-program"
+        )
+
+    def test_lowercase_source_id_is_unchanged(self):
+        report = self.collect([watch_entry("nubank-pilot")])
+
+        self.assertEqual(
+            self.only(report)["source_id"],
+            "bugcrowd:auth-scope:pilot:nubank-pilot",
+            "an existing lineage must not move",
+        )
+
+    def test_two_spellings_of_one_slug_are_refused_before_any_request(self):
+        """Both would write into a single lineage and overwrite each other."""
+
+        config = write_config(
+            self.root,
+            [watch_entry("Example-IJ"), watch_entry("example-ij")],
+        )
+
+        with self.assertRaises(collector.CollectError):
+            collector.load_watch_config(config)
+
+        self.assertEqual(
+            requested_urls(self.root), [], "config is refused before the network"
+        )
+
+    def test_canonical_helper_validates_before_folding(self):
+        self.assertEqual(
+            collector.canonical_slug_for_identity("Example-IJ"), "example-ij"
+        )
+        for bad in ("has/slash", "has space", "has%25", "\u00e9xample", "", "-leading"):
+            with self.subTest(slug=bad):
+                with self.assertRaises(collector.CollectError):
+                    collector.canonical_slug_for_identity(bad)
 
 
 class TransportFailureTests(CollectorTestCase):
