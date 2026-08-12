@@ -1,46 +1,9 @@
 {
-  "_comment": [
-    "EXAMPLE ONLY. The real watch config lives outside this repository:",
-    "  development : ~/.config/bb-monitor/bugcrowd-auth-watch.json",
-    "  production  : /etc/bb-toolkit/providers/bugcrowd-watch.json",
-    "Both must be mode 0600 and owned by the operator.",
-    "",
-    "It stays out of git because the same mechanism is meant to carry",
-    "private and invite programs later, and a slug-to-UUID map is then a",
-    "statement about what an account can see. Treating it as confidential",
-    "from the start avoids migrating it under pressure afterwards.",
-    "",
-    "Never put cookies, tokens or headers here. The collector reads the",
-    "session separately, from the auth-harness profile named by",
-    "account_alias, and refuses any config field beyond the four below.",
-    "",
-    "The UUIDs here are placeholders and resolve to nothing. Copy this file",
-    "to one of the paths above and replace them with values read from the",
-    "engagement brief request in the browser.",
-    "",
-    "This _comment key is documentation for a human copying the file. The",
-    "collector rejects it: the real config carries schema_version and watch",
-    "and nothing else."
-  ],
-  "schema_version": 1,
-  "watch": [
+  "schema_version": 2,
+  "accounts": [
     {
       "account_alias": "bugcrowd-a",
-      "slug": "example-program-one",
-      "uuid": "00000000-0000-4000-8000-000000000001",
       "enabled": true
-    },
-    {
-      "account_alias": "bugcrowd-a",
-      "slug": "example-program-two",
-      "uuid": "00000000-0000-4000-8000-000000000002",
-      "enabled": true
-    },
-    {
-      "account_alias": "bugcrowd-a",
-      "slug": "example-program-three",
-      "uuid": "00000000-0000-4000-8000-000000000003",
-      "enabled": false
     }
   ]
 }
