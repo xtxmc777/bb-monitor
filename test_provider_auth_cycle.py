@@ -190,7 +190,8 @@ class CycleTestCase(unittest.TestCase):
         cycle._collector.prepare_store = collector_stub.prepare_store
         return catalog_stub, collector_stub
 
-    def run_cycle(self, *, batch_size=2, account=ALIAS, observed_at=None):
+    def run_cycle(self, *, batch_size=2, account=ALIAS, observed_at=None,
+                  completed_at=None):
         return cycle.run_cycle(
             config_path=self.config,
             account_alias=account,
@@ -199,6 +200,12 @@ class CycleTestCase(unittest.TestCase):
             toolkit_root=self.directory / "toolkit",
             auth_root=self.directory / "auth",
             observed_at=observed_at or "2026-08-12T10:00:00.000Z",
+            # These tests drive a synthetic clock. Defaulting completion to
+            # the cycle's own instant keeps every existing case deterministic;
+            # the cases that care about ordering pass an explicit value.
+            completed_at=completed_at
+            or observed_at
+            or "2026-08-12T10:00:00.000Z",
         )
 
     def paths(self):
@@ -1534,6 +1541,108 @@ class FailureTelemetryTests(CycleTestCase):
         self.assertEqual(
             cycle._rotation.summary(self.rotation_state())["pending_count"], 4
         )
+
+
+class CompletionTimestampTests(CycleTestCase):
+    """When a batch is recorded as finishing, and why it matters."""
+
+    def test_a_fresh_sweep_records_completion_after_its_own_epoch(self):
+        """The live failure: cycle start predates the catalog it fetches.
+
+        T0 is when the cycle began, T1 the epoch of a catalog fetched during
+        it, T2 when the batch finished. Stamping the batch T0 made it arrive
+        before its own sweep started, and rotation refused it.
+        """
+
+        T0 = "2026-08-13T07:38:22.000Z"
+        T1 = "2026-08-13T07:38:24.081Z"
+        T2 = "2026-08-13T07:39:10.000Z"
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3"], observed_at=T1)]),
+            CollectorStub(),
+        )
+
+        report = self.run_cycle(batch_size=2, observed_at=T0, completed_at=T2)
+
+        self.assertEqual(report["status"], "CYCLE_COMPLETE")
+        self.assertEqual(report["sweep_epoch"], T1)
+        self.assertEqual(report["attempted_count"], 2)
+        self.assertEqual(report["pending_after"], 1)
+
+        stamps = {
+            entry["last_attempt_at"]
+            for entry in self.rotation_state()["programs"].values()
+            if entry["last_attempt_at"]
+        }
+        self.assertEqual(stamps, {T2})
+        self.assertNotIn(T0, stamps, "the start of the cycle is not a result")
+        for stamp in stamps:
+            self.assertGreaterEqual(stamp, T1)
+
+    def test_a_reused_sweep_still_applies_normally(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3", "p4"])]),
+            CollectorStub(),
+        )
+        self.run_cycle(batch_size=2)
+
+        catalog, collector = self.install(CatalogStub([]), CollectorStub())
+        report = self.run_cycle(
+            batch_size=2,
+            observed_at="2026-08-12T11:00:00.000Z",
+            completed_at="2026-08-12T11:05:00.000Z",
+        )
+
+        self.assertEqual(catalog.calls, 0)
+        self.assertEqual(report["catalog_action"], "REUSED")
+        self.assertEqual(report["status"], "CYCLE_COMPLETE")
+        self.assertEqual(report["attempted_count"], 2)
+        stamps = {
+            entry["last_attempt_at"]
+            for entry in self.rotation_state()["programs"].values()
+            if entry["last_attempt_at"]
+        }
+        self.assertIn("2026-08-12T11:05:00.000Z", stamps)
+
+    def test_a_clock_that_ran_backwards_fails_closed(self):
+        """No clamping, no fabricated time: rotation stays authoritative."""
+
+        T0 = "2026-08-13T07:38:22.000Z"
+        T1 = "2026-08-13T07:38:24.081Z"
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"], observed_at=T1)]),
+            CollectorStub(),
+        )
+
+        report = self.run_cycle(batch_size=2, observed_at=T0, completed_at=T0)
+
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["reason_code"], "rotation_apply_failed")
+        self.assertEqual(report["attempted_count"], 2)
+        # The batch ran but nothing was recorded, so it simply repeats.
+        state = self.rotation_state()
+        self.assertEqual(
+            cycle._rotation.summary(state)["pending_count"], 2
+        )
+        self.assertNotIn("Rotation", json.dumps(report))
+
+    def test_a_rotation_apply_failure_is_bounded_and_non_success(self):
+        T0 = "2026-08-13T07:38:22.000Z"
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1"],
+                                          observed_at="2026-08-13T07:38:24.081Z")]),
+            CollectorStub(),
+        )
+
+        report = self.run_cycle(batch_size=1, observed_at=T0, completed_at=T0)
+
+        self.assertIn(report["reason_code"], cycle.REASON_CODES)
+        self.assertNotEqual(report["status"], "CYCLE_COMPLETE")
+        rendered = json.dumps(report)
+        for value in ("p1", "Traceback", "RotationError", "completed_at_invalid"):
+            self.assertNotIn(value, rendered)
 
 
 class PrivacyTests(CycleTestCase):

@@ -86,6 +86,9 @@ REASON_CODES = frozenset(
         "batch_aborted",
         "rotation_state_unavailable",
         "rotation_state_write_failed",
+        # The batch ran, but rotation refused to record it. Nothing is
+        # applied, so the batch simply repeats.
+        "rotation_apply_failed",
         # The session was already dead before this cycle sent a program
         # anywhere, or it died while the batch was running. Either way no
         # attempt is recorded: a program that failed because we were logged
@@ -575,6 +578,7 @@ def run_cycle(
     toolkit_root=None,
     auth_root=None,
     observed_at=None,
+    completed_at=None,
 ):
     """One bounded cycle for one account. Returns a bounded report."""
 
@@ -618,13 +622,14 @@ def run_cycle(
             toolkit_root=resolved_toolkit,
             auth_root=resolved_auth,
             stamp=stamp,
+            completed_at=completed_at,
         )
     finally:
         lock.__exit__()
 
 
 def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
-                stamp):
+                stamp, completed_at=None):
     try:
         state = _rotation.load_private_state(paths["rotation"])
     except _rotation.RotationError:
@@ -822,17 +827,41 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
             **_outcome_counts(outcomes),
         )
 
-    updated = _rotation.apply_completed_batch(
-        base,
-        batch,
-        # The rotation contract accepts exactly two keys, and widening it for
-        # a diagnostic would be the wrong place to spend that change.
-        [
-            {"canonical_slug": row["canonical_slug"], "outcome": row["outcome"]}
-            for row in outcomes
-        ],
-        stamp,
-    )
+    # Read after the batch, not at cycle start. On a fresh sweep the epoch
+    # comes from a catalog fetched *during* this cycle, so a start-of-cycle
+    # stamp predates it and rotation rightly refuses the batch as arriving
+    # before its own sweep began. What is being recorded is when the attempts
+    # finished, so that is when the clock is read.
+    finished_at = completed_at if completed_at is not None else _utc_now()
+
+    try:
+        updated = _rotation.apply_completed_batch(
+            base,
+            batch,
+            # The rotation contract accepts exactly two keys, and widening it
+            # for a diagnostic would be the wrong place to spend that change.
+            [
+                {"canonical_slug": row["canonical_slug"], "outcome": row["outcome"]}
+                for row in outcomes
+            ],
+            finished_at,
+        )
+    except _rotation.RotationError:
+        # A clock that ran backwards past the sweep epoch lands here, and so
+        # would any other rotation contract failure. Nothing is applied and
+        # the batch repeats; that is a bounded cycle failure, not an
+        # unclassified crash, and no exception text reaches the report.
+        return _failure(
+            "rotation_apply_failed",
+            account_alias=account_alias,
+            attempted_count=progress["started"],
+            auth_preflight=preflight,
+            batch_requested=batch_size,
+            catalog_action=catalog_action,
+            catalog_request_count=catalog_requests,
+            pending_before=pending_before,
+            **_outcome_counts(outcomes),
+        )
     try:
         _rotation.write_private_state(updated, paths["rotation"])
     except _rotation.RotationError:
