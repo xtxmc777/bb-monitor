@@ -126,6 +126,12 @@ REASON_CODES = frozenset(
         "normalizer_execution_failed",
         "normalizer_output_invalid",
         "normalizer_rejected",
+        # The normalizer refused the document, but its refusal did not arrive
+        # in the closed form the reject protocol promises. The refusal itself
+        # is still believed -- the document is not normalized either way --
+        # but nothing may be reported about *why*, so it is not folded in with
+        # the rejections whose reason is known.
+        "normalizer_reject_evidence_invalid",
         "not_found",
         "persistence_failed",
         "redirect_not_followed",
@@ -134,6 +140,46 @@ REASON_CODES = frozenset(
         "transport_timeout",
     }
 )
+
+# Exit 3 from the normalizer means "refused", and the reject protocol renders
+# exactly one of two closed lines to say which kind of refusal it was. Both are
+# reproduced here rather than imported: the normalizer runs as a subprocess
+# under its own pinned toolkit root, and this process does not load toolkit
+# code. `test_the_mirrored_reject_table_matches_the_toolkit` reads the pinned
+# toolkit's own table and fails if this copy drifts from it.
+NORMALIZER_DRIFT_LINE = (
+    "BLOCKED: FORMAT_DRIFT: reviewed_provider_schema_rejected"
+)
+BLOCKED_CODE_PREFIX = "BLOCKED_CODE: "
+
+# The document no longer has the reviewed critical shape. It carries no
+# subreason because drift is not attributed to one field.
+NORMALIZER_FORMAT_DRIFT = "format_drift"
+
+# reason -> the subreasons that reason may carry. A reason may also arrive
+# alone: the renderer drops a subreason it cannot vouch for, and
+# `provider_contract_rejected` never has one.
+NORMALIZER_REJECTION_SUBREASONS = {
+    NORMALIZER_FORMAT_DRIFT: frozenset(),
+    "provider_contract_rejected": frozenset(),
+    "provider_metadata_rejected": frozenset(
+        {"metadata_control_rejected", "metadata_too_long"}
+    ),
+    "provider_program_identity_collision": frozenset(
+        {"duplicate_provider_program_key"}
+    ),
+    "provider_scope_membership_conflict": frozenset({"in_out_conflict"}),
+    "provider_target_canonicalization_rejected": frozenset(
+        {
+            "invalid_dns_host",
+            "invalid_host_label",
+            "invalid_url_host",
+            "unsupported_target_representation",
+            "url_fragment_rejected",
+            "url_scheme_missing",
+        }
+    ),
+}
 
 HTML_PREFIXES = ("<!doctype html", "<html", "<head", "<body")
 
@@ -847,12 +893,68 @@ def probe_entry_auth(entry, *, auth_root, spool_root=None):
             jar_path.unlink(missing_ok=True)
 
 
+def read_rejection_evidence(stderr_path):
+    """Read one refusal from normalizer stderr. Returns (reason, subreason).
+
+    Returns None when the evidence is anything other than exactly one
+    reviewed line. That is the whole point: the caller may report only what
+    the closed protocol promised, so an unrecognised line, a second
+    conflicting line, or an unknown code is not narrowed down, guessed at, or
+    passed through -- it is refused, and the caller says only that the reason
+    is unavailable. No text read here ever reaches a return value.
+    """
+
+    try:
+        text = stderr_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+
+    found = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line == NORMALIZER_DRIFT_LINE:
+            candidate = (NORMALIZER_FORMAT_DRIFT, None)
+        elif line.startswith(BLOCKED_CODE_PREFIX):
+            payload = line[len(BLOCKED_CODE_PREFIX):]
+            reason, separator, subreason = payload.partition(";")
+            if not separator:
+                subreason = None
+            elif not subreason or ";" in subreason:
+                # `reason;` and `reason;a;b` are both malformed. Reading the
+                # first field of a line whose shape is unknown would be
+                # reading a line this parser does not understand.
+                return None
+            if reason not in NORMALIZER_REJECTION_SUBREASONS:
+                return None
+            if (
+                subreason is not None
+                and subreason not in NORMALIZER_REJECTION_SUBREASONS[reason]
+            ):
+                return None
+            candidate = (reason, subreason)
+        else:
+            # Ordinary noise: the protocol reserves these two prefixes and
+            # says nothing about the rest of the stream.
+            continue
+
+        if found is not None and found != candidate:
+            # Two refusals that disagree. Neither is the reason.
+            return None
+        found = candidate
+
+    return found
+
+
 def normalize_brief(entry, *, body_path, output_path, fetched_at, spool, toolkit_root):
-    """Run the offline normalizer as a bounded subprocess."""
+    """Run the offline normalizer as a bounded subprocess.
+
+    Returns `(reason_code, normalizer_reason, normalizer_subreason)`. The
+    last two are set only for a refusal whose closed reason was readable.
+    """
 
     normalizer = toolkit_root / NORMALIZER_RELATIVE
     if not normalizer.is_file():
-        return "normalizer_execution_failed"
+        return "normalizer_execution_failed", None, None
 
     argv = [
         str(PYTHON),
@@ -867,24 +969,35 @@ def normalize_brief(entry, *, body_path, output_path, fetched_at, spool, toolkit
         SCHEMA_VARIANT,
         str(body_path),
     ]
+    stderr_path = spool / "normalizer-stderr.txt"
     outcome = _run(
         argv,
         stdout_path=output_path,
-        stderr_path=spool / "normalizer-stderr.txt",
+        stderr_path=stderr_path,
         timeout=NORMALIZER_TIMEOUT_SECONDS,
         stdout_limit=MAX_NORMALIZER_STDOUT_BYTES,
         environment=_minimal_environment(python=True),
         spool=spool,
     )
     if outcome.timed_out or outcome.spawn_failed:
-        return "normalizer_execution_failed"
+        return "normalizer_execution_failed", None, None
     if outcome.stdout_too_large:
-        return "normalizer_output_invalid"
+        return "normalizer_output_invalid", None, None
     if outcome.returncode == 3:
         # The closed provider reject protocol: drift or a controlled reject.
-        return "normalizer_rejected"
+        # Which of the two, and on what grounds, is the one thing an operator
+        # cannot otherwise learn without looking at a program, so it is read
+        # here -- and only from the reviewed line.
+        if outcome.stderr_too_large:
+            # The stream was cut at its bound, so any line in it may be a
+            # fragment. Nothing read from it can be trusted to be whole.
+            return "normalizer_reject_evidence_invalid", None, None
+        evidence = read_rejection_evidence(stderr_path)
+        if evidence is None:
+            return "normalizer_reject_evidence_invalid", None, None
+        return "normalizer_rejected", evidence[0], evidence[1]
     if outcome.returncode != 0:
-        return "normalizer_execution_failed"
+        return "normalizer_execution_failed", None, None
 
     try:
         output_path.chmod(FILE_MODE)
@@ -893,7 +1006,7 @@ def normalize_brief(entry, *, body_path, output_path, fetched_at, spool, toolkit
             label="normalizer output",
         )
     except (OSError, UnicodeError, CollectError):
-        return "normalizer_output_invalid"
+        return "normalizer_output_invalid", None, None
 
     if (
         not isinstance(document, dict)
@@ -902,9 +1015,9 @@ def normalize_brief(entry, *, body_path, output_path, fetched_at, spool, toolkit
         or document.get("source_id") != source_id_for(entry)
         or document.get("schema_variant") != SCHEMA_VARIANT
     ):
-        return "normalizer_output_invalid"
+        return "normalizer_output_invalid", None, None
 
-    return None
+    return None, None, None
 
 
 def persist_observation(
@@ -997,7 +1110,8 @@ def prepare_store(store_root, *, spool, toolkit_root):
         raise CollectError("shadow observation store could not be prepared")
 
 
-def _failed(entry, *, reason_code, http_code=None, byte_count=0, raw_sha256=None):
+def _failed(entry, *, reason_code, http_code=None, byte_count=0, raw_sha256=None,
+            normalizer_reason=None, normalizer_subreason=None):
     if reason_code not in REASON_CODES:
         raise CollectError("collector produced an unreviewed reason code")
     return {
@@ -1007,6 +1121,10 @@ def _failed(entry, *, reason_code, http_code=None, byte_count=0, raw_sha256=None
         "account_alias": entry["account_alias"],
         "byte_count": byte_count,
         "http_code": http_code,
+        # Present on every result, set only for a refusal whose closed reason
+        # was readable. Both are codes from the table above, never text.
+        "normalizer_reason_code": normalizer_reason,
+        "normalizer_subreason_code": normalizer_subreason,
         "raw_sha256": raw_sha256,
         "reason_code": reason_code,
         "receipt": RECEIPT_NONE,
@@ -1102,7 +1220,7 @@ def collect_entry(
                 raw_sha256=raw_sha256,
             )
 
-        reason = normalize_brief(
+        reason, normalizer_reason, normalizer_subreason = normalize_brief(
             entry,
             body_path=body_path,
             output_path=observation_path,
@@ -1117,6 +1235,8 @@ def collect_entry(
                 http_code=http_code,
                 byte_count=byte_count,
                 raw_sha256=raw_sha256,
+                normalizer_reason=normalizer_reason,
+                normalizer_subreason=normalizer_subreason,
             )
 
         reason, receipt_id = persist_observation(
@@ -1144,6 +1264,8 @@ def collect_entry(
         "account_alias": entry["account_alias"],
         "byte_count": byte_count,
         "http_code": http_code,
+        "normalizer_reason_code": None,
+        "normalizer_subreason_code": None,
         "raw_sha256": raw_sha256,
         "reason_code": None,
         "receipt": "WRITTEN",

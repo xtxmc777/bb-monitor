@@ -103,9 +103,11 @@ class CollectorStub:
     """Stands in for collect_entry, recording each program it was given."""
 
     def __init__(self, outcomes=None, explode_on=None, auth_failure_on=None,
-                 reason_codes=None):
+                 reason_codes=None, rejections=None):
         self.outcomes = dict(outcomes or {})
         self.reason_codes = dict(reason_codes or {})
+        # slug -> (normalizer_reason, normalizer_subreason)
+        self.rejections = dict(rejections or {})
         self.explode_on = explode_on
         # `__first__` means whichever program the batch reaches first.
         self.auth_failure_on = auth_failure_on
@@ -135,9 +137,12 @@ class CollectorStub:
                 "status": "SOURCE_FAILED",
             }
         status = self.outcomes.get(raw, "OBSERVED")
+        rejection = self.rejections.get(raw) or (None, None)
         return {
             "accepted_state": "NOT_EVALUATED",
             "account_alias": entry["account_alias"],
+            "normalizer_reason_code": rejection[0],
+            "normalizer_subreason_code": rejection[1],
             "reason_code": self.reason_codes.get(raw) or (
                 None if status == "OBSERVED" else "transport_error"),
             "receipt": "WRITTEN" if status == "OBSERVED" else "NONE",
@@ -214,6 +219,23 @@ class CycleTestCase(unittest.TestCase):
     def rotation_state(self):
         return cycle._rotation.load_private_state(self.paths()["rotation"])
 
+
+    def sequenced_probe(self, verdicts):
+        """An oracle returning each verdict in turn, recording every call."""
+
+        seen = []
+        original = cycle._collector.probe_entry_auth
+
+        def stub(entry, **_kwargs):
+            verdict = verdicts[len(seen)] if len(seen) < len(verdicts) else verdicts[-1]
+            seen.append(verdict)
+            return verdict
+
+        cycle._collector.probe_entry_auth = stub
+        self.addCleanup(
+            lambda: setattr(cycle._collector, "probe_entry_auth", original)
+        )
+        return seen
 
 class ConfigTests(CycleTestCase):
     def test_a_valid_v2_config_names_one_enabled_account(self):
@@ -903,23 +925,6 @@ class AuthGuardTests(CycleTestCase):
         state = self.rotation_state()
         self.assertEqual(state["programs"]["p3"]["last_outcome"], "SOURCE_FAILED")
         self.assertIsNotNone(state["programs"]["p3"]["last_attempt_at"])
-
-    def sequenced_probe(self, verdicts):
-        """An oracle returning each verdict in turn, recording every call."""
-
-        seen = []
-        original = cycle._collector.probe_entry_auth
-
-        def stub(entry, **_kwargs):
-            verdict = verdicts[len(seen)] if len(seen) < len(verdicts) else verdicts[-1]
-            seen.append(verdict)
-            return verdict
-
-        cycle._collector.probe_entry_auth = stub
-        self.addCleanup(
-            lambda: setattr(cycle._collector, "probe_entry_auth", original)
-        )
-        return seen
 
     def test_a_program_local_403_is_confirmed_and_does_not_deadlock(self):
         """The probe says the session is fine, so the 403 belongs to p3."""
@@ -1692,6 +1697,7 @@ class PrivacyTests(CycleTestCase):
                 "cycle_schema_version", "native_program_count",
                 "non_native_count", "observed_count", "pending_after",
                 "pending_before", "raw_total_count", "reason_code",
+                "normalizer_rejection_reason_counts",
                 "source_failed_count", "source_failed_reason_counts",
                 "status", "sweep_complete",
                 "sweep_epoch",
@@ -1724,6 +1730,247 @@ class CollectorBoundaryTests(unittest.TestCase):
             {cycle._collector.STATUS_OBSERVED,
              cycle._collector.STATUS_SOURCE_FAILED},
             set(cycle._rotation.OUTCOMES),
+        )
+
+
+class NormalizerRejectionHistogramTests(CycleTestCase):
+    """Why the normalizer refused, aggregated and stripped of identity."""
+
+    def test_the_batch_reports_both_histograms_side_by_side(self):
+        """The §10 batch: two of one refusal, one of another, one unrelated."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["a", "b", "c", "d", "e"])]),
+            CollectorStub(
+                outcomes={
+                    "a": "SOURCE_FAILED",
+                    "c": "SOURCE_FAILED",
+                    "d": "SOURCE_FAILED",
+                    "e": "SOURCE_FAILED",
+                },
+                reason_codes={
+                    "a": "normalizer_rejected",
+                    "c": "normalizer_rejected",
+                    "d": "normalizer_rejected",
+                    "e": "transport_timeout",
+                },
+                rejections={
+                    "a": ("provider_target_canonicalization_rejected", "invalid_url_host"),
+                    "c": ("provider_target_canonicalization_rejected", "invalid_url_host"),
+                    "d": ("provider_metadata_rejected", "metadata_too_long"),
+                },
+            ),
+        )
+
+        report = self.run_cycle(batch_size=5)
+
+        self.assertEqual(report["attempted_count"], 5)
+        self.assertEqual(report["observed_count"], 1)
+        self.assertEqual(report["source_failed_count"], 4)
+        self.assertEqual(
+            report["source_failed_reason_counts"],
+            {"normalizer_rejected": 3, "transport_timeout": 1},
+        )
+        self.assertEqual(
+            report["normalizer_rejection_reason_counts"],
+            {
+                "provider_target_canonicalization_rejected;invalid_url_host": 2,
+                "provider_metadata_rejected;metadata_too_long": 1,
+            },
+        )
+        rendered = json.dumps(report)
+        for value in ("a", "c", "d", "e", "source_id", "slug"):
+            self.assertNotIn(f'"{value}"', rendered)
+
+    def test_the_two_histograms_agree_when_every_reason_was_readable(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED", "p2": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected",
+                              "p2": "normalizer_rejected"},
+                rejections={
+                    "p1": ("format_drift", None),
+                    "p2": ("provider_contract_rejected", None),
+                },
+            ),
+        )
+
+        report = self.run_cycle(batch_size=3)
+
+        self.assertEqual(
+            sum(report["normalizer_rejection_reason_counts"].values()),
+            report["source_failed_reason_counts"]["normalizer_rejected"],
+        )
+
+    def test_a_reason_without_a_subreason_keys_on_the_reason_alone(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected"},
+                rejections={"p1": ("format_drift", None)},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(
+            report["normalizer_rejection_reason_counts"], {"format_drift": 1}
+        )
+
+    def test_an_unreadable_refusal_counts_only_in_the_outer_histogram(self):
+        """`sum(inner) <= outer` -- the invariant when a reason was refused."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED", "p2": "SOURCE_FAILED"},
+                reason_codes={
+                    "p1": "normalizer_reject_evidence_invalid",
+                    "p2": "normalizer_rejected",
+                },
+                rejections={"p2": ("format_drift", None)},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(
+            report["source_failed_reason_counts"],
+            {"normalizer_reject_evidence_invalid": 1, "normalizer_rejected": 1},
+        )
+        self.assertEqual(
+            report["normalizer_rejection_reason_counts"], {"format_drift": 1}
+        )
+        self.assertLessEqual(
+            sum(report["normalizer_rejection_reason_counts"].values()),
+            report["source_failed_count"],
+        )
+
+    def test_a_clean_batch_reports_an_empty_rejection_histogram(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]), CollectorStub()
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["normalizer_rejection_reason_counts"], {})
+
+    def test_an_unreviewed_rejection_reason_is_refused(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected"},
+                rejections={"p1": ("provider_brand_new_reason", None)},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        # Refused inside the batch, which is a bounded cycle failure: nothing
+        # is applied and no unreviewed code reaches the report.
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["reason_code"], "batch_aborted")
+        self.assertNotIn("provider_brand_new_reason", json.dumps(report))
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"], 2
+        )
+
+    def test_an_unreviewed_rejection_subreason_is_refused(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected"},
+                rejections={"p1": ("provider_metadata_rejected", "invented")},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        # Refused inside the batch, which is a bounded cycle failure: nothing
+        # is applied and no unreviewed code reaches the report.
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["reason_code"], "batch_aborted")
+        self.assertNotIn("invented", json.dumps(report))
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"], 2
+        )
+
+    def test_a_subreason_without_a_reason_is_refused(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected"},
+                rejections={"p1": (None, "invalid_url_host")},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        # Refused inside the batch, which is a bounded cycle failure: nothing
+        # is applied and no unreviewed code reaches the report.
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["reason_code"], "batch_aborted")
+        self.assertNotIn("invalid_url_host", json.dumps(report))
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"], 2
+        )
+
+    def test_every_reported_key_comes_from_the_collector_table(self):
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected"},
+                rejections={"p1": ("provider_target_canonicalization_rejected", "url_scheme_missing")},
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+        table = cycle._collector.NORMALIZER_REJECTION_SUBREASONS
+
+        for key in report["normalizer_rejection_reason_counts"]:
+            reason, _, subreason = key.partition(";")
+            self.assertIn(reason, table)
+            if subreason:
+                self.assertIn(subreason, table[reason])
+
+    def test_work_already_done_is_still_counted_when_the_batch_aborts(self):
+        """Two refusals, then an auth abort: the counts describe the work.
+
+        Rotation applies nothing, so the same programs are attempted again
+        next time. What the report says is what this run actually did.
+        """
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED", "p2": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected",
+                              "p2": "normalizer_rejected"},
+                rejections={
+                    "p1": ("format_drift", None),
+                    "p2": ("format_drift", None),
+                },
+                auth_failure_on="p3",
+            ),
+        )
+        # Preflight passes; the confirming probe then finds the session gone.
+        self.sequenced_probe([cycle._collector.AUTH_OK, "auth_required"])
+
+        report = self.run_cycle(batch_size=3)
+
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["attempted_count"], 3)
+        self.assertEqual(
+            report["normalizer_rejection_reason_counts"], {"format_drift": 2}
+        )
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"], 3
         )
 
 

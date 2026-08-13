@@ -455,6 +455,49 @@ def _trusted_auth(view, *, account_alias, auth_root):
     return "auth_oracle_unavailable"
 
 
+def _reviewed_rejection(result):
+    """The refusal codes on one collector result, checked against its table.
+
+    The collector already refuses to report a refusal it could not read, so
+    anything here is either absent or a reviewed pair. Checking it again is
+    cheap and keeps the rule that no code reaches a report on the strength of
+    another module having promised to be careful.
+    """
+
+    reason = result.get("normalizer_reason_code")
+    subreason = result.get("normalizer_subreason_code")
+
+    if reason is None:
+        if subreason is not None:
+            raise CycleError("collector reported a subreason without a reason")
+        return None, None
+
+    subreasons = _collector.NORMALIZER_REJECTION_SUBREASONS.get(reason)
+    if subreasons is None or (
+        subreason is not None and subreason not in subreasons
+    ):
+        raise CycleError("collector returned an unreviewed rejection code")
+
+    return reason, subreason
+
+
+def _rejection_key(row):
+    """The closed refusal a rejected program reported, as one histogram key.
+
+    `reason;subreason`, or a bare `reason` where the protocol renders none.
+    The key is exactly the payload the normalizer emitted, so the histogram
+    reads the same as the line it came from and nothing has to be recombined
+    to compare the two.
+    """
+
+    reason = row.get("normalizer_reason")
+    if reason is None:
+        return None
+
+    subreason = row.get("normalizer_subreason")
+    return reason if subreason is None else f"{reason};{subreason}"
+
+
 def _outcome_counts(outcomes):
     """Structured verdicts the collector actually returned.
 
@@ -473,12 +516,17 @@ def _outcome_counts(outcomes):
         1 for row in outcomes if row["outcome"] == _rotation.OUTCOME_OBSERVED
     )
     reasons = {}
+    rejections = {}
     for row in outcomes:
         if row["outcome"] == _rotation.OUTCOME_SOURCE_FAILED:
             reason = row["reason_code"]
             reasons[reason] = reasons.get(reason, 0) + 1
+            key = _rejection_key(row)
+            if key is not None:
+                rejections[key] = rejections.get(key, 0) + 1
 
     return {
+        "normalizer_rejection_reason_counts": rejections,
         "observed_count": observed,
         "source_failed_count": len(outcomes) - observed,
         "source_failed_reason_counts": reasons,
@@ -532,6 +580,9 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                 # attempt. An unrecognised status is not silently a failure.
                 raise CycleError("collector returned an unreviewed status")
             reason_code = result.get("reason_code")
+            normalizer_reason, normalizer_subreason = _reviewed_rejection(
+                result
+            )
             if status == _rotation.OUTCOME_SOURCE_FAILED:
                 if reason_code not in _collector.REASON_CODES:
                     # Every failure the collector reports comes from its own
@@ -562,9 +613,11 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                     "canonical_slug": record["canonical_slug"],
                     "outcome": status,
                     # Internal only: the rotation module is handed a copy
-                    # without it, and only the aggregated histogram is ever
-                    # reported.
+                    # without them, and only the aggregated histograms are
+                    # ever reported.
                     "reason_code": reason_code,
+                    "normalizer_reason": normalizer_reason,
+                    "normalizer_subreason": normalizer_subreason,
                 }
             )
 

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -306,7 +307,7 @@ class CollectorTestCase(unittest.TestCase):
         self.scenarios[slug] = spec
         return slug
 
-    def collect(self, entries, *, store_root=None):
+    def collect(self, entries, *, store_root=None, toolkit_root=None):
         for entry in entries:
             self.scenarios.setdefault(entry["slug"], ok_scenario())
         os.environ["BB_CURL_PATH"] = str(
@@ -318,7 +319,7 @@ class CollectorTestCase(unittest.TestCase):
             store_root=store_root or self.store_root,
             run_id=RUN_ID,
             toolkit_head=TOOLKIT_HEAD,
-            toolkit_root=TOOLKIT_ROOT,
+            toolkit_root=toolkit_root or TOOLKIT_ROOT,
             auth_root=self.auth_root,
             fetched_at=FETCHED_AT,
         )
@@ -1023,6 +1024,335 @@ class WatchConfigTests(CollectorTestCase):
         ):
             with self.assertRaises(collector.CollectError):
                 collector.brief_url_for(entry, value)
+
+
+# The document shapes below drive the *real* toolkit normalizer, so what they
+# assert is the reject protocol as it actually renders, not as this file
+# believes it renders.
+def brief_with(*, in_scope_name, out_scope_name, description="Excluded."):
+    document = json.loads(json.dumps(BRIEF))
+    document["data"]["scope"][0]["targets"][0]["name"] = in_scope_name
+    document["data"]["scope"][0]["targets"][0]["description"] = description
+    document["data"]["scope"][1]["targets"][0]["name"] = out_scope_name
+    return document
+
+
+NORMALIZER_STUB = """\
+#!/usr/bin/env python3
+# Stand-in normalizer: writes a fixed stderr payload and refuses. Only the
+# refusal *evidence* varies, which is the one thing the parser reads.
+import sys
+from pathlib import Path
+
+sys.stderr.write(Path(__file__).with_name('evidence.txt').read_text())
+raise SystemExit(3)
+"""
+
+
+def write_normalizer_stub(directory, evidence):
+    """A toolkit root whose normalizer emits exactly `evidence` and exits 3.
+
+    Only `normalize_brief` reads this root, and it reads exactly one path
+    inside it, so nothing else has to exist. The store tooling in the same
+    run is driven from the pinned toolkit as usual.
+    """
+
+    root = Path(directory) / "stub-toolkit"
+    binary = root / collector.NORMALIZER_RELATIVE
+    binary.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    binary.write_text(NORMALIZER_STUB, encoding="utf-8")
+    binary.chmod(0o700)
+    binary.with_name("evidence.txt").write_text(evidence, encoding="utf-8")
+    return root
+
+
+class NormalizerRejectionEvidenceTests(CollectorTestCase):
+    """What the collector may report about a refusal, and what it may not."""
+
+    def rejected(self, evidence):
+        """Run the real `normalize_brief` against a normalizer that refuses.
+
+        The refusal reaches the collector as a returncode and a stderr file,
+        which is exactly what this exercises. The pinned toolkit cannot be
+        stood in for wholesale -- the store tooling verifies its own pin --
+        so the substitution is kept to the one binary under test.
+        """
+
+        spool = Path(tempfile.mkdtemp(dir=self.root))
+        body = spool / "brief.json"
+        body.write_text(json.dumps(BRIEF), encoding="utf-8")
+
+        reason, normalizer_reason, subreason = collector.normalize_brief(
+            watch_entry("stubbed"),
+            body_path=body,
+            output_path=spool / "observation.json",
+            fetched_at=FETCHED_AT,
+            spool=spool,
+            toolkit_root=write_normalizer_stub(spool, evidence),
+        )
+        return {
+            "reason_code": reason,
+            "normalizer_reason_code": normalizer_reason,
+            "normalizer_subreason_code": subreason,
+        }
+
+    def test_the_mirrored_reject_table_matches_the_toolkit(self):
+        """The copy in the collector is checked against the pinned original.
+
+        The collector cannot import toolkit code -- the normalizer is a
+        subprocess under its own pinned root, and importing it here would
+        leave bytecode in a worktree whose cleanliness the pin check reads.
+        So the table is duplicated, and this is the guard that the duplicate
+        stays true: the original is read out by a subprocess that writes none.
+        """
+
+        program = (
+            "import json, sys;"
+            "sys.path.insert(0, sys.argv[1]);"
+            "from bbprogram import provider_reject as r;"
+            "print(json.dumps({"
+            "'table': {k: sorted(v)"
+            " for k, v in r.CLOSED_REASON_SUBREASONS.items()},"
+            "'drift': r.FORMAT_DRIFT_LINE}))"
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                program,
+                str(TOOLKIT_ROOT / "program-intelligence"),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        original = json.loads(completed.stdout)
+
+        mirrored = {
+            reason: sorted(subreasons)
+            for reason, subreasons in
+            collector.NORMALIZER_REJECTION_SUBREASONS.items()
+        }
+        # Drift is the collector's own name for the protocol's other closed
+        # line, which carries no reason code of its own.
+        self.assertEqual(mirrored.pop(collector.NORMALIZER_FORMAT_DRIFT), [])
+        self.assertEqual(mirrored, original["table"])
+        self.assertEqual(
+            collector.NORMALIZER_DRIFT_LINE, original["drift"]
+        )
+
+    # A. A real reason with a real subreason, from the real normalizer.
+    def test_a_reviewed_reason_and_subreason_are_reported(self):
+        control = "Excluded.\x07"
+        report = self.collect(
+            [
+                self.scenario(
+                    "controlchar",
+                    {
+                        "list": {
+                            "status": 200,
+                            "doc": listing(
+                                [(CURRENT_UUID, "2026-06-26T16:31:32.866Z")]
+                            ),
+                        },
+                        "brief": {
+                            "status": 200,
+                            "doc": brief_with(
+                                in_scope_name="*.a.example",
+                                out_scope_name="b.a.example",
+                                description=control,
+                            ),
+                        },
+                    },
+                )
+                and watch_entry("controlchar")
+            ]
+        )
+        row = self.only(report)
+
+        self.assertEqual(row["status"], "SOURCE_FAILED")
+        self.assertEqual(row["reason_code"], "normalizer_rejected")
+        self.assertEqual(
+            row["normalizer_reason_code"], "provider_metadata_rejected"
+        )
+        self.assertEqual(
+            row["normalizer_subreason_code"], "metadata_control_rejected"
+        )
+
+    # B. A second reviewed pairing: the protocol's other closed line.
+    def test_format_drift_is_reported_as_its_own_reviewed_reason(self):
+        document = json.loads(json.dumps(BRIEF))
+        document["data"]["scope"] = "not-a-list"
+        report = self.collect(
+            [
+                self.scenario(
+                    "drifted",
+                    {
+                        "list": {
+                            "status": 200,
+                            "doc": listing(
+                                [(CURRENT_UUID, "2026-06-26T16:31:32.866Z")]
+                            ),
+                        },
+                        "brief": {"status": 200, "doc": document},
+                    },
+                )
+                and watch_entry("drifted")
+            ]
+        )
+        row = self.only(report)
+
+        self.assertEqual(row["reason_code"], "normalizer_rejected")
+        self.assertEqual(row["normalizer_reason_code"], "format_drift")
+        self.assertIsNone(row["normalizer_subreason_code"])
+
+    def test_a_reason_rendered_without_a_subreason_is_accepted(self):
+        """The renderer drops a subreason it cannot vouch for; that is valid."""
+
+        row = self.rejected("BLOCKED_CODE: provider_contract_rejected\n")
+
+        self.assertEqual(row["reason_code"], "normalizer_rejected")
+        self.assertEqual(
+            row["normalizer_reason_code"], "provider_contract_rejected"
+        )
+        self.assertIsNone(row["normalizer_subreason_code"])
+
+    # C. Malformed.
+    def test_a_malformed_blocked_code_fails_closed(self):
+        for evidence in (
+            "BLOCKED_CODE: provider_metadata_rejected;\n",
+            "BLOCKED_CODE: provider_metadata_rejected;a;b\n",
+            "BLOCKED_CODE: \n",
+            "BLOCKED_CODE:provider_contract_rejected\n",
+            "BLOCKED: something else entirely\n",
+            "",
+        ):
+            with self.subTest(evidence=evidence):
+                row = self.rejected(evidence)
+
+                self.assertEqual(
+                    row["reason_code"], "normalizer_reject_evidence_invalid"
+                )
+                self.assertIsNone(row["normalizer_reason_code"])
+                self.assertIsNone(row["normalizer_subreason_code"])
+
+    # D. Unknown reason.
+    def test_an_unknown_reason_fails_closed(self):
+        row = self.rejected("BLOCKED_CODE: provider_brand_new_reason\n")
+
+        self.assertEqual(
+            row["reason_code"], "normalizer_reject_evidence_invalid"
+        )
+        self.assertIsNone(row["normalizer_reason_code"])
+
+    # E. Unknown subreason.
+    def test_an_unknown_subreason_fails_closed(self):
+        row = self.rejected(
+            "BLOCKED_CODE: provider_metadata_rejected;metadata_smells_wrong\n"
+        )
+
+        self.assertEqual(
+            row["reason_code"], "normalizer_reject_evidence_invalid"
+        )
+        self.assertIsNone(row["normalizer_reason_code"])
+
+    def test_a_subreason_from_the_wrong_reason_fails_closed(self):
+        """Both codes are reviewed; the pairing is not."""
+
+        row = self.rejected(
+            "BLOCKED_CODE: provider_metadata_rejected;in_out_conflict\n"
+        )
+
+        self.assertEqual(
+            row["reason_code"], "normalizer_reject_evidence_invalid"
+        )
+
+    # F. Conflicting duplicates.
+    def test_conflicting_blocked_codes_fail_closed(self):
+        row = self.rejected(
+            "BLOCKED_CODE: provider_contract_rejected\n"
+            "BLOCKED_CODE: provider_scope_membership_conflict;in_out_conflict\n"
+        )
+
+        self.assertEqual(
+            row["reason_code"], "normalizer_reject_evidence_invalid"
+        )
+        self.assertIsNone(row["normalizer_reason_code"])
+
+    def test_a_repeated_identical_blocked_code_is_not_a_conflict(self):
+        """Two copies of one refusal still name exactly one reason."""
+
+        row = self.rejected(
+            "BLOCKED_CODE: provider_scope_membership_conflict;in_out_conflict\n"
+            "BLOCKED_CODE: provider_scope_membership_conflict;in_out_conflict\n"
+        )
+
+        self.assertEqual(row["reason_code"], "normalizer_rejected")
+        self.assertEqual(
+            row["normalizer_reason_code"],
+            "provider_scope_membership_conflict",
+        )
+        self.assertEqual(row["normalizer_subreason_code"], "in_out_conflict")
+
+    def test_drift_and_a_blocked_code_together_fail_closed(self):
+        row = self.rejected(
+            f"{collector.NORMALIZER_DRIFT_LINE}\n"
+            "BLOCKED_CODE: provider_contract_rejected\n"
+        )
+
+        self.assertEqual(
+            row["reason_code"], "normalizer_reject_evidence_invalid"
+        )
+
+    def test_unrelated_stderr_lines_are_ignored(self):
+        """Only the two reserved prefixes are read; the rest is noise."""
+
+        row = self.rejected(
+            "warning: locale not set\n"
+            "BLOCKED_CODE: provider_contract_rejected\n"
+            "note: done\n"
+        )
+
+        self.assertEqual(
+            row["normalizer_reason_code"], "provider_contract_rejected"
+        )
+
+    # G. Success.
+    def test_a_successful_normalization_reports_no_rejection_codes(self):
+        row = self.only(self.collect([watch_entry("healthy")]))
+
+        self.assertEqual(row["status"], "OBSERVED")
+        self.assertIsNone(row["normalizer_reason_code"])
+        self.assertIsNone(row["normalizer_subreason_code"])
+
+    # H. A failure that never reached the normalizer.
+    def test_an_ordinary_source_failure_reports_no_rejection_codes(self):
+        report = self.collect(
+            [
+                self.scenario("gone", failing_brief(500))
+                and watch_entry("gone")
+            ]
+        )
+        row = self.only(report)
+
+        self.assertEqual(row["status"], "SOURCE_FAILED")
+        self.assertEqual(row["reason_code"], "http_non_2xx")
+        self.assertIsNone(row["normalizer_reason_code"])
+        self.assertIsNone(row["normalizer_subreason_code"])
+
+    def test_no_rejection_text_reaches_the_report(self):
+        """The evidence file is read; none of it is repeated back."""
+
+        row = self.rejected(
+            "BLOCKED_CODE: provider_contract_rejected\n"
+            "detail: target 'private.internal.example' was refused\n"
+        )
+        rendered = json.dumps(row)
+
+        self.assertNotIn("private.internal.example", rendered)
+        self.assertNotIn("detail", rendered)
+        self.assertNotIn("BLOCKED", rendered)
 
 
 if __name__ == "__main__":
