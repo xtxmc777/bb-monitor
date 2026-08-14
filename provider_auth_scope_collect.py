@@ -177,6 +177,9 @@ NORMALIZER_REJECTION_SUBREASONS = {
     ),
     "provider_record_contract_rejected": frozenset(),
     "provider_scope_membership_conflict": frozenset({"in_out_conflict"}),
+    "provider_target_value_rejected": frozenset(
+        {"target_value_control_characters"}
+    ),
     "provider_snapshot_contract_rejected": frozenset(
         {"duplicate_scope_membership"}
     ),

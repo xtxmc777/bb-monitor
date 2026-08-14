@@ -1247,6 +1247,44 @@ class NormalizerRejectionEvidenceTests(CollectorTestCase):
         self.assertIsNone(row["normalizer_reason_code"])
         self.assertIsNone(row["normalizer_subreason_code"])
 
+    def test_a_target_with_a_control_character_no_longer_fails_the_brief(self):
+        """The last whole-document loss in the historical failure set.
+
+        The target is still refused -- it cannot be represented anywhere
+        without inventing an asset the provider never published -- but it
+        is refused alone, and the rest of the brief is collected.
+        """
+
+        report = self.collect(
+            [
+                self.scenario(
+                    "controlvalue",
+                    {
+                        "list": {
+                            "status": 200,
+                            "doc": listing(
+                                [(CURRENT_UUID, "2026-06-26T16:31:32.866Z")]
+                            ),
+                        },
+                        "brief": {
+                            "status": 200,
+                            "doc": brief_with(
+                                in_scope_name="bad\tvalue.example",
+                                out_scope_name="b.a.example",
+                            ),
+                        },
+                    },
+                )
+                and watch_entry("controlvalue")
+            ]
+        )
+        row = self.only(report)
+
+        self.assertEqual(row["status"], "OBSERVED")
+        self.assertIsNone(row["reason_code"])
+        self.assertIsNone(row["normalizer_reason_code"])
+        self.assertIsNone(row["normalizer_subreason_code"])
+
     def test_one_identity_claimed_both_ways_stays_a_reviewed_conflict(self):
         """Merging agreement is not the same as resolving a contradiction.
 

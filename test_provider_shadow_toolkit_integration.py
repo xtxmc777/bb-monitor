@@ -81,7 +81,7 @@ class PinnedToolkitIntegrationTests(unittest.TestCase):
         self.assertEqual(toolkit_bytecode_paths(), [])
         self.assertEqual(
             shadow.TOOLKIT_HEAD,
-            "efabeea3e877388e9c14a4f1340d34665f59f7fd",
+            "26400ba83df19acc0217282df32d050fb337158b",
         )
         sources = shadow.load_registry()
         self.assertEqual(len(sources), 6)
