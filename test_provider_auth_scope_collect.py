@@ -1207,20 +1207,57 @@ class NormalizerRejectionEvidenceTests(CollectorTestCase):
         self.assertEqual(row["normalizer_reason_code"], "format_drift")
         self.assertIsNone(row["normalizer_subreason_code"])
 
-    # B2. The stage taxonomy, end to end, from the real normalizer.
-    def test_one_identity_listed_twice_is_reported_as_a_snapshot_rejection(self):
-        """The shape that made 18 of 19 losses anonymous, now named.
+    # B2. The two halves of the duplicate-membership class, end to end,
+    # from the real normalizer under the pinned toolkit.
+    def test_one_identity_repeated_in_one_membership_is_observed(self):
+        """A brief that lists a target twice is now an observation.
 
-        One canonical identity under one program, in scope and out, is
-        refused by the snapshot builder. Before stage attribution this
-        arrived as `provider_contract_rejected` and said nothing about
-        where or why.
+        This is the shape that cost 13 of 250 programs their whole scope.
+        The reviewed coalescer merges what is already identical after
+        canonicalization, so the program is collected instead of refused.
+        """
+
+        document = brief_with(
+            in_scope_name="*.a.example", out_scope_name="b.a.example"
+        )
+        group = document["data"]["scope"][0]
+        group["targets"].append(json.loads(json.dumps(group["targets"][0])))
+
+        report = self.collect(
+            [
+                self.scenario(
+                    "repeated",
+                    {
+                        "list": {
+                            "status": 200,
+                            "doc": listing(
+                                [(CURRENT_UUID, "2026-06-26T16:31:32.866Z")]
+                            ),
+                        },
+                        "brief": {"status": 200, "doc": document},
+                    },
+                )
+                and watch_entry("repeated")
+            ]
+        )
+        row = self.only(report)
+
+        self.assertEqual(row["status"], "OBSERVED")
+        self.assertIsNone(row["reason_code"])
+        self.assertIsNone(row["normalizer_reason_code"])
+        self.assertIsNone(row["normalizer_subreason_code"])
+
+    def test_one_identity_claimed_both_ways_stays_a_reviewed_conflict(self):
+        """Merging agreement is not the same as resolving a contradiction.
+
+        In scope and out of scope at once is refused, with the reason the
+        protocol has always had for it. Coalescing does not soften this.
         """
 
         report = self.collect(
             [
                 self.scenario(
-                    "duplicated",
+                    "contradicted",
                     {
                         "list": {
                             "status": 200,
@@ -1237,7 +1274,7 @@ class NormalizerRejectionEvidenceTests(CollectorTestCase):
                         },
                     },
                 )
-                and watch_entry("duplicated")
+                and watch_entry("contradicted")
             ]
         )
         row = self.only(report)
@@ -1246,11 +1283,9 @@ class NormalizerRejectionEvidenceTests(CollectorTestCase):
         self.assertEqual(row["reason_code"], "normalizer_rejected")
         self.assertEqual(
             row["normalizer_reason_code"],
-            "provider_snapshot_contract_rejected",
+            "provider_scope_membership_conflict",
         )
-        self.assertEqual(
-            row["normalizer_subreason_code"], "duplicate_scope_membership"
-        )
+        self.assertEqual(row["normalizer_subreason_code"], "in_out_conflict")
 
     def test_every_stage_reason_is_reported_bare(self):
         """Three of the four stages never carry a subreason at all."""
