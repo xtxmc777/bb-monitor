@@ -1939,6 +1939,85 @@ class NormalizerRejectionHistogramTests(CycleTestCase):
             if subreason:
                 self.assertIn(subreason, table[reason])
 
+    def test_the_stage_taxonomy_reaches_the_histogram_intact(self):
+        """Four stages and one stage subreason, keyed the same way as the rest.
+
+        The point of the taxonomy is that a distribution can now be read
+        off one cycle report: which stage refused, and how often. A key
+        that collapsed two stages into one would defeat that silently.
+        """
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2", "p3", "p4", "p5"])]),
+            CollectorStub(
+                outcomes={
+                    "p1": "SOURCE_FAILED",
+                    "p2": "SOURCE_FAILED",
+                    "p3": "SOURCE_FAILED",
+                    "p4": "SOURCE_FAILED",
+                    "p5": "SOURCE_FAILED",
+                },
+                reason_codes={
+                    name: "normalizer_rejected"
+                    for name in ("p1", "p2", "p3", "p4", "p5")
+                },
+                rejections={
+                    "p1": ("provider_snapshot_contract_rejected",
+                           "duplicate_scope_membership"),
+                    "p2": ("provider_snapshot_contract_rejected",
+                           "duplicate_scope_membership"),
+                    "p3": ("provider_snapshot_contract_rejected", None),
+                    "p4": ("provider_document_contract_rejected", None),
+                    "p5": ("provider_adapter_binding_rejected", None),
+                },
+            ),
+        )
+
+        report = self.run_cycle(batch_size=5)
+
+        self.assertEqual(
+            report["source_failed_reason_counts"],
+            {"normalizer_rejected": 5},
+        )
+        self.assertEqual(
+            report["normalizer_rejection_reason_counts"],
+            {
+                "provider_snapshot_contract_rejected;"
+                "duplicate_scope_membership": 2,
+                "provider_snapshot_contract_rejected": 1,
+                "provider_document_contract_rejected": 1,
+                "provider_adapter_binding_rejected": 1,
+            },
+        )
+        self.assertEqual(
+            sum(report["normalizer_rejection_reason_counts"].values()),
+            report["source_failed_reason_counts"]["normalizer_rejected"],
+        )
+
+    def test_a_stage_subreason_on_the_wrong_stage_is_refused(self):
+        """The pairing is checked, not just the two codes separately."""
+
+        catalog, collector = self.install(
+            CatalogStub([catalog_document(["p1", "p2"])]),
+            CollectorStub(
+                outcomes={"p1": "SOURCE_FAILED"},
+                reason_codes={"p1": "normalizer_rejected"},
+                rejections={
+                    "p1": ("provider_document_contract_rejected",
+                           "duplicate_scope_membership"),
+                },
+            ),
+        )
+
+        report = self.run_cycle(batch_size=2)
+
+        self.assertEqual(report["status"], "CYCLE_INCOMPLETE")
+        self.assertEqual(report["reason_code"], "batch_aborted")
+        self.assertNotIn("duplicate_scope_membership", json.dumps(report))
+        self.assertEqual(
+            cycle._rotation.summary(self.rotation_state())["pending_count"], 2
+        )
+
     def test_work_already_done_is_still_counted_when_the_batch_aborts(self):
         """Two refusals, then an auth abort: the counts describe the work.
 

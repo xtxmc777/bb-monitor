@@ -1207,6 +1207,86 @@ class NormalizerRejectionEvidenceTests(CollectorTestCase):
         self.assertEqual(row["normalizer_reason_code"], "format_drift")
         self.assertIsNone(row["normalizer_subreason_code"])
 
+    # B2. The stage taxonomy, end to end, from the real normalizer.
+    def test_one_identity_listed_twice_is_reported_as_a_snapshot_rejection(self):
+        """The shape that made 18 of 19 losses anonymous, now named.
+
+        One canonical identity under one program, in scope and out, is
+        refused by the snapshot builder. Before stage attribution this
+        arrived as `provider_contract_rejected` and said nothing about
+        where or why.
+        """
+
+        report = self.collect(
+            [
+                self.scenario(
+                    "duplicated",
+                    {
+                        "list": {
+                            "status": 200,
+                            "doc": listing(
+                                [(CURRENT_UUID, "2026-06-26T16:31:32.866Z")]
+                            ),
+                        },
+                        "brief": {
+                            "status": 200,
+                            "doc": brief_with(
+                                in_scope_name="twice.example",
+                                out_scope_name="twice.example",
+                            ),
+                        },
+                    },
+                )
+                and watch_entry("duplicated")
+            ]
+        )
+        row = self.only(report)
+
+        self.assertEqual(row["status"], "SOURCE_FAILED")
+        self.assertEqual(row["reason_code"], "normalizer_rejected")
+        self.assertEqual(
+            row["normalizer_reason_code"],
+            "provider_snapshot_contract_rejected",
+        )
+        self.assertEqual(
+            row["normalizer_subreason_code"], "duplicate_scope_membership"
+        )
+
+    def test_every_stage_reason_is_reported_bare(self):
+        """Three of the four stages never carry a subreason at all."""
+
+        for reason in (
+            "provider_adapter_binding_rejected",
+            "provider_document_contract_rejected",
+            "provider_record_contract_rejected",
+            "provider_snapshot_contract_rejected",
+        ):
+            with self.subTest(reason=reason):
+                row = self.rejected(f"BLOCKED_CODE: {reason}\n")
+
+                self.assertEqual(row["reason_code"], "normalizer_rejected")
+                self.assertEqual(row["normalizer_reason_code"], reason)
+                self.assertIsNone(row["normalizer_subreason_code"])
+
+    def test_a_stage_subreason_on_the_wrong_stage_fails_closed(self):
+        """The one stage subreason belongs to exactly one stage."""
+
+        for reason in (
+            "provider_adapter_binding_rejected",
+            "provider_document_contract_rejected",
+            "provider_record_contract_rejected",
+            "provider_contract_rejected",
+        ):
+            with self.subTest(reason=reason):
+                row = self.rejected(
+                    f"BLOCKED_CODE: {reason};duplicate_scope_membership\n"
+                )
+
+                self.assertEqual(
+                    row["reason_code"], "normalizer_reject_evidence_invalid"
+                )
+                self.assertIsNone(row["normalizer_reason_code"])
+
     def test_a_reason_rendered_without_a_subreason_is_accepted(self):
         """The renderer drops a subreason it cannot vouch for; that is valid."""
 

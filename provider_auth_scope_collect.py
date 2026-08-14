@@ -157,18 +157,29 @@ BLOCKED_CODE_PREFIX = "BLOCKED_CODE: "
 NORMALIZER_FORMAT_DRIFT = "format_drift"
 
 # reason -> the subreasons that reason may carry. A reason may also arrive
-# alone: the renderer drops a subreason it cannot vouch for, and
-# `provider_contract_rejected` never has one.
+# alone: the renderer drops a subreason it cannot vouch for, and most
+# reasons here never carry one.
+#
+# The four stage reasons name which part of normalization refused: binding
+# the adapter, reading the document, parsing it, assembling the snapshot.
+# `provider_contract_rejected` is what is left when a refusal happened
+# outside all of them.
 NORMALIZER_REJECTION_SUBREASONS = {
     NORMALIZER_FORMAT_DRIFT: frozenset(),
+    "provider_adapter_binding_rejected": frozenset(),
     "provider_contract_rejected": frozenset(),
+    "provider_document_contract_rejected": frozenset(),
     "provider_metadata_rejected": frozenset(
         {"metadata_control_rejected", "metadata_too_long"}
     ),
     "provider_program_identity_collision": frozenset(
         {"duplicate_provider_program_key"}
     ),
+    "provider_record_contract_rejected": frozenset(),
     "provider_scope_membership_conflict": frozenset({"in_out_conflict"}),
+    "provider_snapshot_contract_rejected": frozenset(
+        {"duplicate_scope_membership"}
+    ),
     "provider_target_canonicalization_rejected": frozenset(
         {
             "invalid_dns_host",
