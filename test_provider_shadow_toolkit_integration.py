@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -55,11 +56,63 @@ def fixture_for(source) -> Path:
     return TOOLKIT_FIXTURES / "projectdiscovery" / "catalog-v2.json"
 
 
+def _git(root: Path, *arguments: str) -> str:
+    result = subprocess.run(
+        ("git", "-C", str(root)) + arguments,
+        capture_output=True, timeout=120, check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"git {arguments[0]} failed in the pinned toolkit")
+    return result.stdout.decode("utf-8")
+
+
+def toolkit_reviewed_directories() -> set[Path]:
+    """Directories of the pinned toolkit that hold reviewed, tracked content.
+
+    The reviewed surface is what git tracks.  Deriving it from git rather than
+    walking the tree keeps development scaffolding out of an invariant that was
+    never about scaffolding -- see ``toolkit_bytecode_paths``.
+    """
+
+    root = shadow.resolve_toolkit_root()
+    tracked = [name for name in _git(root, "ls-files", "-z").split("\0") if name]
+    if not tracked:
+        # A git call that returns nothing would make the scan below pass
+        # vacuously, which is worse than failing: the invariant would look
+        # green while checking nothing at all.
+        raise AssertionError("pinned toolkit reports no tracked files")
+    return {(root / name).parent for name in tracked}
+
+
 def toolkit_bytecode_paths() -> list[Path]:
+    """Bytecode sitting in the pinned toolkit's reviewed source surface.
+
+    This used to walk the entire toolkit root, which swept in
+    ``auth-harness/.venv`` -- a gitignored development virtualenv whose
+    ``__pycache__`` directories are ordinary, expected, and completely outside
+    what the invariant protects.  The point was never "no .pyc exists anywhere
+    under this path"; it is that importing toolkit modules must not leave
+    bytecode beside reviewed source, where it could shadow what was reviewed or
+    change what the release contains.
+
+    So the scan is the tracked surface, one level per directory, because
+    ``__pycache__`` sits beside the sources it caches.  Bytecode that is
+    untracked rather than ignored is still caught -- by the pin's own
+    cleanliness rule, asserted separately in ``test_the_pin_is_clean``.
+    """
+
+    return scan_for_bytecode(toolkit_reviewed_directories())
+
+
+def scan_for_bytecode(directories) -> list[Path]:
+    """The scan itself, separated so it can be shown to still have teeth."""
+
     return sorted(
-        path
-        for path in shadow.resolve_toolkit_root().rglob("*")
-        if path.name == "__pycache__" or path.suffix == ".pyc"
+        entry
+        for directory in directories
+        if directory.is_dir()
+        for entry in directory.iterdir()
+        if entry.name == "__pycache__" or entry.suffix == ".pyc"
     )
 
 
@@ -77,6 +130,59 @@ def normalize_fixture(source, fixture: Path):
 
 
 class PinnedToolkitIntegrationTests(unittest.TestCase):
+    def test_the_pin_is_clean(self):
+        """Narrowing the bytecode scan must not narrow pin verification.
+
+        ``verify_pin`` is what actually protects the release: exact HEAD, the
+        reviewed branch, a worktree clean *including untracked files*, and no
+        remotes.  Untracked bytecode beside reviewed source is caught here,
+        which is why the scan next door can safely ignore a gitignored
+        development virtualenv without losing anything.
+        """
+
+        root = shadow.resolve_toolkit_root()
+        self.assertEqual(_git(root, "rev-parse", "HEAD").strip(),
+                         shadow.TOOLKIT_HEAD)
+        self.assertEqual(_git(root, "branch", "--show-current").strip(), "main")
+        self.assertEqual(
+            _git(root, "status", "--porcelain=v1", "--untracked-files=all").strip(),
+            "",
+        )
+        self.assertEqual(_git(root, "remote").strip(), "")
+
+    def test_the_bytecode_scan_covers_the_reviewed_surface(self):
+        """A scan that reaches nothing would pass while checking nothing."""
+
+        reviewed = toolkit_reviewed_directories()
+        self.assertGreater(len(reviewed), 10)
+        root = shadow.resolve_toolkit_root()
+        self.assertTrue(all(directory.is_relative_to(root) for directory in reviewed))
+        # The surface the collector actually imports must be inside it.
+        self.assertIn((root / "program-intelligence" / "bbprogram"), reviewed)
+        # ...and the gitignored development virtualenv must not be.
+        self.assertFalse(
+            any("/.venv/" in f"{directory}/" for directory in reviewed),
+            "a gitignored virtualenv leaked back into the reviewed surface",
+        )
+
+    def test_the_narrowed_scan_still_catches_bytecode(self):
+        """Narrowing the boundary must not be the same as switching it off."""
+
+        with tempfile.TemporaryDirectory(prefix="bb-toolkit-scan.") as temporary:
+            reviewed = Path(temporary) / "bbprogram"
+            reviewed.mkdir()
+            (reviewed / "normalizer.py").write_text("x = 1\n", encoding="utf-8")
+            self.assertEqual(scan_for_bytecode({reviewed}), [])
+
+            (reviewed / "__pycache__").mkdir()
+            self.assertEqual(scan_for_bytecode({reviewed}),
+                             [reviewed / "__pycache__"])
+
+            (reviewed / "__pycache__").rmdir()
+            (reviewed / "normalizer.pyc").write_bytes(b"\x00")
+            self.assertEqual(scan_for_bytecode({reviewed}),
+                             [reviewed / "normalizer.pyc"])
+
     def test_six_real_provider_fixtures_normalize_offline(self):
         self.assertEqual(toolkit_bytecode_paths(), [])
         self.assertEqual(

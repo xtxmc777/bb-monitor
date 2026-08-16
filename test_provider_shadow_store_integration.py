@@ -355,6 +355,12 @@ class ShadowStoreIntegrationTests(unittest.TestCase):
             symlink.symlink_to(symlink_target, target_is_directory=True)
             wrong_mode = parent / "wrong-mode"
             wrong_mode.mkdir(mode=0o755)
+            # mkdir's mode is masked by the caller's umask, so under a strict
+            # umask this case silently became 0o700 -- a *valid* root -- and the
+            # one invariant it exists to test stopped being tested at all.
+            # Force the mode so the case is what it claims to be everywhere.
+            os.chmod(wrong_mode, 0o755)
+            self.assertEqual(stat.S_IMODE(wrong_mode.lstat().st_mode), 0o755)
             cases = (
                 Path("relative-store"),
                 ROOT / "forbidden-store",
@@ -390,6 +396,60 @@ class ShadowStoreIntegrationTests(unittest.TestCase):
                         temp_parent=parent,
                         observation_store_root=store_root,
                     )
+
+    def test_a_wrong_mode_root_costs_no_request_and_advances_no_state(self):
+        """The one case a strict umask used to hide, asserted on its own.
+
+        The neighbouring test builds this root with ``mkdir(mode=0o755)``,
+        which a strict umask silently narrows to 0o700 -- a perfectly valid
+        root.  When that happened the run legitimately proceeded to the
+        transport and the failure looked like a store-ordering defect in the
+        collector, which it was not.  This asserts the mode it is testing,
+        then asserts both consequences: no provider request, and nothing
+        durable left behind.
+        """
+
+        with tempfile.TemporaryDirectory(prefix="bb-shadow-store-mode.") as temporary:
+            parent = Path(temporary)
+            store_root = parent / "wrong-mode"
+            store_root.mkdir(mode=0o755)
+            os.chmod(store_root, 0o755)
+            self.assertEqual(stat.S_IMODE(store_root.lstat().st_mode), 0o755)
+
+            evidence_root = parent / "evidence"
+            transport = NeverTransport()
+            with self.assertRaises(shadow.PersistenceError):
+                shadow.run_shadow(
+                    evidence_root=evidence_root,
+                    run_id="wrong-mode-root",
+                    process_runner=transport,
+                    temp_parent=parent,
+                    observation_store_root=store_root,
+                )
+
+            self.assertEqual(transport.calls, 0)
+            self.assertEqual(sorted(store_root.iterdir()), [])
+            self.assertFalse((evidence_root / "v2" / "runs" / "wrong-mode-root").exists())
+
+    def test_a_valid_root_still_reaches_the_transport(self):
+        """The control: the guard rejects the bad root, not every root."""
+
+        with tempfile.TemporaryDirectory(prefix="bb-shadow-store-good.") as temporary:
+            parent = Path(temporary)
+            store_root = parent / "store"
+            store_root.mkdir(mode=0o700)
+            os.chmod(store_root, 0o700)
+            transport = NeverTransport()
+            with self.assertRaises(AssertionError) as caught:
+                shadow.run_shadow(
+                    evidence_root=parent / "evidence",
+                    run_id="valid-root-reaches-transport",
+                    process_runner=transport,
+                    temp_parent=parent,
+                    observation_store_root=store_root,
+                )
+            self.assertIn("transport must not run", str(caught.exception))
+            self.assertEqual(transport.calls, 1)
 
     def test_all_result_and_snapshot_candidates_are_durable_before_evidence(self):
         with tempfile.TemporaryDirectory(prefix="bb-shadow-store-six.") as temporary:
