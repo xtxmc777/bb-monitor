@@ -73,7 +73,6 @@ OUTCOME_DELIVERABLE = "OCCURRENCE_OPENED"
 OUTCOME_WITNESSED = "OCCURRENCE_WITNESSED"
 OUTCOME_REPEATED = "WITNESS_REPEATED"
 OUTCOME_BYPASSED = "NOT_ELIGIBLE"
-OUTCOME_ADOPTED = "OCCURRENCE_ADOPTED"
 
 SUBJECT_DIRECTORY = "subjects"
 DELIVERY_DIRECTORY = "deliveries"
@@ -487,21 +486,44 @@ def write_subject(root, record):
     )
 
 
-def read_delivery(root, occurrence_id):
-    path = (
-        _namespace(root, DELIVERY_DIRECTORY, create=False) / f"{occurrence_id}.json"
+def _delivery_path(root, subject_id, occurrence_seq, *, create=False):
+    """Addressed by (subject, sequence), which is what makes it findable.
+
+    Keying on the occurrence id alone was the bug: after a crash the next
+    witness may assert the *opposite* transition, which hashes to a different
+    occurrence id for the same sequence number -- so the orphan was invisible
+    and a second occurrence 1 could be opened for the same subject.  One file
+    per (subject, sequence) makes that pair unique by construction and makes
+    recovery a single bounded read rather than a scan.
+    """
+
+    parent = _namespace(root, DELIVERY_DIRECTORY, create=create) / subject_id
+    if create:
+        parent = _secure_directory(parent)
+    return parent / f"{int(occurrence_seq)}.json"
+
+
+def read_delivery(root, subject_id, occurrence_seq):
+    record = _read_json(
+        _delivery_path(root, subject_id, occurrence_seq), label="delivery record"
     )
-    record = _read_json(path, label="delivery record")
     if record is None:
         return None
     if set(record) != set(DELIVERY_FIELDS):
         raise ReconcileDeliveryError("delivery record schema mismatch")
     if record["delivery_schema_version"] != DELIVERY_SCHEMA_VERSION:
         raise ReconcileDeliveryError("delivery record version mismatch")
-    if record["occurrence_id"] != occurrence_id:
-        raise ReconcileDeliveryError("delivery record identity mismatch")
+    if record["semantic_subject_id"] != subject_id:
+        raise ReconcileDeliveryError("delivery record subject mismatch")
+    if record["occurrence_seq"] != occurrence_seq:
+        raise ReconcileDeliveryError("delivery record sequence mismatch")
     if record["status"] not in DELIVERY_STATUSES:
         raise ReconcileDeliveryError("delivery record status is unsupported")
+    expected = _reconcile.occurrence_id(
+        subject_id, occurrence_seq, record["transition_signature"]
+    )
+    if record["occurrence_id"] != expected:
+        raise ReconcileDeliveryError("delivery record identity is not derivable")
     return record
 
 
@@ -512,33 +534,19 @@ def write_delivery(root, record):
         raise ReconcileDeliveryError("delivery record schema mismatch")
     if record["status"] not in DELIVERY_STATUSES:
         raise ReconcileDeliveryError("delivery record status is unsupported")
-    existing = read_delivery(root, record["occurrence_id"])
+    subject_id = record["semantic_subject_id"]
+    sequence = record["occurrence_seq"]
+    existing = read_delivery(root, subject_id, sequence)
     if existing is not None:
         allowed = STATUS_SUCCESSORS[existing["status"]]
         if record["status"] not in allowed:
             raise ReconcileDeliveryError("delivery status cannot move backwards")
-    directory = _namespace(root, DELIVERY_DIRECTORY, create=True)
-    return _publish(directory, f"{record['occurrence_id']}.json", record)
-
-
-def _assert_compatible(existing, candidate):
-    """An orphan record is evidence only if it is evidence of *this* occurrence.
-
-    Anything else is refused outright: overwriting it would destroy a delivery
-    somebody may still be owed, and ignoring it would open a second occurrence
-    for one happening.
-    """
-
-    for field in (
-        "asset_type", "canonical_asset_value", "canonical_program_key",
-        "fact_type", "new_scope_status", "occurrence_seq", "old_scope_status",
-        "semantic_subject_id", "transition_signature",
-    ):
-        if existing[field] != candidate[field]:
+        if existing["occurrence_id"] != record["occurrence_id"]:
             raise ReconcileDeliveryError(
-                "existing occurrence record is incompatible with this witness"
+                "one subject sequence cannot hold two occurrences"
             )
-    return existing
+    path = _delivery_path(root, subject_id, sequence, create=True)
+    return _publish(path.parent, path.name, record)
 
 
 def delivery_record(item, state, *, status):
@@ -575,6 +583,60 @@ def delivery_record(item, state, *, status):
     }
 
 
+# ------------------------------------------------------------------ recovery
+
+
+def reconstruct_subject(state, record):
+    """Rebuild the subject state that a crash prevented from being written.
+
+    Everything needed is already in the delivery record, which is why it is
+    written first: the transition, its sequence, its identity, and the source
+    and account of whoever opened it.  Nothing is invented and no sequence is
+    incremented here -- the number comes from the record -- so running this
+    twice produces the same state as running it once.
+    """
+
+    if record["semantic_subject_id"] != state["semantic_subject_id"]:
+        raise ReconcileDeliveryError("orphan occurrence is of another subject")
+    if record["occurrence_seq"] != state["occurrence_seq"] + 1:
+        raise ReconcileDeliveryError("orphan occurrence is out of sequence")
+    if record["fact_type"] not in ELIGIBLE_FACT_TYPES:
+        raise ReconcileDeliveryError("orphan occurrence is not a presence change")
+    accounts = set(state["witnessed_accounts"])
+    if record["first_account_alias"] is not None:
+        accounts.add(record["first_account_alias"])
+    return {
+        "occurrence_id": record["occurrence_id"],
+        "occurrence_seq": record["occurrence_seq"],
+        "semantic_subject_id": state["semantic_subject_id"],
+        "state": _reconcile.target_state(record["fact_type"]),
+        "subject_state_schema_version": _reconcile.SUBJECT_STATE_SCHEMA_VERSION,
+        "transition_signature": record["transition_signature"],
+        "witnessed_accounts": sorted(accounts),
+        "witnessed_sources": sorted(
+            set(state["witnessed_sources"]) | {record["first_source"]}
+        ),
+    }
+
+
+def recover_subject(root, subject_id, state):
+    """Catch a subject up with occurrences that outlived their subject write.
+
+    One bounded read per recovered occurrence, addressed by the sequence that
+    must come next -- never a scan of history.  This runs *before* the incoming
+    witness is admitted, so a witness asserting the opposite transition is
+    judged against the state the orphan already established rather than against
+    a stale one.  That is the difference between occurrences numbered 1 and 2,
+    and two occurrences both numbered 1.
+    """
+
+    while True:
+        record = read_delivery(root, subject_id, state["occurrence_seq"] + 1)
+        if record is None:
+            return state
+        state = reconstruct_subject(state, record)
+
+
 # ------------------------------------------------------------------ submit
 
 
@@ -595,64 +657,40 @@ def submit(root, item, *, deliverable=True):
             "delivery_created": False,
             "occurrence_id": None,
             "outcome": OUTCOME_BYPASSED,
+            "recovered_orphan": False,
         }
 
     fact = as_fact(item)
     subject_id = _reconcile.semantic_subject_id(fact)
     with subject_lock(root, subject_id):
-        state = read_subject(root, subject_id)
+        durable = read_subject(root, subject_id)
+        # Recovery first: an occurrence whose delivery survived but whose
+        # subject write did not is already part of this subject's history.
+        state = recover_subject(root, subject_id, durable)
+        recovered = state["occurrence_seq"] != durable["occurrence_seq"]
         updated, decision = _reconcile.admit(state, fact)
         created = False
-        adopted = False
         if decision["outcome"] == _reconcile.OUTCOME_OPENED and deliverable:
-            candidate = delivery_record(item, updated, status=STATUS_PENDING)
-            existing = read_delivery(root, updated["occurrence_id"])
-            if existing is None:
-                # PENDING is durable before the subject advances, so a crash
-                # here leaves work to retry rather than an occurrence nobody
-                # will send.
-                write_delivery(root, candidate)
-                created = True
-            else:
-                # The delivery survived a crash that the subject state did not.
-                # The occurrence already exists and is already owed or already
-                # sent; adopt it rather than opening a second one, and never
-                # rewrite it -- rewriting a SENT record would put a delivered
-                # message back in the outbox.
-                _assert_compatible(existing, candidate)
-                updated = _merge_witness(updated, existing)
-                adopted = True
+            # Recovery has already consumed any occurrence at this sequence, so
+            # this write is the first.  write_delivery still refuses to put a
+            # second occurrence on one sequence, which is the invariant this
+            # whole ordering exists to protect.
+            write_delivery(
+                root, delivery_record(item, updated, status=STATUS_PENDING)
+            )
+            created = True
         write_subject(root, updated)
-    outcome = {
-        _reconcile.OUTCOME_OPENED: OUTCOME_DELIVERABLE,
-        _reconcile.OUTCOME_WITNESSED: OUTCOME_WITNESSED,
-        _reconcile.OUTCOME_REPEATED: OUTCOME_REPEATED,
-        _reconcile.OUTCOME_NOT_SYMMETRIC: OUTCOME_BYPASSED,
-    }[decision["outcome"]]
     return {
         "delivery_created": created,
         "occurrence_id": decision["occurrence_id"],
-        "outcome": OUTCOME_ADOPTED if adopted else outcome,
+        "outcome": {
+            _reconcile.OUTCOME_OPENED: OUTCOME_DELIVERABLE,
+            _reconcile.OUTCOME_WITNESSED: OUTCOME_WITNESSED,
+            _reconcile.OUTCOME_REPEATED: OUTCOME_REPEATED,
+            _reconcile.OUTCOME_NOT_SYMMETRIC: OUTCOME_BYPASSED,
+        }[decision["outcome"]],
+        "recovered_orphan": recovered,
     }
-
-
-def _merge_witness(state, existing):
-    """Fold the crashed witness's provenance back into the subject state.
-
-    The delivery record is the only surviving trace of whoever opened the
-    occurrence, so its source and account are read back here.  Without this a
-    crash would quietly lose the fact that two sources had already agreed.
-    """
-
-    merged = dict(state)
-    merged["witnessed_sources"] = sorted(
-        set(state["witnessed_sources"]) | {existing["first_source"]}
-    )
-    accounts = set(state["witnessed_accounts"])
-    if existing["first_account_alias"] is not None:
-        accounts.add(existing["first_account_alias"])
-    merged["witnessed_accounts"] = sorted(accounts)
-    return merged
 
 
 def pending_deliveries(root):
@@ -662,8 +700,8 @@ def pending_deliveries(root):
     if not directory.is_dir():
         return []
     records = []
-    for path in sorted(directory.glob("*.json")):
-        record = read_delivery(root, path.stem)
+    for path in sorted(directory.glob("*/*.json")):
+        record = read_delivery(root, path.parent.name, int(path.stem))
         if record is not None and record["status"] == STATUS_PENDING:
             records.append(record)
     return records
@@ -725,6 +763,11 @@ def bootstrap(root, witnesses, *, delivered=None):
     the honest default is to claim less, not more.
 
     Nothing is sent, and the source ledgers are never rewritten.
+
+    Cutover precondition, for whoever runs this against production: the two
+    source-specific ledgers must hold no unresolved PENDING deliveries, or
+    those must be dealt with first.  Baselining a fact while the old sender
+    still owes its message would suppress a delivery nobody ever made.
     """
 
     summary = {
@@ -744,13 +787,15 @@ def bootstrap(root, witnesses, *, delivered=None):
         fact = as_fact(item)
         subject_id = _reconcile.semantic_subject_id(fact)
         with subject_lock(root, subject_id):
-            state = read_subject(root, subject_id)
+            state = recover_subject(root, subject_id, read_subject(root, subject_id))
             updated, decision = _reconcile.admit(state, fact)
             if decision["outcome"] == _reconcile.OUTCOME_OPENED:
                 proven = bool(delivered(item)) if delivered is not None else False
                 status = STATUS_SENT if proven else STATUS_BASELINED
                 record = delivery_record(item, updated, status=status)
-                if read_delivery(root, updated["occurrence_id"]) is None:
+                if read_delivery(
+                    root, subject_id, updated["occurrence_seq"]
+                ) is None:
                     write_delivery(root, record)
                     summary["occurrences"] += 1
                     summary["proven_sent" if proven else

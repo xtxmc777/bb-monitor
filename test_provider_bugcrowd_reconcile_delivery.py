@@ -75,6 +75,17 @@ def _submit_in_child(root, payload):
     gate.submit(root, json.loads(payload))
 
 
+def _crash_after_recovery(root, payload):
+    """Dies while writing the subject state that recovery just reconstructed."""
+
+    def die(*_args, **_kwargs):
+        os._exit(0)
+
+    gate.write_subject = die
+    gate.submit(root, json.loads(payload))
+    os._exit(17)
+
+
 def _crash_after_pending(root, payload):
     """A real process that dies exactly between the two durable writes."""
 
@@ -101,7 +112,30 @@ class GateFixture(unittest.TestCase):
         directory = self.root / gate.STATE_NAMESPACE / gate.DELIVERY_DIRECTORY
         if not directory.is_dir():
             return []
-        return [json.loads(p.read_text()) for p in sorted(directory.glob("*.json"))]
+        return [json.loads(p.read_text()) for p in sorted(directory.glob("*/*.json"))]
+
+    def assert_unique_sequences(self):
+        """(subject, occurrence_seq) identifies at most one durable occurrence."""
+
+        directory = self.root / gate.STATE_NAMESPACE / gate.DELIVERY_DIRECTORY
+        seen = set()
+        for path in sorted(directory.glob("*/*.json")) if directory.is_dir() else []:
+            record = json.loads(path.read_text())
+            pair = (record["semantic_subject_id"], record["occurrence_seq"])
+            self.assertNotIn(pair, seen)
+            seen.add(pair)
+            # The filesystem name and the record must agree, or the pair could
+            # be forged by writing under a different name.
+            self.assertEqual(path.parent.name, record["semantic_subject_id"])
+            self.assertEqual(int(path.stem), record["occurrence_seq"])
+            self.assertEqual(
+                record["occurrence_id"],
+                rec.occurrence_id(
+                    record["semantic_subject_id"], record["occurrence_seq"],
+                    record["transition_signature"],
+                ),
+            )
+        return seen
 
 
 class AdapterTestCase(GateFixture):
@@ -422,7 +456,12 @@ class CrashSafetyTestCase(GateFixture):
         seen = []
 
         def observer(record):
-            seen.append(gate.read_delivery(self.root, record["occurrence_id"])["status"])
+            seen.append(
+                gate.read_delivery(
+                    self.root, record["semantic_subject_id"],
+                    record["occurrence_seq"],
+                )["status"]
+            )
 
         gate.drain(self.root, observer)
         self.assertEqual(seen, [gate.STATUS_PENDING])
@@ -585,7 +624,7 @@ class StateTestCase(GateFixture):
         for kind in (gate.SUBJECT_DIRECTORY, gate.DELIVERY_DIRECTORY):
             directory = self.root / gate.STATE_NAMESPACE / kind
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-            for path in directory.glob("*.json"):
+            for path in directory.glob("**/*.json"):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         record = self.deliveries()[0]
         self.assertEqual(sorted(record), sorted(gate.DELIVERY_FIELDS))
@@ -601,11 +640,13 @@ class StateTestCase(GateFixture):
         record = self.deliveries()[0]
         path = (
             self.root / gate.STATE_NAMESPACE / gate.DELIVERY_DIRECTORY
-            / f"{record['occurrence_id']}.json"
+            / record["semantic_subject_id"] / f"{record['occurrence_seq']}.json"
         )
         path.write_text("{}", encoding="utf-8")
         with self.assertRaises(gate.ReconcileDeliveryError):
-            gate.read_delivery(self.root, record["occurrence_id"])
+            gate.read_delivery(
+                self.root, record["semantic_subject_id"], record["occurrence_seq"]
+            )
 
     def test_a_relative_state_root_is_refused(self):
         with self.assertRaises(gate.ReconcileDeliveryError):
@@ -650,7 +691,8 @@ class OrphanPendingTestCase(GateFixture):
         item = self.orphan()
         orphan_id = self.deliveries()[0]["occurrence_id"]
         decision = gate.submit(self.root, item)
-        self.assertEqual(decision["outcome"], gate.OUTCOME_ADOPTED)
+        self.assertTrue(decision["recovered_orphan"])
+        self.assertEqual(decision["outcome"], gate.OUTCOME_REPEATED)
         self.assertFalse(decision["delivery_created"])
         self.assertEqual(decision["occurrence_id"], orphan_id)
         state = self.subject_state()
@@ -667,7 +709,8 @@ class OrphanPendingTestCase(GateFixture):
         self.assertEqual(summary["sent"], 1)
         # ...and only then does a second process arrive with the same witness.
         decision = gate.submit(self.root, item)
-        self.assertEqual(decision["outcome"], gate.OUTCOME_ADOPTED)
+        self.assertTrue(decision["recovered_orphan"])
+        self.assertEqual(decision["outcome"], gate.OUTCOME_REPEATED)
         state = self.subject_state()
         self.assertEqual(state["occurrence_seq"], 1)
         self.assertEqual(state["state"], rec.SUBJECT_PRESENT)
@@ -681,7 +724,8 @@ class OrphanPendingTestCase(GateFixture):
     def test_a_second_source_in_the_crash_window_keeps_both_provenances(self):
         self.orphan(auth_witness())
         decision = gate.submit(self.root, public_witness())
-        self.assertEqual(decision["outcome"], gate.OUTCOME_ADOPTED)
+        self.assertTrue(decision["recovered_orphan"])
+        self.assertEqual(decision["outcome"], gate.OUTCOME_WITNESSED)
         state = self.subject_state()
         self.assertEqual(state["occurrence_seq"], 1)
         self.assertEqual(state["witnessed_sources"], ["auth", "public"])
@@ -716,10 +760,10 @@ class OrphanPendingTestCase(GateFixture):
         record = self.deliveries()[0]
         path = (
             self.root / gate.STATE_NAMESPACE / gate.DELIVERY_DIRECTORY
-            / f"{record['occurrence_id']}.json"
+            / record["semantic_subject_id"] / f"{record['occurrence_seq']}.json"
         )
         path.write_text(
-            json.dumps(dict(record, canonical_asset_value="https://z.example.com")),
+            json.dumps(dict(record, transition_signature="f" * 64)),
             encoding="utf-8",
         )
         with self.assertRaises(gate.ReconcileDeliveryError):
@@ -727,8 +771,7 @@ class OrphanPendingTestCase(GateFixture):
         # Refused, not overwritten and not ignored.
         self.assertEqual(len(self.deliveries()), 1)
         self.assertEqual(
-            json.loads(path.read_text())["canonical_asset_value"],
-            "https://z.example.com",
+            json.loads(path.read_text())["transition_signature"], "f" * 64
         )
 
     def test_an_orphan_is_never_silently_deleted(self):
@@ -758,7 +801,7 @@ class CrashMatrixTestCase(GateFixture):
         worker.join(30)
         self.assertEqual(len(gate.pending_deliveries(self.root)), 1)
         decision = gate.submit(self.root, auth_witness())
-        self.assertEqual(decision["outcome"], gate.OUTCOME_ADOPTED)
+        self.assertEqual(decision["outcome"], gate.OUTCOME_REPEATED)
 
     def test_c_after_the_subject_write_the_occurrence_is_durable(self):
         gate.submit(self.root, auth_witness())
@@ -785,6 +828,152 @@ class CrashMatrixTestCase(GateFixture):
         again = Sender()
         gate.drain(self.root, again)
         self.assertEqual(again.calls, [])
+
+
+class OrphanSequenceTestCase(GateFixture):
+    """(subject, seq) must identify one occurrence even across a crash."""
+
+    def crash(self, item, target=_crash_after_pending):
+        gate._secure_directory(self.root)
+        context = multiprocessing.get_context("fork")
+        worker = context.Process(target=target, args=(self.root, json.dumps(item)))
+        worker.start()
+        worker.join(30)
+        self.assertEqual(worker.exitcode, 0)
+        return item
+
+    def test_a_orphan_add_then_incoming_remove_is_seq_one_and_two(self):
+        """The bug: a stale subject would have numbered the REMOVE 1 as well."""
+
+        self.crash(auth_witness(rec.FACT_SCOPE_ADDED))
+        decision = gate.submit(self.root, public_witness(rec.FACT_SCOPE_REMOVED))
+        self.assertTrue(decision["recovered_orphan"])
+        self.assertTrue(decision["delivery_created"])
+        records = sorted(self.deliveries(), key=lambda r: r["occurrence_seq"])
+        self.assertEqual([r["occurrence_seq"] for r in records], [1, 2])
+        self.assertEqual(
+            [r["fact_type"] for r in records],
+            [rec.FACT_SCOPE_ADDED, rec.FACT_SCOPE_REMOVED],
+        )
+        state = self.subject_state()
+        self.assertEqual(state["occurrence_seq"], 2)
+        self.assertEqual(state["state"], rec.SUBJECT_ABSENT)
+        self.assertEqual(len(self.assert_unique_sequences()), 2)
+
+    def test_b_orphan_remove_then_incoming_add_is_seq_one_and_two(self):
+        gate.submit(self.root, auth_witness(rec.FACT_SCOPE_ADDED))
+        gate.drain(self.root, Sender())
+        self.crash(auth_witness(rec.FACT_SCOPE_REMOVED))
+        decision = gate.submit(self.root, public_witness(rec.FACT_SCOPE_ADDED))
+        self.assertTrue(decision["recovered_orphan"])
+        records = sorted(self.deliveries(), key=lambda r: r["occurrence_seq"])
+        self.assertEqual([r["occurrence_seq"] for r in records], [1, 2, 3])
+        self.assertEqual(
+            [r["fact_type"] for r in records],
+            [rec.FACT_SCOPE_ADDED, rec.FACT_SCOPE_REMOVED, rec.FACT_SCOPE_ADDED],
+        )
+        self.assertEqual(self.subject_state()["state"], rec.SUBJECT_PRESENT)
+        self.assertEqual(len(self.assert_unique_sequences()), 3)
+
+    def test_c_orphan_add_then_incoming_add_stays_one_occurrence(self):
+        self.crash(auth_witness(rec.FACT_SCOPE_ADDED))
+        decision = gate.submit(self.root, auth_witness(rec.FACT_SCOPE_ADDED))
+        self.assertTrue(decision["recovered_orphan"])
+        self.assertFalse(decision["delivery_created"])
+        self.assertEqual(len(self.deliveries()), 1)
+        self.assertEqual(self.subject_state()["occurrence_seq"], 1)
+        self.assertEqual(len(self.assert_unique_sequences()), 1)
+
+    def test_d_a_sent_orphan_is_preserved_and_the_opposite_opens_seq_two(self):
+        self.crash(auth_witness(rec.FACT_SCOPE_ADDED))
+        sender = Sender()
+        gate.drain(self.root, sender)
+        self.assertEqual(len(sender.calls), 1)
+        decision = gate.submit(self.root, public_witness(rec.FACT_SCOPE_REMOVED))
+        self.assertTrue(decision["delivery_created"])
+        records = sorted(self.deliveries(), key=lambda r: r["occurrence_seq"])
+        self.assertEqual(
+            [(r["occurrence_seq"], r["status"]) for r in records],
+            [(1, gate.STATUS_SENT), (2, gate.STATUS_PENDING)],
+        )
+        self.assertEqual(len(self.assert_unique_sequences()), 2)
+
+    def test_e_a_crash_during_recovery_is_idempotent_on_retry(self):
+        self.crash(auth_witness(rec.FACT_SCOPE_ADDED))
+        # Second process recovers seq1, opens seq2, and dies before the subject
+        # write: now there are two orphans and still no subject file.
+        self.crash(auth_witness(rec.FACT_SCOPE_REMOVED), target=_crash_after_recovery)
+        subjects = self.root / gate.STATE_NAMESPACE / gate.SUBJECT_DIRECTORY
+        self.assertEqual(list(subjects.glob("*.json")), [])
+        self.assertEqual(len(self.deliveries()), 2)
+        for _ in range(3):
+            decision = gate.submit(self.root, auth_witness(rec.FACT_SCOPE_REMOVED))
+            self.assertFalse(decision["delivery_created"])
+        state = self.subject_state()
+        self.assertEqual(state["occurrence_seq"], 2)
+        self.assertEqual(state["state"], rec.SUBJECT_ABSENT)
+        self.assertEqual(len(self.deliveries()), 2)
+        self.assertEqual(len(self.assert_unique_sequences()), 2)
+
+    def test_e_pure_recovery_never_increments_twice(self):
+        self.crash(auth_witness(rec.FACT_SCOPE_ADDED))
+        subject_id = rec.semantic_subject_id(gate.as_fact(auth_witness()))
+        durable = gate.read_subject(self.root, subject_id)
+        once = gate.recover_subject(self.root, subject_id, durable)
+        twice = gate.recover_subject(self.root, subject_id, durable)
+        self.assertEqual(once, twice)
+        self.assertEqual(once["occurrence_seq"], 1)
+        self.assertEqual(
+            gate.recover_subject(self.root, subject_id, once), once
+        )
+
+    def test_f_a_multiprocess_opposite_transition_keeps_the_invariant(self):
+        self.crash(auth_witness(rec.FACT_SCOPE_ADDED))
+        context = multiprocessing.get_context("fork")
+        payloads = (
+            [json.dumps(public_witness(rec.FACT_SCOPE_REMOVED))] * 4
+            + [json.dumps(auth_witness(rec.FACT_SCOPE_REMOVED))] * 4
+        )
+        workers = [
+            context.Process(target=_submit_in_child, args=(self.root, p))
+            for p in payloads
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30)
+        self.assertEqual([w.exitcode for w in workers], [0] * 8)
+        self.assertEqual(self.subject_state()["occurrence_seq"], 2)
+        self.assertEqual(len(self.assert_unique_sequences()), 2)
+
+    def test_f_symmetric_public_crash_then_auth_opposite(self):
+        self.crash(public_witness(rec.FACT_SCOPE_ADDED))
+        gate.submit(self.root, auth_witness(rec.FACT_SCOPE_REMOVED))
+        records = sorted(self.deliveries(), key=lambda r: r["occurrence_seq"])
+        self.assertEqual([r["occurrence_seq"] for r in records], [1, 2])
+        self.assertEqual(records[0]["first_source"], rec.SOURCE_PUBLIC)
+        self.assertEqual(records[1]["first_source"], rec.SOURCE_AUTH)
+        self.assertEqual(len(self.assert_unique_sequences()), 2)
+
+    def test_two_occurrences_can_never_share_one_sequence(self):
+        gate.submit(self.root, auth_witness(rec.FACT_SCOPE_ADDED))
+        record = self.deliveries()[0]
+        forged = dict(
+            record,
+            fact_type=rec.FACT_SCOPE_REMOVED,
+            occurrence_id="0" * 64,
+            transition_signature="9" * 64,
+        )
+        with self.assertRaises(gate.ReconcileDeliveryError):
+            gate.write_delivery(self.root, forged)
+        self.assertEqual(len(self.assert_unique_sequences()), 1)
+
+    def test_an_out_of_sequence_orphan_fails_closed(self):
+        gate.submit(self.root, auth_witness(rec.FACT_SCOPE_ADDED))
+        record = self.deliveries()[0]
+        state = self.subject_state()
+        with self.assertRaises(gate.ReconcileDeliveryError):
+            gate.reconstruct_subject(state, record)
 
 
 if __name__ == "__main__":
