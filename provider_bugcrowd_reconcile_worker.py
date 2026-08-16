@@ -103,6 +103,12 @@ def sender_for(env_file, *, transport=None):
     return send
 
 
+def rollback_ready(state_root):
+    """Report whether this worker is safe to disable.  Sends nothing."""
+
+    return _gate.rollback_ready(state_root)
+
+
 def run(*, state_root, env_file, transport=None):
     summary, failures = _gate.drain(
         state_root, sender_for(env_file, transport=transport)
@@ -121,13 +127,22 @@ class SafeArgumentParser(argparse.ArgumentParser):
 def build_parser():
     parser = SafeArgumentParser(add_help=False)
     parser.add_argument("--state-root", required=True, type=Path)
-    parser.add_argument("--env-file", required=True, type=Path)
+    parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--require-drained", action="store_true")
     return parser
 
 
 def main(argv=None):
     try:
         args = build_parser().parse_args(argv)
+        if args.require_drained:
+            # The rollback guard: refuse to report success while somebody is
+            # still owed a message only this worker can send.
+            verdict = rollback_ready(args.state_root)
+            print(json.dumps(verdict, sort_keys=True))
+            return 0 if verdict["ready"] else 1
+        if args.env_file is None:
+            raise ReconcileWorkerError("sending requires a telegram configuration")
         summary = run(state_root=args.state_root, env_file=args.env_file)
     except (
         ReconcileWorkerError,

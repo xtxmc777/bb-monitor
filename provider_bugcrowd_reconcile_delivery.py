@@ -707,6 +707,30 @@ def pending_deliveries(root):
     return records
 
 
+def rollback_ready(root):
+    """Whether the shared worker may be switched off without stranding anything.
+
+    This is the one thing a rollback cannot get wrong.  Once a witness has been
+    durably submitted, the source that produced it has moved on: the auth
+    baseline advanced past the transition and the public accepted generation
+    will not produce that delta again.  Nothing outside this state can rebuild
+    an owed occurrence, so disabling the only component able to send it turns a
+    real scope change into silence.
+
+    BASELINED and SENT are finished business and never block: the first was
+    deliberately never owed, and the second has already been read.
+    """
+
+    outstanding = pending_deliveries(root)
+    return {
+        "pending": len(outstanding),
+        "ready": not outstanding,
+        "stranded_if_disabled": [
+            record["occurrence_id"] for record in outstanding
+        ],
+    }
+
+
 def mark_sent(root, record):
     """Written only after Telegram acknowledged.  Never before."""
 
