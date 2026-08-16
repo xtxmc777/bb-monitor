@@ -183,6 +183,22 @@ def _load_repository_module(path, private_name):
 
 
 _TELEGRAM_MODULE = None
+_RECONCILE_GATE = None
+RECONCILE_MODULE_PATH = REPOSITORY_ROOT / "provider_bugcrowd_reconcile_delivery.py"
+
+# Facts the public mirror can also express, and therefore the ones a shared
+# occurrence may own.  A status change is not among them: only this stream can
+# report it, so it keeps its own delivery.
+RECONCILED_EVENT_TYPES = (EVENT_SCOPE_ADDED, EVENT_SCOPE_REMOVED)
+
+
+def reconcile_gate():
+    global _RECONCILE_GATE
+    if _RECONCILE_GATE is None:
+        _RECONCILE_GATE = _load_repository_module(
+            RECONCILE_MODULE_PATH, "provider_auth_alert_reconcile_private"
+        )
+    return _RECONCILE_GATE
 
 
 def telegram_sender():
@@ -634,13 +650,39 @@ def write_delivery(state_root, record):
     )
 
 
-def deliver_events(events, *, state_root, env_file, transport=None):
+def deliver_events(events, *, state_root, env_file, transport=None,
+                   reconcile_root=None):
     """Send every event that is not already SENT.  One request per event."""
 
-    summary = {"already_sent": 0, "failed": 0, "sent": 0}
+    summary = {"already_sent": 0, "failed": 0, "reconciled": 0, "sent": 0}
     failures = []
     for event in events:
         event_id = event_id_for(event)
+        if (
+            reconcile_root is not None
+            and event["event_type"] in RECONCILED_EVENT_TYPES
+        ):
+            # Handed off, not delivered: durable PENDING in the shared state
+            # owns the retry from here, which is why a successful submission is
+            # enough for the baseline to move on.
+            try:
+                gate = reconcile_gate()
+                witnesses = gate.witnesses_from_auth_event(
+                    event, source_event_id=event_id
+                )
+                if len(witnesses) != 1:
+                    raise AuthAlertError("auth event is not representable")
+                gate.submit(reconcile_root, witnesses[0])
+            except Exception as exc:
+                # The transition stays open; this bridge is its own service, so
+                # trying again later costs nothing but a delay.
+                summary["failed"] += 1
+                failures.append(
+                    {"event_id": event_id, "reason": type(exc).__name__}
+                )
+                continue
+            summary["reconciled"] += 1
+            continue
         existing = read_delivery(state_root, event["account_alias"], event_id)
         if existing is not None and existing["status"] == STATUS_SENT:
             summary["already_sent"] += 1
@@ -728,6 +770,7 @@ def run_bridge(
     env_file=None,
     transport=None,
     send=True,
+    reconcile_root=None,
 ):
     """One pass over every account-visible program source.
 
@@ -739,6 +782,7 @@ def run_bridge(
     summary = {
         "already_sent": 0,
         "alert_schema_version": ALERT_SCHEMA_VERSION,
+        "reconciled": 0,
         "baseline_written": 0,
         "changed_sources": 0,
         "event_count": 0,
@@ -786,8 +830,9 @@ def run_bridge(
             state_root=state_root,
             env_file=env_file,
             transport=transport,
+            reconcile_root=reconcile_root,
         )
-        for key in ("already_sent", "failed", "sent"):
+        for key in ("already_sent", "failed", "reconciled", "sent"):
             summary[key] += delivered[key]
         failures.extend(problems)
         if delivered["failed"]:
@@ -817,6 +862,7 @@ def build_parser():
     parser.add_argument("--account", required=True)
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--no-send", action="store_true")
+    parser.add_argument("--reconcile-root", type=Path)
     return parser
 
 
@@ -831,6 +877,7 @@ def main(argv=None):
             account_alias=args.account,
             env_file=args.env_file,
             send=not args.no_send,
+            reconcile_root=args.reconcile_root,
         )
     except (AuthAlertError, OSError) as exc:
         print(f"AUTH_ALERT: FAILED ({type(exc).__name__})", file=sys.stderr)

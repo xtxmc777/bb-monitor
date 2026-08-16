@@ -106,6 +106,71 @@ _telegram = _load(
 )
 _store = _accept._store
 
+# Loaded only when reconciliation is switched on, so a cycle without it behaves
+# exactly as it did before this file learned the word.
+_RECONCILE_GATE = None
+
+
+def reconcile_gate():
+    global _RECONCILE_GATE
+    if _RECONCILE_GATE is None:
+        _RECONCILE_GATE = _load(
+            "provider_bugcrowd_reconcile_delivery.py",
+            "provider_shadow_cycle_reconcile",
+        )
+    return _RECONCILE_GATE
+
+
+def reconciliation_covers(event, witnesses):
+    """Whether the shared gate can carry everything this event tells a human.
+
+    Extracting one asset witness is not a licence to swallow the message.  The
+    event is only fully represented when every asset it names became a witness
+    *and* the event named every asset it counted -- a truncated list still has
+    "and N more" to say, and the reconciled message would quietly drop it.
+    Anything else keeps the source-specific path, which is the whole safety net.
+    """
+
+    if event.get("event_type") != _event.EVENT_SCOPE_CHANGED:
+        return False
+    added, removed = event["assets_added"], event["assets_removed"]
+    if len(added) != event["assets_added_count"]:
+        return False
+    if len(removed) != event["assets_removed_count"]:
+        return False
+    total = event["assets_added_count"] + event["assets_removed_count"]
+    if total == 0 or len(witnesses) != total:
+        return False
+    return True
+
+
+def hand_off_to_reconciliation(event, *, reconcile_root):
+    """Try to give one event to the shared gate.  Never raises, never sends.
+
+    Returning False means "this event is still yours to deliver", and that is
+    the answer for every doubt: a partially submitted event falls back to the
+    source-specific sender and may produce a duplicate, which is the trade this
+    project has already chosen over a change nobody hears about.
+    """
+
+    if reconcile_root is None:
+        return False
+    try:
+        gate = reconcile_gate()
+        witnesses = gate.witnesses_from_public_event(
+            event, source_event_id=event.get("provider_program_key")
+        )
+        if not reconciliation_covers(event, witnesses):
+            return False
+        for item in witnesses:
+            gate.submit(reconcile_root, item)
+    except Exception:
+        # The accepted generation has already advanced and will not produce
+        # this delta again, so a reconciliation problem must never be the end
+        # of the story: fall back and let the old path deliver.
+        return False
+    return True
+
 
 # ---------------------------------------------------------------- cycle lock
 
@@ -247,13 +312,19 @@ def delivery_record(event, *, event_id, from_root, to_root, message, status):
 
 
 def deliver_events(
-    events, *, delivery_root, env_file, from_root, to_root, transport=None
+    events, *, delivery_root, env_file, from_root, to_root, transport=None,
+    reconcile_root=None,
 ):
     """Send every event that is not already SENT.  One request per event."""
 
-    summary = {"already_sent": 0, "failed": 0, "pending": 0, "sent": 0}
+    summary = {
+        "already_sent": 0, "failed": 0, "pending": 0, "reconciled": 0, "sent": 0
+    }
     failures = []
     for item in events:
+        if hand_off_to_reconciliation(item, reconcile_root=reconcile_root):
+            summary["reconciled"] += 1
+            continue
         event_id = event_id_for(item, from_root=from_root, to_root=to_root)
         existing = read_delivery(delivery_root, event_id)
         if existing is not None and existing["status"] == STATUS_SENT:
@@ -325,7 +396,9 @@ def retry_pending(store, *, delivery_root, env_file, transport=None):
     why the ledger never has to keep the message body.
     """
 
-    summary = {"already_sent": 0, "failed": 0, "pending": 0, "sent": 0}
+    summary = {
+        "already_sent": 0, "failed": 0, "pending": 0, "reconciled": 0, "sent": 0
+    }
     failures = []
     outstanding = pending_records(delivery_root)
     if not outstanding:
@@ -399,6 +472,7 @@ def run_cycle(
     shadow_runner=None,
     transport=None,
     clock=None,
+    reconcile_root=None,
 ):
     """Run exactly one cycle and return a bounded summary."""
 
@@ -418,6 +492,7 @@ def run_cycle(
             shadow_runner=shadow_runner,
             transport=transport,
             clock=clock,
+            reconcile_root=reconcile_root,
         )
 
 
@@ -431,6 +506,7 @@ def _run_locked(
     shadow_runner,
     transport,
     clock,
+    reconcile_root=None,
 ):
     store = _store.FilesystemObservationStore(store_root)
     before = _accepted_roots_by_source(store)
@@ -524,6 +600,7 @@ def _run_locked(
     delivery, failures = retry_pending(
         store, delivery_root=delivery_root, env_file=env_file, transport=transport
     )
+    delivery.setdefault("reconciled", 0)
     for item, from_root, to_root in events:
         summary, problems = deliver_events(
             [item],
@@ -532,6 +609,7 @@ def _run_locked(
             from_root=from_root,
             to_root=to_root,
             transport=transport,
+            reconcile_root=reconcile_root,
         )
         for key in delivery:
             delivery[key] += summary[key]
@@ -591,6 +669,7 @@ def build_parser():
     parser.add_argument("--evidence-root", required=True, type=Path)
     parser.add_argument("--delivery-root", required=True, type=Path)
     parser.add_argument("--env-file", required=True, type=Path)
+    parser.add_argument("--reconcile-root", type=Path)
     return parser
 
 
@@ -602,6 +681,7 @@ def main(argv=None):
             evidence_root=args.evidence_root,
             delivery_root=args.delivery_root,
             env_file=args.env_file,
+            reconcile_root=args.reconcile_root,
         )
     except (
         ProviderCycleError,
