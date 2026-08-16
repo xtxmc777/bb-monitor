@@ -281,10 +281,33 @@ def advance_cursor(cursor, artifact, *, accepted):
 def initial_verification_state(account_alias):
     return {
         "account_alias": account_alias,
+        # A programme we tried and could not read is stamped here but not in
+        # ``verified_at_sequence``.  Keeping the two apart is what stops the
+        # rotation from starving without ever claiming we validated something
+        # we did not -- see ``record_verification``.
+        "attempted_at_sequence": {},
         "sequence": 0,
         "verified_at_sequence": {},
         "verification_schema_version": VERIFICATION_SCHEMA_VERSION,
     }
+
+
+def _rotation_stamp(state, program_id):
+    """When the rotation last *reached* a programme, read or not.
+
+    Ordering on validation alone looks right until a programme becomes
+    permanently unreadable: it is never stamped, so it sorts first forever and
+    is re-requested every single cycle.  Two such programmes cost a quarter of
+    the batch; eight would consume the batch entirely and the rotation would
+    stop advancing while still reporting that it ran.  Ordering on the last
+    attempt keeps every programme in the queue exactly once per pass, whether
+    or not the provider lets us read it.
+    """
+
+    verified = (state.get("verified_at_sequence") or {}).get(program_id)
+    attempted = (state.get("attempted_at_sequence") or {}).get(program_id)
+    stamps = [value for value in (verified, attempted) if value is not None]
+    return max(stamps) if stamps else None
 
 
 def _catalog_rows(catalog):
@@ -378,11 +401,16 @@ def select_refresh_batch(*, catalog, previous_catalog=None,
                 claimed.add(key)
                 candidates.append((key, reason))
 
-    # Never verified sorts before ever verified; then the oldest pass wins, so
-    # the rotation cannot starve a programme no signal ever mentions.
+    # Never reached sorts before ever reached; then the oldest pass wins, so
+    # the rotation cannot starve a programme no signal ever mentions -- nor be
+    # starved *by* one the provider will not let us read.
     rotation_order = sorted(
         (key for key in rows if key not in claimed),
-        key=lambda key: (verified.get(key) is not None, verified.get(key, 0), key),
+        key=lambda key: (
+            _rotation_stamp(state, key) is not None,
+            _rotation_stamp(state, key) or 0,
+            key,
+        ),
     )
     candidates.extend((key, REASON_ROTATION) for key in rotation_order)
 
@@ -423,19 +451,30 @@ def select_refresh_batch(*, catalog, previous_catalog=None,
     }
 
 
-def record_verification(verification_state, program_ids):
+def record_verification(verification_state, program_ids, *, attempted=()):
     """Stamp a rotation pass with a monotonic sequence, not a wall clock.
 
     A counter is deterministic and testable; a clock in durable state is a
     reason for two runs to disagree about the same facts.
+
+    ``attempted`` is every programme the pass reached, including the ones the
+    provider refused.  They move to the back of the rotation queue but are
+    never recorded as verified: "we looked and were refused" and "we read it"
+    are different facts and a state file that blurs them will be read as the
+    stronger one.
     """
 
     state = dict(verification_state)
     state["sequence"] = state.get("sequence", 0) + 1
     verified = dict(state.get("verified_at_sequence") or {})
+    reached = dict(state.get("attempted_at_sequence") or {})
     for program_id in program_ids:
         verified[program_id] = state["sequence"]
+        reached[program_id] = state["sequence"]
+    for program_id in attempted:
+        reached[program_id] = state["sequence"]
     state["verified_at_sequence"] = verified
+    state["attempted_at_sequence"] = reached
     return state
 
 

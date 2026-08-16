@@ -893,6 +893,58 @@ class RefreshTests(unittest.TestCase):
         )
         self.assertEqual(plan["selected"], [UUID_B])
 
+    def test_an_unreadable_program_does_not_starve_the_rotation(self):
+        """A programme the provider always refuses must not be re-picked forever.
+
+        Ordering on validation alone leaves it unstamped, so it sorts first on
+        every cycle and permanently consumes a slot.  Enough of them and the
+        rotation stops advancing while still reporting that it ran.
+        """
+
+        catalog = self.catalog([program_record(uuid)
+                                for uuid in (UUID_A, UUID_B, UUID_C)])
+        verification = state.initial_verification_state(ALIAS)
+        reached = []
+        for _ in range(3):
+            plan = state.select_refresh_batch(
+                catalog=catalog, verification_state=verification, batch_size=1
+            )
+            picked = plan["selected"][0]
+            reached.append(picked)
+            # UUID_A is never readable; the others validate normally.
+            validated = [] if picked == UUID_A else [picked]
+            verification = state.record_verification(
+                verification, validated, attempted=[picked]
+            )
+        self.assertEqual(sorted(reached), sorted([UUID_A, UUID_B, UUID_C]))
+
+    def test_an_attempt_is_never_recorded_as_a_verification(self):
+        verification = state.record_verification(
+            state.initial_verification_state(ALIAS), [], attempted=[UUID_A]
+        )
+        self.assertNotIn(UUID_A, verification["verified_at_sequence"])
+        self.assertIn(UUID_A, verification["attempted_at_sequence"])
+
+    def test_a_verification_also_counts_as_having_been_reached(self):
+        verification = state.record_verification(
+            state.initial_verification_state(ALIAS), [UUID_A]
+        )
+        self.assertEqual(verification["verified_at_sequence"][UUID_A],
+                         verification["attempted_at_sequence"][UUID_A])
+
+    def test_an_older_state_without_attempts_still_orders_correctly(self):
+        legacy = {
+            "account_alias": ALIAS,
+            "sequence": 3,
+            "verified_at_sequence": {UUID_A: 3},
+            "verification_schema_version": 1,
+        }
+        catalog = self.catalog([program_record(UUID_A), program_record(UUID_B)])
+        plan = state.select_refresh_batch(
+            catalog=catalog, verification_state=legacy, batch_size=1
+        )
+        self.assertEqual(plan["selected"], [UUID_B])
+
     def test_the_batch_respects_a_request_budget(self):
         catalog = self.catalog([program_record(uuid)
                                 for uuid in (UUID_A, UUID_B, UUID_C)])

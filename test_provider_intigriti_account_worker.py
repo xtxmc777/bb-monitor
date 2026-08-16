@@ -303,6 +303,28 @@ class CycleTests(WorkerFixture):
         summary = worker.failure_summary(caught.exception.reason)
         self.assertNotIn("REVOKED", json.dumps(summary))
 
+    def test_a_permanently_refused_program_does_not_block_the_rotation(self):
+        """Measured on the first natural production cycle, then fixed here.
+
+        Two Application-class programmes answered 403 to every scope request.
+        Because only validated programmes were stamped, they sorted first on
+        every cycle and would have consumed a quarter of the batch forever --
+        and eight such programmes would have stalled the rotation completely
+        while every run still reported success.
+        """
+
+        programs = [program_record(uuid) for uuid in (UUID_A, UUID_B, UUID_C)]
+        for _ in range(3):
+            self.cycle(
+                self.router(programs=programs, failures={UUID_A: 403}),
+                scope_batch=1,
+            )
+        stored = sorted(p.stem for p in (self.state_root / "scope").iterdir())
+        self.assertEqual(stored, sorted([UUID_B, UUID_C]))
+        rotation = self.read("rotation", "state.json")
+        self.assertIn(UUID_A, rotation["attempted_at_sequence"])
+        self.assertNotIn(UUID_A, rotation["verified_at_sequence"])
+
     def test_one_unreadable_program_is_not_a_removal(self):
         programs = [program_record(UUID_A), program_record(UUID_B)]
         self.cycle(self.router(programs=programs), scope_batch=2)

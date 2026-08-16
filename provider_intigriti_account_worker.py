@@ -290,8 +290,13 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
     if rows:
         append_correlation(measurement_dir, rows)
     _write_json(catalog_dir / "current.json", catalog)
-    if validated:
-        verification = state.record_verification(verification, validated)
+    reached = validated + [row["program_id"] for row in failures]
+    if reached:
+        # Everything the pass reached moves to the back of the queue; only what
+        # we actually read is recorded as verified.
+        verification = state.record_verification(
+            verification, validated, attempted=reached
+        )
     _write_json(rotation_dir / "state.json", verification)
     _write_json(activity_dir / "cursor.json",
                 state.advance_cursor(cursor, activities, accepted=True))
