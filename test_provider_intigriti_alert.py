@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+
+"""Offline tests for the Intigriti semantic alert / reconciliation layer.
+
+Zero network.  Scope artifacts are produced by the real collector builder, so
+the shapes under test are the shapes production writes.
+"""
+
+from pathlib import Path
+import sys
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import provider_intigriti_account as api  # noqa: E402
+import provider_intigriti_alert as alert  # noqa: E402
+
+from test_provider_intigriti_account import (  # noqa: E402
+    ALIAS, ASSET_A, ASSET_B, UUID_A, UUID_B, VERSION_A, VERSION_B,
+    asset, scope_document,
+)
+
+
+ASSET_C = "14141414-3434-5656-7878-909090909090"
+
+
+def scope(assets=None, version_id=VERSION_A, program_id=UUID_A):
+    return api.build_scope(
+        scope_document(program_id=program_id, version_id=version_id,
+                       assets=assets),
+        program_id=program_id, account_alias=ALIAS,
+    )
+
+
+def one(value="https://a.example", tier="Tier 1", asset_id=ASSET_A,
+        kind="Url", description="main site", skills=None):
+    return asset(asset_id=asset_id, endpoint=value, type_value=kind, tier=tier,
+                 description=description, skills=skills)
+
+
+class ObservabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.state = alert.initial_program_state(UUID_A)
+
+    def test_a_first_readable_scope_is_a_baseline_not_additions(self):
+        moved, event = alert.apply_observation(
+            self.state, alert.OUTCOME_READABLE, scope=scope([one()])
+        )
+        self.assertEqual(event, alert.OBS_BASELINED)
+        self.assertEqual(moved["access_state"], alert.ACCESS_READABLE)
+        self.assertEqual(moved["readable_observations"], 1)
+
+    def test_an_unchanged_readable_scope_produces_no_occurrence(self):
+        before = scope([one()])
+        state, _ = alert.apply_observation(self.state, alert.OUTCOME_READABLE,
+                                           scope=before)
+        after = scope([one()])
+        _, event = alert.apply_observation(state, alert.OUTCOME_READABLE,
+                                           scope=after)
+        self.assertEqual(event, alert.OBS_UNCHANGED)
+        delta = alert.compute_delta(before, after)
+        self.assertFalse(delta["digest_changed"])
+        self.assertEqual(alert.plan_occurrences(delta, before and
+                                                alert.canonical_program_key(UUID_A)),
+                         [])
+
+    def test_a_changed_readable_scope_produces_a_delta_occurrence(self):
+        before = scope([one()])
+        after = scope([one(), one(value="https://b.example",
+                               asset_id=ASSET_B)])
+        delta = alert.compute_delta(before, after)
+        self.assertTrue(alert.is_actionable(delta))
+        planned = alert.plan_occurrences(
+            delta, alert.canonical_program_key(UUID_A))
+        self.assertEqual(len(planned), 1)
+        self.assertEqual(planned[0]["fact_type"], alert.FACT_ASSET_ADDED)
+
+    def test_a_denial_preserves_the_previous_scope_and_removes_nothing(self):
+        readable = scope([one()])
+        state, _ = alert.apply_observation(self.state, alert.OUTCOME_READABLE,
+                                           scope=readable)
+        denied, event = alert.apply_observation(state, alert.OUTCOME_DENIED)
+        self.assertEqual(event, alert.OBS_DENIED)
+        self.assertEqual(denied["access_state"], alert.ACCESS_DENIED)
+        # Everything we learned is still there.
+        self.assertEqual(denied["last_readable_digest"],
+                         readable["semantic_sha256"])
+        self.assertEqual(denied["last_readable_version_id"], VERSION_A)
+        self.assertEqual(denied["readable_observations"], 1)
+
+    def test_a_denial_on_a_never_observed_program_is_not_an_empty_baseline(self):
+        denied, event = alert.apply_observation(self.state,
+                                                alert.OUTCOME_DENIED)
+        self.assertEqual(denied["access_state"], alert.ACCESS_DENIED)
+        self.assertIsNone(denied["last_readable_digest"])
+        self.assertEqual(event, alert.OBS_UNCHANGED)
+
+    def test_denied_then_readable_for_the_first_time_is_a_baseline(self):
+        denied, _ = alert.apply_observation(self.state, alert.OUTCOME_DENIED)
+        moved, event = alert.apply_observation(
+            denied, alert.OUTCOME_READABLE, scope=scope([one()])
+        )
+        self.assertEqual(event, alert.OBS_BASELINED)
+
+    def test_readable_then_denied_then_readable_compares_to_last_readable(self):
+        """Changes can happen while we are locked out.  They are changes."""
+
+        before = scope([one()])
+        state, _ = alert.apply_observation(self.state, alert.OUTCOME_READABLE,
+                                           scope=before)
+        state, _ = alert.apply_observation(state, alert.OUTCOME_DENIED)
+        after = scope([one(value="https://moved.example")],
+                      version_id=VERSION_B)
+        state, event = alert.apply_observation(state, alert.OUTCOME_READABLE,
+                                               scope=after)
+        self.assertEqual(event, alert.OBS_REGAINED)
+        delta = alert.compute_delta(before, after)
+        self.assertTrue(alert.is_actionable(delta))
+        self.assertEqual(delta["counts"].get(alert.DELTA_VALUE_CHANGED), 1)
+
+    def test_a_source_failure_changes_nothing_we_learned(self):
+        readable = scope([one()])
+        state, _ = alert.apply_observation(self.state, alert.OUTCOME_READABLE,
+                                           scope=readable)
+        after, event = alert.apply_observation(state, alert.OUTCOME_FAILED)
+        self.assertEqual(event, alert.OBS_UNCHANGED)
+        self.assertEqual(after["access_state"], alert.ACCESS_READABLE)
+        self.assertEqual(after["last_readable_digest"],
+                         readable["semantic_sha256"])
+
+    def test_no_access_state_claims_permanence(self):
+        for name in alert.ACCESS_STATES:
+            for forbidden in ("PERMANENT", "FOREVER", "INACCESSIBLE"):
+                self.assertNotIn(forbidden, name.upper())
+        self.assertIn("CURRENTLY", alert.ACCESS_DENIED)
+
+    def test_access_state_never_encodes_the_confidentiality_class(self):
+        for name in alert.ACCESS_STATES:
+            for forbidden in ("PUBLIC", "REGISTERED", "APPLICATION",
+                              "INVITE", "PRIVATE"):
+                self.assertNotIn(forbidden, name.upper())
+
+
+class DisappearanceTests(unittest.TestCase):
+    def test_a_healthy_catalog_that_lacks_the_program_is_a_candidate(self):
+        self.assertTrue(alert.program_presence_removal_candidate(
+            was_account_visible=True, catalog_healthy=True,
+            present_in_catalog=False))
+
+    def test_an_account_source_failure_is_not_a_disappearance(self):
+        self.assertFalse(alert.program_presence_removal_candidate(
+            was_account_visible=True, catalog_healthy=False,
+            present_in_catalog=False))
+
+    def test_a_program_still_in_the_catalog_is_not_a_disappearance(self):
+        self.assertFalse(alert.program_presence_removal_candidate(
+            was_account_visible=True, catalog_healthy=True,
+            present_in_catalog=True))
+
+    def test_a_403_cannot_reach_the_disappearance_decision_at_all(self):
+        """Denial is a scope-fetch outcome; presence is a catalog question."""
+
+        state = alert.initial_program_state(UUID_A)
+        denied, _ = alert.apply_observation(state, alert.OUTCOME_DENIED)
+        self.assertEqual(denied["access_state"], alert.ACCESS_DENIED)
+        self.assertFalse(alert.program_presence_removal_candidate(
+            was_account_visible=True, catalog_healthy=True,
+            present_in_catalog=True))
+
+
+class DeltaTests(unittest.TestCase):
+    def test_an_added_and_a_removed_asset_are_classified(self):
+        before = scope([one()])
+        after = scope([one(value="https://b.example", asset_id=ASSET_B)])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["counts"].get(alert.DELTA_ADDED), 1)
+        self.assertEqual(delta["counts"].get(alert.DELTA_REMOVED), 1)
+
+    def test_an_in_out_change_is_its_own_class(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier=api.OUT_OF_SCOPE_TIER)])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["counts"].get(alert.DELTA_STATUS_CHANGED), 1)
+        change = delta["changes"][0]
+        self.assertEqual(change["old_status"], api.SCOPE_IN)
+        self.assertEqual(change["new_status"], api.SCOPE_OUT)
+
+    def test_a_tier_move_inside_scope_is_not_an_in_out_change(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier="Tier 3")])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["counts"].get(alert.DELTA_TIER_CHANGED), 1)
+        self.assertIsNone(delta["counts"].get(alert.DELTA_STATUS_CHANGED))
+
+    def test_a_description_only_change_is_never_actionable(self):
+        """Half of all observed assets carry prose."""
+
+        before = scope([one(description="old wording")])
+        after = scope([one(description="new wording")])
+        delta = alert.compute_delta(before, after)
+        self.assertTrue(delta["digest_changed"])
+        self.assertEqual(delta["targeting_change_count"], 0)
+        self.assertEqual(delta["descriptive_change_count"], 1)
+        self.assertFalse(alert.is_actionable(delta))
+        self.assertEqual(alert.plan_occurrences(
+            delta, alert.canonical_program_key(UUID_A)), [])
+
+    def test_a_required_skills_change_is_descriptive_not_targeting(self):
+        before = scope([one(skills=[{"id": "1", "name": "Web"}])])
+        after = scope([one(skills=[{"id": "2", "name": "Mobile"}])])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["targeting_change_count"], 0)
+        self.assertFalse(alert.is_actionable(delta))
+
+    def test_a_digest_change_alone_never_decides_actionability(self):
+        before = scope([one(description="x")])
+        after = scope([one(description="y")], version_id=VERSION_B)
+        delta = alert.compute_delta(before, after)
+        self.assertTrue(delta["digest_changed"])
+        self.assertTrue(delta["version_changed"])
+        self.assertFalse(alert.is_actionable(delta))
+
+    def test_a_reissued_provider_id_is_not_a_phantom_add_and_remove(self):
+        """Id stability across revisions is untested, so identity does not
+        depend on it."""
+
+        before = scope([one(asset_id=ASSET_A)])
+        after = scope([one(asset_id=ASSET_C)])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["targeting_change_count"], 0)
+        self.assertEqual(delta["id_reissue_suspected"], 1)
+
+    def test_a_stable_id_with_a_new_value_is_a_value_change(self):
+        before = scope([one(value="https://old.example")])
+        after = scope([one(value="https://new.example")])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["counts"].get(alert.DELTA_VALUE_CHANGED), 1)
+        self.assertEqual(delta["id_reissue_suspected"], 0)
+
+    def test_an_unknown_tier_never_becomes_silently_in_scope(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier="Tier 9")])
+        delta = alert.compute_delta(before, after)
+        change = delta["changes"][0]
+        self.assertEqual(change["new_status"], api.SCOPE_UNDETERMINED)
+        self.assertNotEqual(change["new_status"], api.SCOPE_IN)
+
+    def test_a_duplicated_target_row_disappearing_is_not_a_removal(self):
+        """Found in the real corpus: 12 of 2564 assets duplicate a target.
+
+        The collector keeps both rows when they agree about in/out, so a
+        row-by-row diff would report the target removed when one twin goes --
+        while it is still fully in scope through the other.
+        """
+
+        twin = scope([one(asset_id=ASSET_A),
+                      one(asset_id=ASSET_B, description="second listing")])
+        single = scope([one(asset_id=ASSET_A)])
+        self.assertEqual(len(twin["assets"]), 2)
+        delta = alert.compute_delta(twin, single)
+        self.assertEqual(delta["targeting_change_count"], 0)
+        self.assertFalse(alert.is_actionable(delta))
+        self.assertEqual(alert.plan_occurrences(
+            delta, alert.canonical_program_key(UUID_A)), [])
+
+    def test_a_duplicated_target_is_folded_and_counted(self):
+        twin = scope([one(asset_id=ASSET_A),
+                      one(asset_id=ASSET_B, description="second listing")])
+        delta = alert.compute_delta(twin, twin)
+        self.assertEqual(delta["duplicate_rows_folded"], 1)
+        self.assertEqual(delta["targeting_change_count"], 0)
+
+    def test_removing_the_last_row_of_a_target_is_a_removal(self):
+        twin = scope([one(asset_id=ASSET_A),
+                      one(asset_id=ASSET_B, description="second listing")])
+        empty = scope([])
+        delta = alert.compute_delta(twin, empty)
+        self.assertEqual(delta["counts"].get(alert.DELTA_REMOVED), 1)
+        self.assertTrue(alert.is_actionable(delta))
+
+    def test_scopes_of_different_programs_are_refused(self):
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert.compute_delta(scope([one()]),
+                                scope([one()], program_id=UUID_B))
+
+
+class MetadataTests(unittest.TestCase):
+    def row(self, **overrides):
+        base = {
+            "confidentiality_level": "Public",
+            "following": False,
+            "handle": "acme",
+            "max_bounty": {"currency": "EUR", "value": 5000},
+            "min_bounty": {"currency": "EUR", "value": 50},
+            "name": "Acme Programme",
+            "program_id": UUID_A,
+            "status": "Open",
+            "type": "Bug Bounty",
+        }
+        base.update(overrides)
+        return base
+
+    def test_a_status_change_is_metadata_not_a_scope_delta(self):
+        delta = alert.program_metadata_delta(self.row(),
+                                             self.row(status="Suspended"))
+        self.assertEqual(delta["changed_fields"], ["status"])
+        self.assertEqual(delta["new"]["status"], "Suspended")
+
+    def test_a_confidentiality_change_is_metadata(self):
+        delta = alert.program_metadata_delta(
+            self.row(), self.row(confidentiality_level="Registered"))
+        self.assertEqual(delta["changed_fields"], ["confidentiality_level"])
+
+    def test_a_bounty_range_change_is_metadata(self):
+        delta = alert.program_metadata_delta(
+            self.row(), self.row(max_bounty={"currency": "EUR", "value": 9000}))
+        self.assertEqual(delta["changed_fields"], ["max_bounty"])
+
+    def test_the_reader_only_field_following_is_not_a_program_change(self):
+        delta = alert.program_metadata_delta(self.row(),
+                                             self.row(following=True))
+        self.assertEqual(delta["changed_fields"], [])
+
+    def test_a_first_observation_concludes_nothing(self):
+        delta = alert.program_metadata_delta(None, self.row())
+        self.assertTrue(delta["first_observation"])
+        self.assertEqual(delta["changed_fields"], [])
+
+    def test_metadata_fields_never_overlap_the_asset_delta_classes(self):
+        self.assertFalse(set(alert.METADATA_FIELDS) & set(alert.DELTA_CLASSES))
+        self.assertNotIn(alert.FACT_PROGRAM_METADATA_CHANGED, alert.FACT_TYPES)
+
+
+class SignalIndependenceTests(unittest.TestCase):
+    """Four of six observed changes had no activity and no version move."""
+
+    def setUp(self):
+        self.before = scope([one()])
+        self.after = scope([one(), one(value="https://b.example",
+                                       asset_id=ASSET_B)])
+        self.delta = alert.compute_delta(self.before, self.after)
+
+    def test_an_alert_is_possible_with_no_activity(self):
+        provenance = alert.signal_provenance(
+            activity_signalled=False, activity_to_version_ids=[],
+            version_changed=False, catalog_row_changed=False,
+            rotation_selected=True,
+            previous_digest=self.before["semantic_sha256"],
+            new_digest=self.after["semantic_sha256"])
+        self.assertTrue(alert.is_actionable(self.delta))
+        self.assertFalse(provenance["detected_by_activity"])
+        self.assertTrue(provenance["rotation_selected"])
+
+    def test_an_alert_is_possible_with_an_unchanged_version_id(self):
+        self.assertEqual(self.before["scope_version_id"],
+                         self.after["scope_version_id"])
+        self.assertFalse(self.delta["version_changed"])
+        self.assertTrue(alert.is_actionable(self.delta))
+
+    def test_an_alert_is_possible_with_an_unchanged_catalog_row(self):
+        provenance = alert.signal_provenance(
+            activity_signalled=False, activity_to_version_ids=[],
+            version_changed=False, catalog_row_changed=False,
+            rotation_selected=True, previous_digest="a", new_digest="b")
+        self.assertFalse(provenance["catalog_row_changed"])
+        self.assertTrue(alert.is_actionable(self.delta))
+
+    def test_provenance_is_evidence_and_carries_no_authority(self):
+        provenance = alert.signal_provenance(
+            activity_signalled=True, activity_to_version_ids=[VERSION_B],
+            version_changed=True, catalog_row_changed=True,
+            rotation_selected=False, previous_digest="a", new_digest="b")
+        self.assertEqual(provenance["activity_to_version_ids"], [VERSION_B])
+        # No field in provenance can make an empty delta actionable.
+        empty = alert.compute_delta(self.before, self.before)
+        self.assertFalse(alert.is_actionable(empty))
+
+
+class OccurrenceTests(unittest.TestCase):
+    def key(self):
+        return alert.canonical_program_key(UUID_A)
+
+    def plan(self, before, after):
+        return alert.plan_occurrences(alert.compute_delta(before, after),
+                                      self.key())
+
+    def test_add_remove_add_produces_three_distinct_occurrences(self):
+        empty = scope([])
+        present = scope([one()])
+        first = self.plan(empty, present)
+        second = self.plan(present, empty)
+        third = self.plan(empty, present)
+        self.assertEqual([t["fact_type"] for t in first],
+                         [alert.FACT_ASSET_ADDED])
+        self.assertEqual([t["fact_type"] for t in second],
+                         [alert.FACT_ASSET_REMOVED])
+        self.assertEqual([t["fact_type"] for t in third],
+                         [alert.FACT_ASSET_ADDED])
+
+        subject = first[0]["semantic_subject_id"]
+        self.assertEqual(second[0]["semantic_subject_id"], subject)
+        self.assertEqual(third[0]["semantic_subject_id"], subject)
+        ids = {
+            alert.occurrence_id(subject, 1, first[0]["transition_signature"]),
+            alert.occurrence_id(subject, 2, second[0]["transition_signature"]),
+            alert.occurrence_id(subject, 3, third[0]["transition_signature"]),
+        }
+        self.assertEqual(len(ids), 3)
+
+    def test_the_first_and_third_transition_share_a_signature_not_an_id(self):
+        empty = scope([])
+        present = scope([one()])
+        add = self.plan(empty, present)[0]
+        again = self.plan(empty, present)[0]
+        self.assertEqual(add["transition_signature"],
+                         again["transition_signature"])
+        subject = add["semantic_subject_id"]
+        self.assertNotEqual(
+            alert.occurrence_id(subject, 1, add["transition_signature"]),
+            alert.occurrence_id(subject, 3, again["transition_signature"]),
+        )
+
+    def test_a_retry_replays_the_same_occurrence(self):
+        empty = scope([])
+        present = scope([one()])
+        first = self.plan(empty, present)[0]
+        retry = self.plan(empty, present)[0]
+        subject = first["semantic_subject_id"]
+        self.assertEqual(
+            alert.occurrence_id(subject, 1, first["transition_signature"]),
+            alert.occurrence_id(subject, 1, retry["transition_signature"]),
+        )
+
+    def test_a_value_change_decomposes_into_two_subjects(self):
+        before = scope([one(value="https://old.example")])
+        after = scope([one(value="https://new.example")])
+        planned = self.plan(before, after)
+        self.assertEqual(sorted(t["fact_type"] for t in planned),
+                         [alert.FACT_ASSET_ADDED, alert.FACT_ASSET_REMOVED])
+        self.assertEqual(len({t["semantic_subject_id"] for t in planned}), 2)
+
+    def test_a_status_change_keeps_one_subject(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier=api.OUT_OF_SCOPE_TIER)])
+        planned = self.plan(before, after)
+        self.assertEqual(len(planned), 1)
+        self.assertEqual(planned[0]["fact_type"],
+                         alert.FACT_ASSET_STATUS_CHANGED)
+
+    def test_a_subject_cannot_collide_with_another_provider(self):
+        subject = alert.semantic_subject_id(self.key(), "Url", "https://a.example")
+        other = alert.semantic_subject_id(
+            alert.canonical_program_key(UUID_B), "Url", "https://a.example")
+        self.assertNotEqual(subject, other)
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert.semantic_subject_id("bugcrowd:x", "Url", "https://a.example")
+
+    def test_every_transition_declares_its_provider(self):
+        for transition in self.plan(scope([]), scope([one()])):
+            self.assertEqual(transition["provider"], alert.PROVIDER)
+
+    def test_an_occurrence_sequence_must_be_positive(self):
+        for bad in (0, -1, "1"):
+            with self.assertRaises(alert.IntigritiAlertError):
+                alert.occurrence_id("subject", bad, "signature")
+
+    def test_an_unsupported_fact_type_is_refused(self):
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert.transition_signature("subject", "ASSET_RENAMED", None, None)
+
+
+class AlertContentTests(unittest.TestCase):
+    def delta(self, count=2):
+        before = scope([one()])
+        after = scope([one()] + [
+            one(value=f"https://n{index}.example",
+                asset_id=f"{index:08d}-3434-5656-7878-909090909090")
+            for index in range(count)
+        ])
+        return alert.compute_delta(before, after)
+
+    def render(self, delta, **kwargs):
+        options = {
+            "program_name": "Acme Programme",
+            "program_handle": "acme",
+            "confidentiality_level": "Registered",
+            "presence": "ACCOUNT_ONLY",
+        }
+        options.update(kwargs)
+        return alert.render_alert(delta, **options)
+
+    def test_the_alert_names_the_platform_program_and_change(self):
+        text = self.render(self.delta())
+        self.assertIn("Intigriti", text)
+        self.assertIn("Acme Programme", text)
+        self.assertIn("added 2", text)
+
+    def test_the_alert_leaks_no_internals(self):
+        text = self.render(self.delta())
+        for forbidden in (UUID_A, VERSION_A, "semantic_sha256", "/var/lib",
+                          "cursor", "occurrence_seq", "subject"):
+            self.assertNotIn(forbidden, text)
+
+    def test_a_large_delta_is_bounded_but_reports_exact_totals(self):
+        delta = self.delta(count=40)
+        text = self.render(delta)
+        listed = [line for line in text.splitlines()
+                  if line.startswith("  +")]
+        self.assertEqual(len(listed), alert.MAX_LISTED_ASSETS)
+        self.assertIn("40 total", text)
+
+    def test_descriptive_edits_are_mentioned_as_not_scope_changes(self):
+        before = scope([one(description="old"), one(value="https://b.example",
+                                                    asset_id=ASSET_B)])
+        after = scope([one(description="new"),
+                       one(value="https://b.example", asset_id=ASSET_B),
+                       one(value="https://c.example", asset_id=ASSET_C)])
+        text = self.render(alert.compute_delta(before, after))
+        self.assertIn("descriptive", text)
+        self.assertIn("not scope changes", text)
+
+    def test_a_non_actionable_delta_cannot_be_rendered(self):
+        before = scope([one(description="old")])
+        after = scope([one(description="new")])
+        with self.assertRaises(alert.IntigritiAlertError):
+            self.render(alert.compute_delta(before, after))
+
+    def test_the_presence_label_is_not_a_confidentiality_claim(self):
+        text = self.render(self.delta(), presence="ACCOUNT_ONLY",
+                           confidentiality_level="Public")
+        self.assertIn("ACCOUNT_ONLY", text)
+        self.assertIn("Public", text)
+        for forbidden in ("private", "invite-only", "confidential"):
+            self.assertNotIn(forbidden, text.lower())
+
+    def test_an_out_of_scope_move_reads_as_a_status_change(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier=api.OUT_OF_SCOPE_TIER)])
+        text = self.render(alert.compute_delta(before, after))
+        self.assertIn("in/out changed", text)
+        self.assertIn(api.SCOPE_OUT, text)
+
+
+class ContractTests(unittest.TestCase):
+    def test_the_module_sends_nothing_and_stores_nothing(self):
+        text = Path(alert.__file__).read_text(encoding="utf-8")
+        for forbidden in ("TG_ASSETS", "TG_PROGRAMS", "api.telegram.org",
+                          "sendMessage", "urllib", "open("):
+            self.assertNotIn(forbidden, text)
+
+    def test_the_module_uses_no_wall_clock(self):
+        text = Path(alert.__file__).read_text(encoding="utf-8")
+        for forbidden in ("time.time", "datetime.now", "utcnow"):
+            self.assertNotIn(forbidden, text)
+
+    def test_delta_classes_are_split_into_targeting_and_descriptive(self):
+        self.assertEqual(
+            set(alert.DELTA_CLASSES),
+            set(alert.TARGETING_DELTAS) | set(alert.DESCRIPTIVE_DELTAS))
+        self.assertFalse(
+            set(alert.TARGETING_DELTAS) & set(alert.DESCRIPTIVE_DELTAS))
+
+    def test_the_layer_never_claims_a_signal_proves_anything(self):
+        text = Path(alert.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("PROVEN", text)
+        self.assertIn("falsified", text.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

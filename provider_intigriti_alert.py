@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+
+"""Intigriti semantic scope change: observability, delta, occurrence.
+
+The soak settled the argument this layer had to be designed around.  Over 320
+comparable observations, six scope changes happened; the activity feed reported
+two of them, the scope ``versionId`` moved for two, and the other four were
+found by nothing except fetching the scope again and comparing it.  All three
+provider signals are falsified as complete oracles, which fixes the shape of
+this file:
+
+    signals choose WHEN to inspect.  Semantic comparison decides WHAT changed.
+
+A signal is provenance attached to a fact.  It is never the fact.  Nothing here
+can turn an activity, a version bump or a catalog edit into a scope change, and
+nothing here can conclude "unchanged" from their silence -- four times out of
+six that silence was wrong.
+
+There is a second layer of the same idea, forced by the evidence we could not
+get.  The scope digest is computed over the whole provider artifact, and half
+of all assets carry a free-text description, so a digest change may be nothing
+but prose churn.  We cannot measure how often, because the shadow overwrites
+each scope in place and no historical revision survives -- so the six observed
+changes cannot be classified after the fact.  Rather than guess, or split the
+digest speculatively, the digest is demoted to exactly what it can honestly be:
+a cheap trigger saying "something in this artifact moved".  The delta below is
+the authority on whether anything *actionable* moved, and it separates
+targeting semantics from descriptive text so a reworded paragraph cannot
+become an alert.
+
+Observability is modelled explicitly rather than collapsed into presence.  A
+programme whose scope we have never read is not a programme with no assets; a
+programme that answers 403 today has not removed anything; and a 403 is not a
+disappearance.  Thirty-one programmes answered access-denied during the soak
+and the honest description of them is exactly that -- access denied under the
+current account and API context during the cycles we observed.  Whether that is
+permanent, and why, is not something we have evidence for, so no state name
+here claims it.
+"""
+
+import hashlib
+import json
+import re
+
+
+ALERT_SCHEMA_VERSION = 1
+
+PROVIDER = "intigriti"
+
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+# --------------------------------------------------------------- observability
+
+# How much we can currently see of a programme's scope.  Deliberately separate
+# from the provider's confidentiality class and from presence: a programme can
+# be Public and denied, or ACCOUNT_ONLY and perfectly readable.
+ACCESS_NEVER_OBSERVED = "NEVER_OBSERVED"
+ACCESS_READABLE = "READABLE"
+ACCESS_DENIED = "CURRENTLY_DENIED"
+ACCESS_SOURCE_FAILED = "SOURCE_FAILED"
+ACCESS_STATES = (
+    ACCESS_DENIED,
+    ACCESS_NEVER_OBSERVED,
+    ACCESS_READABLE,
+    ACCESS_SOURCE_FAILED,
+)
+
+# Observability movement is its own fact class.  It is recorded, and it is not
+# an asset change: a programme becoming readable did not add its assets to the
+# internet, and one becoming unreadable did not remove them.
+OBS_BASELINED = "SCOPE_BASELINED"
+OBS_DENIED = "SCOPE_ACCESS_DENIED"
+OBS_REGAINED = "SCOPE_ACCESS_REGAINED"
+OBS_UNCHANGED = "SCOPE_OBSERVABILITY_UNCHANGED"
+OBSERVABILITY_EVENTS = (OBS_BASELINED, OBS_DENIED, OBS_REGAINED, OBS_UNCHANGED)
+
+# What a single observation attempt returned.
+OUTCOME_READABLE = "READABLE"
+OUTCOME_DENIED = "ACCESS_DENIED"
+OUTCOME_FAILED = "SOURCE_FAILED"
+OUTCOMES = (OUTCOME_DENIED, OUTCOME_FAILED, OUTCOME_READABLE)
+
+# ---------------------------------------------------------------------- delta
+
+# Targeting semantics: what an asset *is* and whether it is in play.
+DELTA_ADDED = "ASSET_ADDED"
+DELTA_REMOVED = "ASSET_REMOVED"
+DELTA_STATUS_CHANGED = "ASSET_SCOPE_STATUS_CHANGED"
+DELTA_TYPE_CHANGED = "ASSET_TYPE_CHANGED"
+DELTA_VALUE_CHANGED = "ASSET_VALUE_CHANGED"
+DELTA_TIER_CHANGED = "ASSET_TIER_CHANGED"
+TARGETING_DELTAS = (
+    DELTA_ADDED,
+    DELTA_REMOVED,
+    DELTA_STATUS_CHANGED,
+    DELTA_TIER_CHANGED,
+    DELTA_TYPE_CHANGED,
+    DELTA_VALUE_CHANGED,
+)
+
+# Descriptive text: real provider content, carried and diffed, but never on its
+# own a reason to wake somebody up.  Fifty per cent of observed assets carry a
+# description, so treating prose as a scope change would be the loudest and
+# least useful signal we could build.
+DELTA_DESCRIPTION_CHANGED = "ASSET_DESCRIPTION_CHANGED"
+DELTA_SKILLS_CHANGED = "ASSET_REQUIRED_SKILLS_CHANGED"
+DESCRIPTIVE_DELTAS = (DELTA_DESCRIPTION_CHANGED, DELTA_SKILLS_CHANGED)
+
+DELTA_CLASSES = tuple(sorted(TARGETING_DELTAS + DESCRIPTIVE_DELTAS))
+
+# Provider asset ids are unique inside every snapshot we hold -- 2564 assets,
+# 2564 distinct ids, none shared between programmes -- which makes them look
+# like the obvious identity.  They are not used as one: no two revisions of a
+# programme have ever been compared, so "the id survives an edit" is untested,
+# and an identity resting on an untested assumption turns a re-issued id into a
+# phantom removal.  The id is kept as evidence instead: ``id_reissue_suspected``
+# counts targets that stayed put while their id moved, which is the measurement
+# that would settle the question.
+
+# ----------------------------------------------------------------- occurrence
+
+FACT_ASSET_ADDED = "ASSET_ADDED"
+FACT_ASSET_REMOVED = "ASSET_REMOVED"
+FACT_ASSET_STATUS_CHANGED = "ASSET_SCOPE_STATUS_CHANGED"
+FACT_TYPES = (FACT_ASSET_ADDED, FACT_ASSET_REMOVED, FACT_ASSET_STATUS_CHANGED)
+
+# Programme presence is a different subject class entirely and needs a healthy
+# account catalog to move at all.
+FACT_PROGRAM_DISAPPEARED = "PROGRAM_PRESENCE_REMOVAL_CANDIDATE"
+
+MAX_LISTED_ASSETS = 15
+
+
+class IntigritiAlertError(ValueError):
+    """One closed failure type.  Nothing ambiguous becomes a fact."""
+
+
+def _canonical(document):
+    return json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def _digest(document):
+    return hashlib.sha256(_canonical(document)).hexdigest()
+
+
+def canonical_program_key(program_id):
+    if not isinstance(program_id, str) or not UUID_RE.match(program_id):
+        raise IntigritiAlertError("program identity is malformed")
+    return f"{PROVIDER}:{program_id}"
+
+
+# --------------------------------------------------------------- observability
+
+
+def initial_program_state(program_id):
+    """A programme we are account-visible on and have never read."""
+
+    return {
+        "access_state": ACCESS_NEVER_OBSERVED,
+        "last_readable_digest": None,
+        "last_readable_version_id": None,
+        "program_key": canonical_program_key(program_id),
+        "readable_observations": 0,
+    }
+
+
+def apply_observation(state, outcome, *, scope=None):
+    """Fold one observation into a programme's observability state.
+
+    Four rules, each of which exists because its opposite would invent a fact:
+
+    * a first readable scope is a BASELINE, never a set of additions -- the
+      assets were there before we could see them and nobody added them;
+    * a denial preserves the last readable scope untouched, because "we were
+      refused" is not "the targets are gone";
+    * a denial never becomes a disappearance, which requires the catalog;
+    * a source failure changes nothing at all, since our own outage is not an
+      observation of the provider.
+    """
+
+    if outcome not in OUTCOMES:
+        raise IntigritiAlertError("observation outcome is unsupported")
+    if state["access_state"] not in ACCESS_STATES:
+        raise IntigritiAlertError("access state is unsupported")
+    moved = dict(state)
+
+    if outcome == OUTCOME_FAILED:
+        # Our failure is not the provider's answer.  Record it without
+        # disturbing anything we previously learned.
+        moved["access_state"] = (
+            ACCESS_SOURCE_FAILED if state["access_state"] == ACCESS_NEVER_OBSERVED
+            else state["access_state"]
+        )
+        return moved, OBS_UNCHANGED
+
+    if outcome == OUTCOME_DENIED:
+        previous = state["access_state"]
+        moved["access_state"] = ACCESS_DENIED
+        # Whatever we last read stays exactly where it is.
+        if previous == ACCESS_READABLE:
+            return moved, OBS_DENIED
+        return moved, OBS_UNCHANGED
+
+    if scope is None:
+        raise IntigritiAlertError("a readable observation needs a scope")
+    previous = state["access_state"]
+    had_readable = state["last_readable_digest"] is not None
+    moved["access_state"] = ACCESS_READABLE
+    moved["last_readable_digest"] = scope["semantic_sha256"]
+    moved["last_readable_version_id"] = scope["scope_version_id"]
+    moved["readable_observations"] = state["readable_observations"] + 1
+    if not had_readable:
+        # First readable scope ever: baseline, no additions.
+        return moved, OBS_BASELINED
+    if previous == ACCESS_DENIED:
+        # Readable again.  The caller must now compare against the last
+        # readable scope: real changes can have happened while we were locked
+        # out, and they are changes, not a baseline.
+        return moved, OBS_REGAINED
+    return moved, OBS_UNCHANGED
+
+
+def program_presence_removal_candidate(*, was_account_visible, catalog_healthy,
+                                       present_in_catalog):
+    """Disappearance needs a healthy catalog that positively lacks the id.
+
+    A 403 from a programme's detail endpoint is not this.  An account source
+    failure is not this.  The mirror not carrying the programme is certainly not
+    this -- the mirror is missing 85 of 218 by construction.
+    """
+
+    if not was_account_visible:
+        return False
+    if not catalog_healthy:
+        return False
+    return not present_in_catalog
+
+
+# ---------------------------------------------------------------------- delta
+
+
+def asset_semantic_key(asset):
+    """What makes an asset the same target: its type and its value.
+
+    Chosen over the provider's asset id on purpose.  The ids are unique inside
+    every snapshot we hold and never shared between programmes, which makes
+    them attractive -- but no two revisions of one programme have ever been
+    compared, so "the id survives an edit" is untested.  Identity that depends
+    on an untested assumption would turn a re-issued id into a phantom
+    removal-plus-addition of a target that never moved.  The id is still used,
+    below, to *recognise* an edited asset; it is not what makes it the same one.
+    """
+
+    return (asset["provider_asset_type"], asset["raw_value"])
+
+
+def _subject_map(scope):
+    """Targets, not rows.  A programme listing one target twice has one target.
+
+    The real corpus forced this: across 2564 stored assets, 12 share a
+    ``(programme, type, value)`` key with another row of the same programme.
+    The collector allows that -- it only refuses rows that disagree about
+    in/out -- so a row-by-row diff would report ``ASSET_REMOVED`` when one of a
+    pair of identical rows disappears, for a target that is still fully in
+    scope.  Folding rows into targets first makes that impossible, and it is
+    the same unit the occurrence layer keys on.
+    """
+
+    subjects = {}
+    for asset in scope["assets"]:
+        key = asset_semantic_key(asset)
+        entry = subjects.get(key)
+        if entry is None:
+            entry = subjects[key] = {
+                "descriptions": set(),
+                "ids": set(),
+                "rows": 0,
+                "skills": set(),
+                "status": asset["scope_status_provisional"],
+                "tiers": set(),
+            }
+        entry["descriptions"].add(asset["description"])
+        entry["ids"].add(asset["provider_asset_id"])
+        entry["rows"] += 1
+        entry["skills"].add(tuple(asset["required_skills"]))
+        entry["tiers"].add(asset["provider_tier"])
+    return subjects
+
+
+def compute_delta(previous_scope, current_scope):
+    """Exactly what changed between two readable provider-native scopes.
+
+    The digest only says the artifact moved.  This says whether anything that
+    can change what is worth testing moved, and keeps that strictly apart from
+    descriptive prose.
+    """
+
+    for scope in (previous_scope, current_scope):
+        if not isinstance(scope, dict) or "assets" not in scope:
+            raise IntigritiAlertError("scope artifact is malformed")
+    if previous_scope["program_id"] != current_scope["program_id"]:
+        raise IntigritiAlertError("scopes describe different programmes")
+
+    before = _subject_map(previous_scope)
+    after = _subject_map(current_scope)
+    gone = sorted(set(before) - set(after))
+    arrived = sorted(set(after) - set(before))
+    common = sorted(set(before) & set(after))
+
+    # A target that left and one that arrived sharing a provider asset id is
+    # one target that was edited, not two events -- worth saying so in the
+    # alert text.  The durable facts still decompose into the old subject
+    # leaving and the new one arriving, because the subject *is* type+value.
+    owner = {}
+    for key in gone:
+        for identity in before[key]["ids"]:
+            owner.setdefault(identity, key)
+    edited = {}
+    for key in arrived:
+        for identity in after[key]["ids"]:
+            if identity in owner and owner[identity] not in edited.values():
+                edited[key] = owner[identity]
+                break
+
+    changes = []
+    for key in arrived:
+        if key in edited:
+            old_key = edited[key]
+            klass = (DELTA_TYPE_CHANGED if old_key[0] != key[0]
+                     else DELTA_VALUE_CHANGED)
+            changes.append(_change(klass, old_key, before[old_key], key,
+                                   after[key]))
+        else:
+            changes.append(_change(DELTA_ADDED, None, None, key, after[key]))
+    for key in gone:
+        if key in edited.values():
+            continue
+        changes.append(_change(DELTA_REMOVED, key, before[key], None, None))
+
+    id_reissued = 0
+    for key in common:
+        old, new = before[key], after[key]
+        if old["ids"] != new["ids"]:
+            id_reissued += 1
+        if old["status"] != new["status"]:
+            changes.append(_change(DELTA_STATUS_CHANGED, key, old, key, new))
+        elif old["tiers"] != new["tiers"]:
+            # Same in/out answer, different tier: the bounty moved, the target
+            # did not leave.  Not the same fact.
+            changes.append(_change(DELTA_TIER_CHANGED, key, old, key, new))
+        if old["descriptions"] != new["descriptions"]:
+            changes.append(_change(DELTA_DESCRIPTION_CHANGED, key, old, key, new))
+        if old["skills"] != new["skills"]:
+            changes.append(_change(DELTA_SKILLS_CHANGED, key, old, key, new))
+
+    targeting = [c for c in changes if c["delta_class"] in TARGETING_DELTAS]
+    descriptive = [c for c in changes if c["delta_class"] in DESCRIPTIVE_DELTAS]
+    counts = {}
+    for change in changes:
+        counts[change["delta_class"]] = counts.get(change["delta_class"], 0) + 1
+    return {
+        "changes": sorted(changes, key=lambda c: (c["delta_class"],
+                                                  c["asset_type"] or "",
+                                                  c["value"] or "")),
+        "counts": {k: counts[k] for k in sorted(counts)},
+        "descriptive_change_count": len(descriptive),
+        "digest_changed": (previous_scope["semantic_sha256"]
+                           != current_scope["semantic_sha256"]),
+        "duplicate_rows_folded": (
+            sum(entry["rows"] - 1 for entry in after.values())
+        ),
+        "id_reissue_suspected": id_reissued,
+        "program_id": current_scope["program_id"],
+        "targeting_change_count": len(targeting),
+        "version_changed": (previous_scope["scope_version_id"]
+                            != current_scope["scope_version_id"]),
+    }
+
+
+def _tier(entry):
+    """One tier string for display; targets with two rows can carry two."""
+
+    if entry is None:
+        return None
+    tiers = sorted(t for t in entry["tiers"] if t is not None)
+    return tiers[0] if len(tiers) == 1 else (", ".join(tiers) or None)
+
+
+def _change(delta_class, old_key, old, new_key, new):
+    key = new_key if new_key is not None else old_key
+    return {
+        "asset_type": key[0],
+        "delta_class": delta_class,
+        "new_status": new["status"] if new else None,
+        "new_tier": _tier(new),
+        "old_status": old["status"] if old else None,
+        "old_tier": _tier(old),
+        "previous_value": old_key[1] if old_key is not None else None,
+        "value": key[1],
+    }
+
+
+def is_actionable(delta):
+    """Only targeting semantics wake anybody up.
+
+    A digest change with zero targeting changes is a real provider edit and a
+    real thing to store; it is prose, a skill tag, or an id churn, and it is
+    not a scope change.  Whether that case is common is unmeasured -- the
+    shadow keeps no historical revisions, so the six observed changes cannot be
+    classified after the fact -- which is exactly why the decision is taken on
+    the delta rather than on the digest.
+    """
+
+    return delta["targeting_change_count"] > 0
+
+
+# ----------------------------------------------------------------- occurrence
+
+
+def semantic_subject_id(program_key, asset_type, value):
+    """One target of one programme.  Namespaced by provider, so an Intigriti
+    subject can never collide with a Bugcrowd one."""
+
+    if not program_key.startswith(f"{PROVIDER}:"):
+        raise IntigritiAlertError("program key is not an Intigriti key")
+    return _digest({
+        "asset_type": asset_type,
+        "program_key": program_key,
+        "provider": PROVIDER,
+        "value": value,
+    })
+
+
+def transition_signature(subject_id, fact_type, old_status, new_status):
+    if fact_type not in FACT_TYPES:
+        raise IntigritiAlertError("fact type is unsupported")
+    return _digest({
+        "fact_type": fact_type,
+        "new_status": new_status,
+        "old_status": old_status,
+        "subject_id": subject_id,
+    })
+
+
+def occurrence_id(subject_id, occurrence_seq, signature):
+    """Sequence is what makes ADD -> REMOVE -> ADD three durable facts.
+
+    The shape Bugcrowd had to learn: identity built from the transition alone
+    collapses the third event into the first and silently drops a real change.
+    A retry replays the same (subject, sequence, signature) and therefore the
+    same occurrence, so a crash costs a repeat rather than a duplicate.
+    """
+
+    if not isinstance(occurrence_seq, int) or occurrence_seq < 1:
+        raise IntigritiAlertError("occurrence sequence must be a positive int")
+    return _digest({
+        "occurrence_seq": occurrence_seq,
+        "subject_id": subject_id,
+        "transition_signature": signature,
+    })
+
+
+def plan_occurrences(delta, program_key):
+    """The subject-level transitions a delta implies.
+
+    A value or type change moves the target itself, so it decomposes into the
+    old subject leaving and the new one arriving -- the subject *is* the type
+    and the value.  The alert text can still say "changed"; the durable facts
+    stay one-target-one-subject, which is what keeps recurrence honest.
+    """
+
+    planned = []
+    for change in delta["changes"]:
+        klass = change["delta_class"]
+        if klass in DESCRIPTIVE_DELTAS:
+            continue
+        if klass == DELTA_TIER_CHANGED:
+            continue
+        if klass == DELTA_ADDED:
+            planned.append(_transition(program_key, change["asset_type"],
+                                       change["value"], FACT_ASSET_ADDED,
+                                       None, change["new_status"]))
+        elif klass == DELTA_REMOVED:
+            planned.append(_transition(program_key, change["asset_type"],
+                                       change["value"], FACT_ASSET_REMOVED,
+                                       change["old_status"], None))
+        elif klass == DELTA_STATUS_CHANGED:
+            planned.append(_transition(program_key, change["asset_type"],
+                                       change["value"],
+                                       FACT_ASSET_STATUS_CHANGED,
+                                       change["old_status"],
+                                       change["new_status"]))
+        elif klass in (DELTA_VALUE_CHANGED, DELTA_TYPE_CHANGED):
+            planned.append(_transition(program_key, change["asset_type"],
+                                       change["previous_value"],
+                                       FACT_ASSET_REMOVED,
+                                       change["old_status"], None))
+            planned.append(_transition(program_key, change["asset_type"],
+                                       change["value"], FACT_ASSET_ADDED,
+                                       None, change["new_status"]))
+    unique = {}
+    for item in planned:
+        unique[(item["semantic_subject_id"], item["transition_signature"])] = item
+    return [unique[key] for key in sorted(unique)]
+
+
+def _transition(program_key, asset_type, value, fact_type, old, new):
+    subject = semantic_subject_id(program_key, asset_type, value)
+    signature = transition_signature(subject, fact_type, old, new)
+    return {
+        "asset_type": asset_type,
+        "fact_type": fact_type,
+        "new_status": new,
+        "old_status": old,
+        "program_key": program_key,
+        "provider": PROVIDER,
+        "semantic_subject_id": subject,
+        "transition_signature": signature,
+        "value": value,
+    }
+
+
+# Programme metadata is a different fact class from scope.  A programme going
+# Suspended, or changing confidentiality class, or moving its bounty range, is
+# worth knowing and is not an asset delta -- mixing them would make "scope
+# changed" mean four different things.
+METADATA_FIELDS = ("confidentiality_level", "max_bounty", "min_bounty",
+                   "name", "status")
+FACT_PROGRAM_METADATA_CHANGED = "PROGRAM_METADATA_CHANGED"
+
+
+def program_metadata_delta(previous_row, current_row):
+    """Field-level change of a catalog row.
+
+    Note for the record: this cannot be applied retroactively to the five
+    catalog-row changes seen during the soak.  The shadow keeps only
+    ``catalog/current.json`` and overwrites it every cycle, so no previous row
+    survives and which fields moved is unrecoverable.  Reconstructing it from
+    the change counters would be guessing, so it is simply reported as
+    unavailable.
+    """
+
+    if previous_row is None:
+        return {"changed_fields": [], "first_observation": True,
+                "program_id": current_row["program_id"]}
+    if previous_row["program_id"] != current_row["program_id"]:
+        raise IntigritiAlertError("rows describe different programmes")
+    changed = [field for field in METADATA_FIELDS
+               if previous_row.get(field) != current_row.get(field)]
+    return {
+        "changed_fields": sorted(changed),
+        "first_observation": False,
+        "new": {field: current_row.get(field) for field in changed},
+        "previous": {field: previous_row.get(field) for field in changed},
+        "program_id": current_row["program_id"],
+    }
+
+
+def signal_provenance(*, activity_signalled, activity_to_version_ids,
+                      version_changed, catalog_row_changed, rotation_selected,
+                      previous_digest, new_digest):
+    """Evidence attached to a fact, never the reason it is a fact."""
+
+    return {
+        "activity_to_version_ids": sorted(activity_to_version_ids or []),
+        "catalog_row_changed": bool(catalog_row_changed),
+        "detected_by_activity": bool(activity_signalled),
+        "new_scope_digest": new_digest,
+        "previous_scope_digest": previous_digest,
+        "rotation_selected": bool(rotation_selected),
+        "version_changed": bool(version_changed),
+    }
+
+
+# ---------------------------------------------------------------------- alert
+
+
+def render_alert(delta, *, program_name, program_handle, confidentiality_level,
+                 presence, maximum=MAX_LISTED_ASSETS):
+    """Human-facing text.  Useful, bounded, and free of our internals.
+
+    No programme UUID, no digests, no version ids, no cursor, no state paths:
+    they identify our machinery rather than the change, and a reader cannot act
+    on any of them.
+    """
+
+    if not is_actionable(delta):
+        raise IntigritiAlertError("delta carries no targeting change")
+    lines = [f"Intigriti — {program_name}"]
+    detail = []
+    if program_handle:
+        detail.append(program_handle)
+    if confidentiality_level:
+        detail.append(confidentiality_level)
+    if presence:
+        detail.append(presence)
+    if detail:
+        lines.append(" · ".join(detail))
+
+    targeting = [c for c in delta["changes"]
+                 if c["delta_class"] in TARGETING_DELTAS]
+    counts = {}
+    for change in targeting:
+        counts[change["delta_class"]] = counts.get(change["delta_class"], 0) + 1
+    lines.append("")
+    lines.append(" · ".join(
+        f"{_label(k)} {counts[k]}" for k in sorted(counts)
+    ))
+    for change in targeting[:maximum]:
+        lines.append(f"  {_line(change)}")
+    if len(targeting) > maximum:
+        lines.append(f"  … and {len(targeting) - maximum} more "
+                     f"({len(targeting)} total)")
+    if delta["descriptive_change_count"]:
+        lines.append("")
+        lines.append(f"(also {delta['descriptive_change_count']} descriptive "
+                     f"edits, not scope changes)")
+    return "\n".join(lines)
+
+
+def _label(delta_class):
+    return {
+        DELTA_ADDED: "added",
+        DELTA_REMOVED: "removed",
+        DELTA_STATUS_CHANGED: "in/out changed",
+        DELTA_TIER_CHANGED: "tier changed",
+        DELTA_TYPE_CHANGED: "type changed",
+        DELTA_VALUE_CHANGED: "value changed",
+    }[delta_class]
+
+
+def _line(change):
+    klass = change["delta_class"]
+    value = change["value"]
+    kind = change["asset_type"] or "unknown type"
+    if klass == DELTA_ADDED:
+        return f"+ {value} [{kind}, {change['new_status']}]"
+    if klass == DELTA_REMOVED:
+        return f"- {value} [{kind}, was {change['old_status']}]"
+    if klass == DELTA_STATUS_CHANGED:
+        return (f"~ {value} [{kind}] {change['old_status']} -> "
+                f"{change['new_status']}")
+    if klass == DELTA_TIER_CHANGED:
+        return (f"~ {value} [{kind}] tier {change['old_tier']} -> "
+                f"{change['new_tier']}")
+    if klass == DELTA_TYPE_CHANGED:
+        return f"~ {value} type changed -> {kind}"
+    return f"~ {change['previous_value']} -> {value} [{kind}]"
