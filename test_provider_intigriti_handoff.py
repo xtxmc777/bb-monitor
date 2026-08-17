@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+
+"""Producer/consumer handoff correctness.  Zero network, zero delivery.
+
+These are the adversarial cases that exposed the defect: a consumer that is
+late, stopped, crashed or restarted must not cost an accepted targeting
+transition.
+"""
+
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import provider_intigriti_account as api  # noqa: E402
+import provider_intigriti_alert as alert  # noqa: E402
+import provider_intigriti_alert_worker as consumer  # noqa: E402
+import provider_intigriti_handoff as handoff  # noqa: E402
+
+from test_provider_intigriti_account import (  # noqa: E402
+    ALIAS, ASSET_A, ASSET_B, UUID_A, asset, program_record, scope_document,
+)
+
+VERSIONS = ["aaaaaaaa-bbbb-cccc-dddd-%012d" % index for index in range(6)]
+IDS = ["%08d-1111-2222-3333-444444444444" % index for index in range(6)]
+
+
+def one(value, asset_id, tier="Tier 1", description="site"):
+    return asset(asset_id=asset_id, endpoint=value, tier=tier,
+                 description=description)
+
+
+class HandoffFixture(unittest.TestCase):
+    """Base fixture.  Deliberately holds no tests of its own."""
+
+    def setUp(self):
+        self._temporary = tempfile.TemporaryDirectory(prefix="bb-handoff.")
+        self.parent = Path(self._temporary.name)
+        self.measurement = self.parent / "measurement"
+        self.dry = self.parent / "dry"
+        for name in ("scope", "scope-previous", "catalog", "measurement"):
+            (self.measurement / name).mkdir(parents=True)
+        os.chmod(self.measurement, 0o700)
+        self.dry.mkdir(mode=0o700)
+        os.chmod(self.dry, 0o700)
+        catalog = api.build_catalog(
+            [{"maxCount": 1, "records": [program_record(UUID_A)]}],
+            account_alias=ALIAS)
+        (self.measurement / "catalog" / "current.json").write_text(
+            json.dumps(catalog))
+        self.stored = None
+        self.addCleanup(self._temporary.cleanup)
+
+    def scope(self, assets, version, status_value="Open"):
+        document = scope_document(assets=assets, version_id=version)
+        document["status"] = {"id": 1, "value": status_value}
+        return api.build_scope(document, program_id=UUID_A,
+                               account_alias=ALIAS)
+
+    def accept(self, artifact, *, write_handoff=True, rotate=True):
+        """What the measurement worker does with one accepted readable scope.
+
+        Handoff first, rotation second -- the order under test.
+        """
+
+        previous = self.stored
+        written = None
+        if previous is not None and write_handoff:
+            delta = alert.compute_delta(previous, artifact)
+            written = handoff.record_transition(
+                self.measurement,
+                program_id=UUID_A,
+                program_key=alert.canonical_program_key(UUID_A),
+                account_alias=ALIAS,
+                previous_scope=previous, current_scope=artifact, delta=delta,
+                program={"name": "Acme", "handle": "acme",
+                         "confidentiality_level": "Registered",
+                         "status": artifact.get("status")},
+                provenance={"rotation_selected": True},
+            )
+        if rotate:
+            if previous is not None:
+                (self.measurement / "scope-previous" / f"{UUID_A}.json"
+                 ).write_text(json.dumps(previous))
+            (self.measurement / "scope" / f"{UUID_A}.json").write_text(
+                json.dumps(artifact))
+            self.stored = artifact
+        return written
+
+    def consume(self):
+        summary, previews = consumer.run_cycle(
+            measurement_root=self.measurement, dry_run_root=self.dry,
+            now=1787000000)
+        return summary[consumer.DECISION_WOULD_SUBMIT]
+
+    def prime(self):
+        """First consumer run adopts whatever already exists, silently."""
+
+        summary, _ = consumer.run_cycle(measurement_root=self.measurement,
+                                        dry_run_root=self.dry, now=1787000000)
+        assert summary[consumer.DECISION_WOULD_SUBMIT] == 0, summary
+        return summary
+
+    def records(self):
+        return [json.loads(p.read_text())
+                for p in sorted((self.dry / "occurrences").rglob("*.json"))]
+
+    def handoffs(self):
+        return handoff.read_all(self.measurement)
+
+    # scope shapes used across the adversarial cases
+    def a0(self):
+        return self.scope([one("https://a.example", IDS[0])], VERSIONS[0])
+
+    def a1(self):
+        return self.scope([one("https://a.example", IDS[0]),
+                           one("https://b.example", IDS[1])], VERSIONS[1])
+
+    def a2(self):
+        return self.scope([one("https://a.example", IDS[0]),
+                           one("https://b.example", IDS[1]),
+                           one("https://c.example", IDS[2])], VERSIONS[2])
+
+    def a3(self):
+        return self.scope([one("https://a.example", IDS[0]),
+                           one("https://b.example", IDS[1]),
+                           one("https://c.example", IDS[2]),
+                           one("https://d.example", IDS[3])], VERSIONS[3])
+
+
+class AdversarialTests(HandoffFixture):
+    """The four cases that proved the old design lost accepted transitions."""
+
+    def test_case_a_consumer_runs_between_every_rotation(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        first = self.consume()
+        self.accept(self.a2())
+        second = self.consume()
+        self.assertEqual((first, second), (1, 1))
+
+    def test_case_b_consumer_skipped_once_loses_nothing(self):
+        """Previously: one of two survived."""
+
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())          # consumer does NOT run
+        self.accept(self.a2())
+        self.assertEqual(self.consume(), 2)
+        self.assertEqual(len(self.handoffs()), 2)
+
+    def test_case_c_consumer_stopped_across_three_rotations(self):
+        """Previously: one of three survived."""
+
+        self.accept(self.a0())
+        self.prime()
+        for artifact in (self.a1(), self.a2(), self.a3()):
+            self.accept(artifact)
+        self.assertEqual(self.consume(), 3)
+
+    def test_case_d_a_status_flip_no_longer_destroys_the_evidence(self):
+        """Previously: zero of one survived.  This was the likely case."""
+
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())                                   # real change
+        suspended = self.scope([one("https://a.example", IDS[0]),
+                                one("https://b.example", IDS[1])],
+                               VERSIONS[1], status_value="Suspended")
+        self.accept(suspended)                                   # status flip
+        self.assertEqual(self.consume(), 1)
+        self.assertEqual(len(self.handoffs()), 1)
+
+    def test_the_old_scope_files_are_no_longer_needed(self):
+        """Delivery correctness must not depend on files that get overwritten."""
+
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        # Wipe both scope files entirely, as a later rotation effectively does.
+        for name in ("scope", "scope-previous"):
+            for path in (self.measurement / name).glob("*.json"):
+                path.unlink()
+        self.assertEqual(self.consume(), 1)
+
+    def test_a_restart_reopening_state_loses_nothing(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        self.accept(self.a2())
+        # Simulate a reboot: nothing in memory, both roots reopened from disk.
+        self.assertEqual(self.consume(), 2)
+        self.assertEqual(self.consume(), 0)
+
+
+class CrashOrderTests(HandoffFixture):
+    def test_a_crash_after_handoff_before_rotation_replays_once(self):
+        self.accept(self.a0())
+        self.prime()
+        # Handoff written, then the process dies before rotating.
+        self.accept(self.a1(), rotate=False)
+        self.assertEqual(len(self.handoffs()), 1)
+        # Next cycle re-fetches the same scope and derives the same comparison.
+        self.accept(self.a1())
+        self.assertEqual(len(self.handoffs()), 1)
+        self.assertEqual(self.consume(), 1)
+
+    def test_a_crash_before_handoff_loses_nothing(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1(), write_handoff=False, rotate=False)
+        self.assertEqual(self.handoffs(), [])
+        self.accept(self.a1())
+        self.assertEqual(len(self.handoffs()), 1)
+        self.assertEqual(self.consume(), 1)
+
+    def test_a_crash_between_occurrence_and_acknowledgement_replays(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        self.assertEqual(self.consume(), 1)
+        identity = self.records()[0]["occurrence_id"]
+        for path in (self.dry / consumer.ACK_DIRECTORY).glob("*.json"):
+            path.unlink()
+        self.assertEqual(self.consume(), 0)
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.records()[0]["occurrence_id"], identity)
+
+    def test_add_remove_add_survives_the_handoff_layer(self):
+        empty = self.scope([], VERSIONS[4])
+        present = self.scope([one("https://a.example", IDS[0])], VERSIONS[5])
+        self.accept(empty)
+        self.prime()
+        self.accept(present)
+        self.accept(empty)
+        self.accept(present)
+        self.assertEqual(len(self.handoffs()), 3)
+        self.assertEqual([r["program_transition_seq"] for r in self.handoffs()],
+                         [1, 2, 3])
+        self.assertEqual(self.consume(), 3)
+        records = self.records()
+        self.assertEqual(sorted(r["occurrence_seq"] for r in records), [1, 2, 3])
+        self.assertEqual(len({r["semantic_subject_id"] for r in records}), 1)
+
+    def test_the_same_comparison_replayed_is_not_a_recurrence(self):
+        empty = self.scope([], VERSIONS[4])
+        present = self.scope([one("https://a.example", IDS[0])], VERSIONS[5])
+        self.accept(empty)
+        self.prime()
+        self.accept(present, rotate=False)
+        self.accept(present, rotate=False)
+        self.accept(present, rotate=False)
+        self.assertEqual(len(self.handoffs()), 1)
+
+
+class SuppressionTests(HandoffFixture):
+    def test_a_metadata_only_rotation_records_no_handoff(self):
+        self.accept(self.a0())
+        self.prime()
+        suspended = self.scope([one("https://a.example", IDS[0])], VERSIONS[0],
+                               status_value="Suspended")
+        self.accept(suspended)
+        self.assertEqual(self.handoffs(), [])
+        self.assertEqual(self.consume(), 0)
+
+    def test_a_description_only_rotation_records_no_handoff(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.scope(
+            [one("https://a.example", IDS[0], description="reworded")],
+            VERSIONS[0]))
+        self.assertEqual(self.handoffs(), [])
+
+    def test_a_provider_revision_bump_alone_records_no_handoff(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.scope([one("https://a.example", IDS[0])], VERSIONS[1]))
+        self.assertEqual(self.handoffs(), [])
+
+    def test_targeting_facts_are_exact(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        record = self.handoffs()[0]
+        self.assertEqual(record["targeting_change_count"], 1)
+        self.assertEqual([t["fact_type"] for t in record["transitions"]],
+                         [alert.FACT_ASSET_ADDED])
+        self.assertEqual(record["counts"].get(alert.DELTA_ADDED), 1)
+
+    def test_a_status_transition_is_carried_exactly(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.scope(
+            [one("https://a.example", IDS[0], tier=api.OUT_OF_SCOPE_TIER)],
+            VERSIONS[1]))
+        record = self.handoffs()[0]
+        self.assertEqual([t["fact_type"] for t in record["transitions"]],
+                         [alert.FACT_ASSET_STATUS_CHANGED])
+        self.assertEqual(record["transitions"][0]["old_status"], api.SCOPE_IN)
+        self.assertEqual(record["transitions"][0]["new_status"], api.SCOPE_OUT)
+
+    def test_a_tier_transition_is_carried_exactly(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.scope(
+            [one("https://a.example", IDS[0], tier="Tier 3")], VERSIONS[1]))
+        self.assertEqual([t["fact_type"] for t in self.handoffs()[0]["transitions"]],
+                         [alert.FACT_ASSET_TIER_CHANGED])
+
+
+class ContractTests(HandoffFixture):
+    def test_a_handoff_record_carries_no_secret_and_no_scope_body(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        text = json.dumps(self.handoffs()[0])
+        for forbidden in ("Authorization", "Bearer", "assetsCollection",
+                          "requiredSkills", "/var/lib"):
+            self.assertNotIn(forbidden, text)
+
+    def test_every_handoff_file_is_owner_only(self):
+        self.accept(self.a0())
+        self.accept(self.a1())
+        path = handoff.directory(self.measurement)
+        self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o700)
+        for entry in path.glob("*.json"):
+            self.assertEqual(stat.S_IMODE(entry.lstat().st_mode) & 0o077, 0)
+
+    def test_the_record_schema_is_closed(self):
+        self.accept(self.a0())
+        self.accept(self.a1())
+        self.assertEqual(set(self.handoffs()[0]), set(handoff.RECORD_FIELDS))
+
+    def test_a_corrupt_record_is_refused_not_ignored(self):
+        self.accept(self.a0())
+        self.accept(self.a1())
+        entry = next(handoff.directory(self.measurement).glob("*.json"))
+        entry.write_text('{"handoff_schema_version": 1}')
+        with self.assertRaises(handoff.HandoffError):
+            handoff.read_all(self.measurement)
+
+    def test_retention_is_bounded_and_never_by_consumer_read(self):
+        """Test the signature, not the prose that explains it."""
+
+        import inspect
+        self.assertLessEqual(handoff.MAX_HANDOFF_RECORDS, 1000)
+        parameters = set(inspect.signature(handoff.prune).parameters)
+        self.assertEqual(parameters, {"state_root", "maximum"})
+        # The producer cannot see consumer state at all.
+        self.assertNotIn("acknowledged",
+                         [p.name for p in Path(handoff.__file__).parents])
+        self.accept(self.a0())
+        self.accept(self.a1())
+        self.consume()
+        # Consuming does not remove the record; only the bound does.
+        self.assertEqual(len(self.handoffs()), 1)
+
+    def test_pruning_keeps_the_newest(self):
+        self.accept(self.a0())
+        for artifact in (self.a1(), self.a2(), self.a3()):
+            self.accept(artifact)
+        self.assertEqual(len(self.handoffs()), 3)
+        removed = handoff.prune(self.measurement, maximum=2)
+        self.assertEqual(removed, 1)
+        remaining = self.handoffs()
+        self.assertEqual([r["program_transition_seq"] for r in remaining], [2, 3])
+
+    def test_the_producer_sequence_is_not_the_consumer_sequence(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        self.consume()
+        producer = self.handoffs()[0]["program_transition_seq"]
+        consumer_seq = self.records()[0]["occurrence_seq"]
+        self.assertEqual(producer, 1)
+        self.assertEqual(consumer_seq, 1)
+        # They coincide here by accident; the fields are distinct by contract.
+        self.assertNotIn("occurrence_seq", handoff.RECORD_FIELDS)
+        self.assertIn("program_transition_seq", handoff.RECORD_FIELDS)
+
+    def test_the_handoff_module_makes_no_request_and_sends_nothing(self):
+        text = Path(handoff.__file__).read_text(encoding="utf-8")
+        code = "\n".join(line for line in text.splitlines()
+                         if not line.lstrip().startswith("#"))
+        for forbidden in ("import urllib", "import socket", "subprocess",
+                          "telegram", "sendMessage"):
+            self.assertNotIn(forbidden, code)
+
+
+class CutoverTests(HandoffFixture):
+    def test_existing_handoffs_are_adopted_without_emitting(self):
+        self.accept(self.a0())
+        self.accept(self.a1())
+        self.accept(self.a2())
+        self.assertEqual(len(self.handoffs()), 2)
+        summary, previews = consumer.run_cycle(
+            measurement_root=self.measurement, dry_run_root=self.dry,
+            now=1787000000)
+        self.assertTrue(summary["cutover_adopted_this_run"])
+        self.assertEqual(summary[consumer.DECISION_WOULD_SUBMIT], 0)
+        self.assertEqual(previews, [])
+        self.assertEqual(self.records(), [])
+
+    def test_a_handoff_after_cutover_is_consumed(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1())
+        self.assertEqual(self.consume(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

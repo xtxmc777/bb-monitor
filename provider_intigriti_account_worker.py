@@ -43,6 +43,7 @@ from pathlib import Path
 import provider_intigriti_account as api
 import provider_intigriti_account_state as state
 import provider_intigriti_alert as alert
+import provider_intigriti_handoff as handoff
 
 
 WORKER_SCHEMA_VERSION = 1
@@ -371,6 +372,8 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
     rotations = {ROTATION_CREATED: 0, ROTATION_ROTATED: 0,
                  ROTATION_UNCHANGED: 0}
     explanations = {name: 0 for name in alert.EXPLANATIONS}
+    handoff_written = 0
+    rows_by_id = {row["program_id"]: row for row in catalog["programs"]}
     rows = []
     rows_v2 = []
     validated = []
@@ -414,6 +417,37 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
         rows_v2.append(row2)
         if row2["artifact_explanation"]:
             explanations[row2["artifact_explanation"]] += 1
+
+        # The handoff is written BEFORE the rotation, and that order is the
+        # whole correctness argument.  Rotating first and crashing would leave
+        # the only evidence of an accepted targeting change overwritten by the
+        # next status flip -- which a replay of the deployed code showed losing
+        # a real asset addition entirely.  Writing first means a crash costs a
+        # replay: the next cycle derives the same transition, finds the record
+        # already there, and moves on.
+        if previous_scope is not None:
+            delta = alert.compute_delta(previous_scope, scope)
+            written = handoff.record_transition(
+                root,
+                program_id=program_id,
+                program_key=alert.canonical_program_key(program_id),
+                account_alias=account_alias,
+                previous_scope=previous_scope,
+                current_scope=scope,
+                delta=delta,
+                program=rows_by_id.get(program_id, {}),
+                provenance={
+                    "any_activity": row2["any_activity"],
+                    "catalog_row_changed": row2["catalog_row_changed"],
+                    "domains_activity": row2["domains_activity"],
+                    "rotation_selected": row2["rotation_selected"],
+                    "rules_activity": row2["rules_activity"],
+                    "status_activity": row2["status_activity"],
+                    "version_changed": row2["version_changed"],
+                },
+            )
+            if written is not None:
+                handoff_written += 1
         rotations[rotate_artifact(previous_path, path, scope)] += 1
         validated.append(program_id)
 
@@ -463,6 +497,8 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
                                          for k in sorted(explanations)
                                          if explanations[k]},
         "correlation_rows_added": len(rows),
+        "handoff_records_written": handoff_written,
+        "handoff_records_pruned": handoff.prune(root),
         "deferred_count": plan["deferred_count"],
         "deferred_by_reason": plan["deferred_by_reason"],
         "programs": catalog["total_program_count"],

@@ -61,6 +61,24 @@ class WorkerFixture(unittest.TestCase):
                                account_alias=ALIAS)
 
     def write_pair(self, previous, current, program_id=UUID_A):
+        """What the measurement worker does: record the handoff, then rotate.
+
+        The consumer no longer looks at these files; they are written anyway so
+        a test can prove that removing them changes nothing.
+        """
+
+        import provider_intigriti_handoff as handoff
+        delta = alert.compute_delta(previous, current)
+        handoff.record_transition(
+            self.measurement,
+            program_id=program_id,
+            program_key=alert.canonical_program_key(program_id),
+            account_alias=ALIAS,
+            previous_scope=previous, current_scope=current, delta=delta,
+            program={"name": "Acme Programme", "handle": "acme",
+                     "confidentiality_level": "Registered", "status": "Open"},
+            provenance={"rotation_selected": True},
+        )
         (self.measurement / "scope-previous" / f"{program_id}.json").write_text(
             json.dumps(previous))
         (self.measurement / "scope" / f"{program_id}.json").write_text(
@@ -113,7 +131,9 @@ class CutoverTests(WorkerFixture):
         self.assertEqual(previews, [])
 
     def test_the_cutover_boundary_is_durable(self):
-        self.write_pair(self.scope([one()]), self.scope([one()]))
+        self.write_pair(self.scope([one()]),
+                        self.scope([one(), one(value="https://b.example",
+                                               asset_id=ASSET_B)]))
         self.cycle()
         record = json.loads((self.dry / worker.CUTOVER_FILE).read_text())
         self.assertEqual(record["historical_pairs_adopted"], 1)
@@ -243,8 +263,7 @@ class SuppressionTests(WorkerFixture):
         summary = self.suppressed(
             self.scope([one()], status_value="Suspended"),
             self.scope([one()], status_value="Open"))
-        self.assertEqual(summary[worker.DECISION_SUPPRESSED], 1)
-        self.assertEqual(summary["pairs_non_targeting"], 1)
+        self.assertEqual(summary["handoff_pending"], 0)
 
     def test_a_description_only_change_submits_nothing(self):
         self.suppressed(self.scope([one(description="old")]),
@@ -313,7 +332,7 @@ class RecurrenceTests(WorkerFixture):
         self.step(self.empty, self.present)
         summary = self.cycle()[0]
         self.assertEqual(summary[worker.DECISION_WOULD_SUBMIT], 0)
-        self.assertEqual(summary["pairs_unchanged"], 1)
+        self.assertEqual(summary["handoff_already_acknowledged"], 1)
         self.assertEqual(len(self.records()), 1)
 
     def test_a_crash_before_dry_run_state_replays_the_same_decision(self):
@@ -323,9 +342,11 @@ class RecurrenceTests(WorkerFixture):
         summary = self.cycle()[0]
         self.assertEqual(summary[worker.DECISION_WOULD_SUBMIT], 1)
         identity = self.records()[0]["occurrence_id"]
-        # Wipe only the program bookkeeping, as a crash between the two writes
-        # would leave it: the occurrence exists, the pair looks unprocessed.
-        (self.dry / worker.PROGRAM_DIRECTORY / f"{UUID_A}.json").unlink()
+        # Wipe only the acknowledgement, as a crash between writing the
+        # occurrence and acknowledging would leave it: the occurrence exists,
+        # the handoff still looks unconsumed.
+        for path in (self.dry / worker.ACK_DIRECTORY).glob("*.json"):
+            path.unlink()
         again = self.cycle()[0]
         self.assertEqual(again[worker.DECISION_REPEATED], 1)
         self.assertEqual(again[worker.DECISION_WOULD_SUBMIT], 0)

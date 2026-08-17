@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 
 import provider_intigriti_alert as alert
+import provider_intigriti_handoff as handoff
 
 
 DRY_RUN_SCHEMA_VERSION = 1
@@ -55,6 +56,7 @@ MAX_STATE_BYTES = 256 * 1024
 MAX_RENDER_CHARS = 3000
 
 CUTOVER_FILE = "cutover.json"
+ACK_DIRECTORY = "acknowledged"
 PROGRAM_DIRECTORY = "programs"
 SUBJECT_DIRECTORY = "subjects"
 OCCURRENCE_DIRECTORY = "occurrences"
@@ -258,101 +260,73 @@ def _correlation_rows(measurement_root):
     return rows
 
 
+def _delta_from(record):
+    """The delta shape the renderer and occurrence planner expect.
+
+    Rebuilt from the handoff rather than from the scope files, which is the
+    point: by the time this runs, neither file is guaranteed to still describe
+    the comparison that produced this record.
+    """
+
+    return {
+        "changes": record["changes"],
+        "counts": record["counts"],
+        "descriptive_change_count": record["descriptive_change_count"],
+        "targeting_change_count": record["targeting_change_count"],
+    }
+
+
 def run_cycle(*, measurement_root, dry_run_root, now=None):
-    """One dry-run pass over the retained pairs.  No network, no delivery."""
+    """One dry-run pass over durable handoff records.  No network, no delivery."""
 
     measurement = verify_root(measurement_root, label="measurement root",
                               writable=False)
     root = verify_root(dry_run_root, label="dry-run root", writable=True)
     stamp = int(now if now is not None else time.time())
 
-    scope_dir = measurement / "scope"
-    previous_dir = measurement / "scope-previous"
-    programs_dir = _directory(root, PROGRAM_DIRECTORY)
     subjects_dir = _directory(root, SUBJECT_DIRECTORY)
     occurrences_dir = _directory(root, OCCURRENCE_DIRECTORY)
+    ack_dir = _directory(root, ACK_DIRECTORY)
     runs_dir = _directory(root, RUNS_DIRECTORY)
 
-    pairs = {}
-    if previous_dir.is_dir():
-        for path in sorted(previous_dir.glob("*.json")):
-            current = scope_dir / path.name
-            if current.is_file():
-                pairs[path.stem] = (path, current)
+    pending = handoff.read_all(measurement)
 
     cutover = read_cutover(root)
     adopting = cutover is None
     if adopting:
-        cutover = adopt_cutover(root, program_pairs=pairs, stamp=stamp)
-
-    catalog = _catalog_rows(measurement)
-    correlation = _correlation_rows(measurement)
-    adopted = set(cutover["adopted_pairs"])
+        # Whatever the producer already recorded happened before anybody
+        # decided to alert on it.  Adopt it as acknowledged and say nothing.
+        cutover = adopt_cutover(
+            root, program_pairs=[r["transition_id"] for r in pending],
+            stamp=stamp)
+        for record in pending:
+            _write_json(ack_dir / f"{record['transition_id']}.json",
+                        {"acknowledged_at": stamp, "adopted_at_cutover": True,
+                         "transition_id": record["transition_id"]})
 
     counters = {name: 0 for name in DECISIONS}
-    counters["pairs_seen"] = len(pairs)
-    counters["pairs_adopted_historical"] = 0
-    counters["pairs_unchanged"] = 0
-    counters["pairs_targeting"] = 0
-    counters["pairs_non_targeting"] = 0
+    counters["handoff_pending"] = len(pending)
+    counters["handoff_already_acknowledged"] = 0
+    counters["handoff_consumed"] = 0
     previews = []
 
-    for program_id, (previous_path, current_path) in sorted(pairs.items()):
-        if program_id in adopted:
-            # Retained before the cutover boundary: historical by definition.
-            counters["pairs_adopted_historical"] += 1
-            continue
-        previous_scope = _read_large_json(previous_path)
-        current_scope = _read_large_json(current_path)
-        if previous_scope is None or current_scope is None:
+    for record in pending:
+        identity = record["transition_id"]
+        ack_path = ack_dir / f"{identity}.json"
+        if ack_path.exists():
+            counters["handoff_already_acknowledged"] += 1
             continue
 
-        program_path = programs_dir / f"{program_id}.json"
-        program_state = _read_json(program_path) or {
-            "last_pair": None,
-            "program_id": program_id,
-            "would_submit_count": 0,
-        }
-        fingerprint = _pair_fingerprint(previous_scope, current_scope)
-        if program_state["last_pair"] == fingerprint:
-            # Same inputs as last time: a replay, not a new observation.
-            counters["pairs_unchanged"] += 1
-            continue
-
-        delta = alert.compute_delta(previous_scope, current_scope)
-        if not alert.is_actionable(delta):
-            counters["pairs_non_targeting"] += 1
-            counters[DECISION_SUPPRESSED] += 1
-            program_state["last_pair"] = fingerprint
-            _write_json(program_path, program_state)
-            continue
-
-        counters["pairs_targeting"] += 1
-        program = catalog.get(program_id, {})
-        row = correlation.get(program_id, {})
-        provenance = alert.signal_provenance(
-            activity_signalled=bool(row.get("domains_activity")),
-            activity_to_version_ids=row.get("activity_to_version_ids") or [],
-            version_changed=bool(row.get("version_changed")),
-            catalog_row_changed=bool(row.get("catalog_row_changed")),
-            rotation_selected=bool(row.get("rotation_selected")),
-            previous_digest=previous_scope["semantic_sha256"],
-            new_digest=current_scope["semantic_sha256"],
-        )
-        provenance["any_activity"] = bool(row.get("any_activity"))
-        provenance["status_activity"] = bool(row.get("status_activity"))
-        provenance["rules_activity"] = bool(row.get("rules_activity"))
-
+        delta = _delta_from(record)
         rendered = alert.render_alert(
             delta,
-            program_name=program.get("name") or "(unnamed programme)",
-            program_handle=program.get("handle"),
-            confidentiality_level=program.get("confidentiality_level"),
+            program_name=record["program"].get("name") or "(unnamed programme)",
+            program_handle=record["program"].get("handle"),
+            confidentiality_level=record["program"].get("confidentiality_level"),
             presence=None,
         )[:MAX_RENDER_CHARS]
 
-        program_key = alert.canonical_program_key(program_id)
-        for transition in alert.plan_occurrences(delta, program_key):
+        for transition in record["transitions"]:
             subject_id = transition["semantic_subject_id"]
             subject_path = subjects_dir / f"{subject_id}.json"
             subject = _read_json(subject_path) or initial_subject(subject_id)
@@ -360,20 +334,24 @@ def run_cycle(*, measurement_root, dry_run_root, now=None):
             counters[decision] += 1
             if decision != DECISION_WOULD_SUBMIT:
                 continue
-            record = occurrence_record(
+            occurrence = occurrence_record(
                 transition, occurrence_seq=moved["occurrence_seq"],
-                program=program, provenance=provenance, rendered=rendered)
+                program=record["program"], provenance=record["provenance"],
+                rendered=rendered)
             # Occurrence first, then the subject: a crash between them replays
             # into the same (subject, sequence) rather than a second one.
             _write_json(
                 _directory(occurrences_dir, subject_id)
-                / f"{moved['occurrence_seq']}.json", record)
+                / f"{moved['occurrence_seq']}.json", occurrence)
             _write_json(subject_path, moved)
-            program_state["would_submit_count"] += 1
-            previews.append(record["rendered_preview"])
+            previews.append(rendered)
 
-        program_state["last_pair"] = fingerprint
-        _write_json(program_path, program_state)
+        # Acknowledged last, so a crash mid-record replays it and finds every
+        # transition already admitted rather than losing the record.
+        _write_json(ack_path, {"acknowledged_at": stamp,
+                               "adopted_at_cutover": False,
+                               "transition_id": identity})
+        counters["handoff_consumed"] += 1
 
     summary = {
         "cutover_at": cutover["cutover_at"],
