@@ -475,7 +475,10 @@ class TargetingDigestTests(unittest.TestCase):
         after = self.program([one(tier="Tier 5")])
         self.assertTrue(alert.targeting_changed(before, after))
         delta = alert.compute_delta(before, after)
-        self.assertEqual(delta["counts"].get(alert.DELTA_TIER_CHANGED), 1)
+        # Both sides are uninterpretable, so "status unchanged" is an artefact
+        # of both being unreadable -- not evidence the scope effect is nil.
+        self.assertEqual(delta["counts"].get(alert.DELTA_TIER_UNRESOLVED), 1)
+        self.assertIsNone(delta["counts"].get(alert.DELTA_TIER_CHANGED))
         self.assertIsNone(delta["counts"].get(alert.DELTA_STATUS_CHANGED))
         self.assertEqual(delta["changes"][0]["old_status"],
                          api.SCOPE_UNDETERMINED)

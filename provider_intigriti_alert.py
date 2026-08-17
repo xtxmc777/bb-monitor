@@ -498,9 +498,16 @@ def compute_delta(previous_scope, current_scope):
                 DELTA_STATUS_CHANGED if both_known else DELTA_TIER_UNRESOLVED,
                 key, old, key, new))
         elif old["tiers"] != new["tiers"]:
-            # Same in/out answer, different tier: the bounty moved, the target
-            # did not leave.  Not the same fact.
-            changes.append(_change(DELTA_TIER_CHANGED, key, old, key, new))
+            # Same in/out answer, different tier.  If that answer is one we can
+            # interpret, the bounty moved and the target did not leave.  If it
+            # is not -- Tier 4 to Tier 5, where both sides mean nothing to us --
+            # then "the status did not change" is an artefact of both sides
+            # being unreadable, not evidence that the scope effect is nil.
+            interpretable = all(status in KNOWN_SCOPE_STATUSES
+                                for status in (old["status"], new["status"]))
+            changes.append(_change(
+                DELTA_TIER_CHANGED if interpretable else DELTA_TIER_UNRESOLVED,
+                key, old, key, new))
         if old["descriptions"] != new["descriptions"]:
             changes.append(_change(DELTA_DESCRIPTION_CHANGED, key, old, key, new))
         if old["skills"] != new["skills"]:
