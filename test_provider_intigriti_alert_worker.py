@@ -68,17 +68,20 @@ class WorkerFixture(unittest.TestCase):
         """
 
         import provider_intigriti_handoff as handoff
+        key = alert.canonical_program_key(program_id)
+        handoff.recover(self.measurement, key)
         delta = alert.compute_delta(previous, current)
-        handoff.record_transition(
+        prepared = handoff.record_transition(
             self.measurement,
-            program_id=program_id,
-            program_key=alert.canonical_program_key(program_id),
-            account_alias=ALIAS,
+            program_id=program_id, program_key=key, account_alias=ALIAS,
             previous_scope=previous, current_scope=current, delta=delta,
             program={"name": "Acme Programme", "handle": "acme",
                      "confidentiality_level": "Registered", "status": "Open"},
             provenance={"rotation_selected": True},
         )
+        if prepared is not None:
+            # The producer commits only after its rotation is durable.
+            handoff.commit(self.measurement, prepared["transition_id"])
         (self.measurement / "scope-previous" / f"{program_id}.json").write_text(
             json.dumps(previous))
         (self.measurement / "scope" / f"{program_id}.json").write_text(
@@ -160,6 +163,46 @@ class CutoverTests(WorkerFixture):
         self.assertEqual(before, after)
         self.assertFalse((self.measurement / "subjects").exists())
         self.assertFalse((self.measurement / "occurrences").exists())
+
+
+class CommitVisibilityTests(WorkerFixture):
+    """A prepared transition is not deliverable, however good the evidence is."""
+
+    def test_a_prepared_transition_is_invisible_to_the_consumer(self):
+        import provider_intigriti_handoff as handoff
+        self.cycle()
+        previous = self.scope([one()])
+        current = self.scope([one(), one(value="https://b.example",
+                                         asset_id=ASSET_B)])
+        handoff.record_transition(
+            self.measurement, program_id=UUID_A,
+            program_key=alert.canonical_program_key(UUID_A),
+            account_alias=ALIAS, previous_scope=previous,
+            current_scope=current,
+            delta=alert.compute_delta(previous, current),
+            program={}, provenance={})
+        self.assertEqual(len(handoff.read_prepared(self.measurement)), 1)
+        summary, previews = self.cycle()
+        self.assertEqual(summary[worker.DECISION_WOULD_SUBMIT], 0)
+        self.assertEqual(summary["handoff_pending"], 0)
+        self.assertEqual(previews, [])
+
+    def test_it_becomes_deliverable_only_once_committed(self):
+        import provider_intigriti_handoff as handoff
+        self.cycle()
+        previous = self.scope([one()])
+        current = self.scope([one(), one(value="https://b.example",
+                                         asset_id=ASSET_B)])
+        prepared = handoff.record_transition(
+            self.measurement, program_id=UUID_A,
+            program_key=alert.canonical_program_key(UUID_A),
+            account_alias=ALIAS, previous_scope=previous,
+            current_scope=current,
+            delta=alert.compute_delta(previous, current),
+            program={}, provenance={})
+        self.assertEqual(self.cycle()[0][worker.DECISION_WOULD_SUBMIT], 0)
+        handoff.commit(self.measurement, prepared["transition_id"])
+        self.assertEqual(self.cycle()[0][worker.DECISION_WOULD_SUBMIT], 1)
 
 
 class TargetingTests(WorkerFixture):

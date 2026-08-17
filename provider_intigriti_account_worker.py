@@ -373,6 +373,8 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
                  ROTATION_UNCHANGED: 0}
     explanations = {name: 0 for name in alert.EXPLANATIONS}
     handoff_written = 0
+    handoff_recovered = 0
+    handoff_held = 0
     rows_by_id = {row["program_id"]: row for row in catalog["programs"]}
     rows = []
     rows_v2 = []
@@ -425,30 +427,47 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
         # a real asset addition entirely.  Writing first means a crash costs a
         # replay: the next cycle derives the same transition, finds the record
         # already there, and moves on.
+        # Recovery first: finish any transition a previous cycle prepared but
+        # did not commit, before this programme is allowed to rotate again and
+        # overwrite the comparison that transition was derived from.
+        handoff_recovered += handoff.recover(
+            root, alert.canonical_program_key(program_id))
+
+        prepared = None
         if previous_scope is not None:
             delta = alert.compute_delta(previous_scope, scope)
-            written = handoff.record_transition(
-                root,
-                program_id=program_id,
-                program_key=alert.canonical_program_key(program_id),
-                account_alias=account_alias,
-                previous_scope=previous_scope,
-                current_scope=scope,
-                delta=delta,
-                program=rows_by_id.get(program_id, {}),
-                provenance={
-                    "any_activity": row2["any_activity"],
-                    "catalog_row_changed": row2["catalog_row_changed"],
-                    "domains_activity": row2["domains_activity"],
-                    "rotation_selected": row2["rotation_selected"],
-                    "rules_activity": row2["rules_activity"],
-                    "status_activity": row2["status_activity"],
-                    "version_changed": row2["version_changed"],
-                },
-            )
-            if written is not None:
+            try:
+                prepared = handoff.record_transition(
+                    root,
+                    program_id=program_id,
+                    program_key=alert.canonical_program_key(program_id),
+                    account_alias=account_alias,
+                    previous_scope=previous_scope,
+                    current_scope=scope,
+                    delta=delta,
+                    program=rows_by_id.get(program_id, {}),
+                    provenance={
+                        "any_activity": row2["any_activity"],
+                        "catalog_row_changed": row2["catalog_row_changed"],
+                        "domains_activity": row2["domains_activity"],
+                        "rotation_selected": row2["rotation_selected"],
+                        "rules_activity": row2["rules_activity"],
+                        "status_activity": row2["status_activity"],
+                        "version_changed": row2["version_changed"],
+                    },
+                )
+            except handoff.HandoffCapacityExhausted:
+                # Holding the rotation too: rotating without recording would
+                # overwrite the only comparison this transition exists in.
+                handoff_held += 1
+                continue
+            if prepared is not None:
                 handoff_written += 1
         rotations[rotate_artifact(previous_path, path, scope)] += 1
+        # The rotation is durable, so the transition is now genuinely accepted
+        # and may become visible to the consumer.
+        if prepared is not None:
+            handoff.commit(root, prepared["transition_id"])
         validated.append(program_id)
 
     # Durable in dependency order.  The cursor is last, so a crash costs a
@@ -497,8 +516,11 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
                                          for k in sorted(explanations)
                                          if explanations[k]},
         "correlation_rows_added": len(rows),
+        "handoff_capacity_held": handoff_held,
+        "handoff_records_committed": handoff.count(root),
+        "handoff_records_recovered": handoff_recovered,
         "handoff_records_written": handoff_written,
-        "handoff_records_pruned": handoff.prune(root),
+        "handoff_prepared_orphans": len(handoff.read_prepared(root)),
         "deferred_count": plan["deferred_count"],
         "deferred_by_reason": plan["deferred_by_reason"],
         "programs": catalog["total_program_count"],

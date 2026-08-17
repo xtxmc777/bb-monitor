@@ -65,21 +65,24 @@ class HandoffFixture(unittest.TestCase):
         return api.build_scope(document, program_id=UUID_A,
                                account_alias=ALIAS)
 
-    def accept(self, artifact, *, write_handoff=True, rotate=True):
+    def accept(self, artifact, *, write_handoff=True, rotate=True,
+               commit=True):
         """What the measurement worker does with one accepted readable scope.
 
-        Handoff first, rotation second -- the order under test.
+        recover -> prepare -> rotate -> commit.  Each step can be skipped to
+        stand in for a crash at that boundary.
         """
 
+        key = alert.canonical_program_key(UUID_A)
+        handoff.recover(self.measurement, key)
+
         previous = self.stored
-        written = None
+        prepared = None
         if previous is not None and write_handoff:
             delta = alert.compute_delta(previous, artifact)
-            written = handoff.record_transition(
+            prepared = handoff.record_transition(
                 self.measurement,
-                program_id=UUID_A,
-                program_key=alert.canonical_program_key(UUID_A),
-                account_alias=ALIAS,
+                program_id=UUID_A, program_key=key, account_alias=ALIAS,
                 previous_scope=previous, current_scope=artifact, delta=delta,
                 program={"name": "Acme", "handle": "acme",
                          "confidentiality_level": "Registered",
@@ -93,7 +96,9 @@ class HandoffFixture(unittest.TestCase):
             (self.measurement / "scope" / f"{UUID_A}.json").write_text(
                 json.dumps(artifact))
             self.stored = artifact
-        return written
+            if prepared is not None and commit:
+                handoff.commit(self.measurement, prepared["transition_id"])
+        return prepared
 
     def consume(self):
         summary, previews = consumer.run_cycle(
@@ -114,7 +119,12 @@ class HandoffFixture(unittest.TestCase):
                 for p in sorted((self.dry / "occurrences").rglob("*.json"))]
 
     def handoffs(self):
+        """Committed only -- what a consumer may see."""
+
         return handoff.read_all(self.measurement)
+
+    def prepared(self):
+        return handoff.read_prepared(self.measurement)
 
     # scope shapes used across the adversarial cases
     def a0(self):
@@ -203,22 +213,70 @@ class AdversarialTests(HandoffFixture):
 
 
 class CrashOrderTests(HandoffFixture):
-    def test_a_crash_after_handoff_before_rotation_replays_once(self):
+    def test_case_b_crash_after_prepared_before_rotation(self):
+        """Prepared is not deliverable; the retry finishes and commits it."""
+
         self.accept(self.a0())
         self.prime()
-        # Handoff written, then the process dies before rotating.
-        self.accept(self.a1(), rotate=False)
+        self.accept(self.a1(), rotate=False)          # crash before rotating
+        self.assertEqual(len(self.prepared()), 1)
+        self.assertEqual(len(self.handoffs()), 0)
+        self.assertEqual(self.consume(), 0)           # consumer sees nothing
+        self.accept(self.a1())                        # producer retry
+        self.assertEqual(len(self.prepared()), 0)
         self.assertEqual(len(self.handoffs()), 1)
-        # Next cycle re-fetches the same scope and derives the same comparison.
+        self.assertEqual(self.handoffs()[0]["program_transition_seq"], 1)
+        self.assertEqual(self.consume(), 1)
+
+    def test_case_c_crash_after_rotation_before_commit(self):
+        """The rotation is durable; recovery commits the same transition."""
+
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1(), commit=False)          # rotated, not committed
+        self.assertEqual(len(self.prepared()), 1)
+        self.assertEqual(self.consume(), 0)
+        identity = self.prepared()[0]["transition_id"]
+        handoff.recover(self.measurement, alert.canonical_program_key(UUID_A))
+        self.assertEqual([r["transition_id"] for r in self.handoffs()], [identity])
+        self.assertEqual(self.handoffs()[0]["program_transition_seq"], 1)
+        self.assertEqual(self.consume(), 1)
+
+    def test_case_d_after_commit_the_consumer_processes_normally(self):
+        self.accept(self.a0())
+        self.prime()
         self.accept(self.a1())
         self.assertEqual(len(self.handoffs()), 1)
         self.assertEqual(self.consume(), 1)
 
-    def test_a_crash_before_handoff_loses_nothing(self):
+    def test_recovery_precedes_the_next_rotation(self):
+        """A pending transition is finished before its evidence can be lost."""
+
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1(), commit=False)          # prepared, rotated
+        self.assertEqual(len(self.handoffs()), 0)
+        self.accept(self.a2())                        # provider moves on
+        committed = self.handoffs()
+        self.assertEqual([r["program_transition_seq"] for r in committed], [1, 2])
+        self.assertEqual(self.consume(), 2)
+
+    def test_the_commit_state_is_not_part_of_transition_identity(self):
+        self.accept(self.a0())
+        self.prime()
+        self.accept(self.a1(), commit=False)
+        prepared_id = self.prepared()[0]["transition_id"]
+        handoff.recover(self.measurement, alert.canonical_program_key(UUID_A))
+        self.assertEqual(self.handoffs()[0]["transition_id"], prepared_id)
+        self.assertNotIn("state", handoff.RECORD_FIELDS)
+        self.assertNotIn("commit_state", handoff.RECORD_FIELDS)
+
+    def test_case_a_crash_before_prepared_loses_nothing(self):
         self.accept(self.a0())
         self.prime()
         self.accept(self.a1(), write_handoff=False, rotate=False)
         self.assertEqual(self.handoffs(), [])
+        self.assertEqual(self.prepared(), [])
         self.accept(self.a1())
         self.assertEqual(len(self.handoffs()), 1)
         self.assertEqual(self.consume(), 1)
@@ -330,10 +388,11 @@ class ContractTests(HandoffFixture):
     def test_every_handoff_file_is_owner_only(self):
         self.accept(self.a0())
         self.accept(self.a1())
-        path = handoff.directory(self.measurement)
-        self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o700)
-        for entry in path.glob("*.json"):
-            self.assertEqual(stat.S_IMODE(entry.lstat().st_mode) & 0o077, 0)
+        for state in (handoff.PREPARED_DIRECTORY, handoff.COMMITTED_DIRECTORY):
+            path = handoff.directory(self.measurement, state=state)
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o700)
+            for entry in path.glob("*.json"):
+                self.assertEqual(stat.S_IMODE(entry.lstat().st_mode) & 0o077, 0)
 
     def test_the_record_schema_is_closed(self):
         self.accept(self.a0())
@@ -343,7 +402,8 @@ class ContractTests(HandoffFixture):
     def test_a_corrupt_record_is_refused_not_ignored(self):
         self.accept(self.a0())
         self.accept(self.a1())
-        entry = next(handoff.directory(self.measurement).glob("*.json"))
+        entry = next(handoff.directory(
+            self.measurement, state=handoff.COMMITTED_DIRECTORY).glob("*.json"))
         entry.write_text('{"handoff_schema_version": 1}')
         with self.assertRaises(handoff.HandoffError):
             handoff.read_all(self.measurement)
@@ -354,7 +414,7 @@ class ContractTests(HandoffFixture):
         import inspect
         self.assertLessEqual(handoff.MAX_HANDOFF_RECORDS, 1000)
         parameters = set(inspect.signature(handoff.prune).parameters)
-        self.assertEqual(parameters, {"state_root", "maximum"})
+        self.assertEqual(parameters, {"state_root", "acknowledged"})
         # The producer cannot see consumer state at all.
         self.assertNotIn("acknowledged",
                          [p.name for p in Path(handoff.__file__).parents])
@@ -364,15 +424,25 @@ class ContractTests(HandoffFixture):
         # Consuming does not remove the record; only the bound does.
         self.assertEqual(len(self.handoffs()), 1)
 
-    def test_pruning_keeps_the_newest(self):
+    def test_pruning_removes_only_acknowledged_records(self):
         self.accept(self.a0())
         for artifact in (self.a1(), self.a2(), self.a3()):
             self.accept(artifact)
         self.assertEqual(len(self.handoffs()), 3)
-        removed = handoff.prune(self.measurement, maximum=2)
-        self.assertEqual(removed, 1)
-        remaining = self.handoffs()
-        self.assertEqual([r["program_transition_seq"] for r in remaining], [2, 3])
+        self.assertEqual(handoff.prune(self.measurement, acknowledged=set()), 0)
+        self.assertEqual(len(self.handoffs()), 3)
+        acknowledged = {self.handoffs()[0]["transition_id"]}
+        self.assertEqual(
+            handoff.prune(self.measurement, acknowledged=acknowledged), 1)
+        self.assertEqual([r["program_transition_seq"] for r in self.handoffs()],
+                         [2, 3])
+
+    def test_pruning_refuses_an_implicit_policy(self):
+        import inspect
+        parameter = inspect.signature(handoff.prune).parameters["acknowledged"]
+        self.assertIs(parameter.default, inspect.Parameter.empty)
+        with self.assertRaises(handoff.HandoffError):
+            handoff.prune(self.measurement, acknowledged=["not-a-set"])
 
     def test_the_producer_sequence_is_not_the_consumer_sequence(self):
         self.accept(self.a0())
@@ -394,6 +464,82 @@ class ContractTests(HandoffFixture):
         for forbidden in ("import urllib", "import socket", "subprocess",
                           "telegram", "sendMessage"):
             self.assertNotIn(forbidden, code)
+
+
+class CapacityTests(HandoffFixture):
+    """A thousand and five unconsumed transitions lost the oldest five."""
+
+    def fill(self, total):
+        previous = self.a0()
+        for index in range(total):
+            current = self.scope(
+                [one("https://a.example", IDS[0])] +
+                [one("https://x%d.example" % step,
+                     "%08d-9999-9999-9999-999999999999" % step)
+                 for step in range(index + 1)], VERSIONS[0])
+            record = handoff.build_record(
+                program_id=UUID_A,
+                program_key=alert.canonical_program_key(UUID_A),
+                account_alias=ALIAS, previous_scope=previous,
+                current_scope=current,
+                delta=alert.compute_delta(previous, current),
+                program={"name": "A", "handle": "a",
+                         "confidentiality_level": "Public", "status": "Open"},
+                provenance={}, sequence=index + 1, program_sequence=index + 1)
+            handoff.publish(self.measurement, record)
+            handoff.commit(self.measurement, record["transition_id"])
+            previous = current
+
+    def test_an_unconsumed_transition_is_never_silently_pruned(self):
+        self.fill(20)
+        oldest = self.handoffs()[0]["transition_id"]
+        self.assertEqual(handoff.prune(self.measurement, acknowledged=set()), 0)
+        self.assertIn(oldest, {r["transition_id"] for r in self.handoffs()})
+
+    def test_capacity_is_reached_explicitly_and_nothing_is_dropped(self):
+        self.fill(handoff.MAX_HANDOFF_RECORDS)
+        oldest = self.handoffs()[0]["transition_id"]
+        self.assertEqual(handoff.count(self.measurement),
+                         handoff.MAX_HANDOFF_RECORDS)
+        with self.assertRaises(handoff.HandoffCapacityExhausted):
+            handoff.record_transition(
+                self.measurement, program_id=UUID_A,
+                program_key=alert.canonical_program_key(UUID_A),
+                account_alias=ALIAS, previous_scope=self.a0(),
+                current_scope=self.a1(),
+                delta=alert.compute_delta(self.a0(), self.a1()),
+                program={}, provenance={})
+        # Nothing was dropped to make room.
+        self.assertEqual(handoff.count(self.measurement),
+                         handoff.MAX_HANDOFF_RECORDS)
+        self.assertIn(oldest, {r["transition_id"] for r in self.handoffs()})
+
+    def test_at_capacity_the_rotation_is_held_so_evidence_survives(self):
+        """Rotating without recording would overwrite the only comparison."""
+
+        self.accept(self.a0())
+        self.fill(handoff.MAX_HANDOFF_RECORDS)
+        stored_before = json.loads(
+            (self.measurement / "scope" / f"{UUID_A}.json").read_text())
+        with self.assertRaises(handoff.HandoffCapacityExhausted):
+            handoff.record_transition(
+                self.measurement, program_id=UUID_A,
+                program_key=alert.canonical_program_key(UUID_A),
+                account_alias=ALIAS, previous_scope=self.a0(),
+                current_scope=self.a1(),
+                delta=alert.compute_delta(self.a0(), self.a1()),
+                program={}, provenance={})
+        after = json.loads(
+            (self.measurement / "scope" / f"{UUID_A}.json").read_text())
+        self.assertEqual(stored_before["semantic_sha256"],
+                         after["semantic_sha256"])
+
+    def test_acknowledged_records_free_capacity(self):
+        self.fill(5)
+        acknowledged = {r["transition_id"] for r in self.handoffs()[:2]}
+        self.assertEqual(
+            handoff.prune(self.measurement, acknowledged=acknowledged), 2)
+        self.assertEqual(handoff.count(self.measurement), 3)
 
 
 class CutoverTests(HandoffFixture):
