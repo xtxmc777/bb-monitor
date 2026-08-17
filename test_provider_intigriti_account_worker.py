@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 import provider_intigriti_account as api  # noqa: E402
 import provider_intigriti_account_state as state  # noqa: E402
 import provider_intigriti_account_worker as worker  # noqa: E402
+import provider_intigriti_alert as alert  # noqa: E402
 
 from test_provider_intigriti_account import (  # noqa: E402
     ALIAS, ASSET_B, FAKE_TOKEN, UUID_A, UUID_B, UUID_C, VERSION_A, VERSION_B,
@@ -337,6 +338,145 @@ class CycleTests(WorkerFixture):
         self.assertEqual(summary["scope_failures"][0]["reason"],
                          api.FAIL_HTTP_STATUS)
         self.assertEqual(self.read("scope", f"{UUID_A}.json"), stored_before)
+
+
+class RetentionTests(WorkerFixture):
+    """One revision back, so a future delta has something to compare against."""
+
+    def moved_scope(self, endpoint="https://moved.example"):
+        return {UUID_A: scope_document(
+            assets=[asset(endpoint=endpoint)], version_id=VERSION_B)}
+
+    def test_migration_leaves_previous_absent(self):
+        """Existing production state has current only; it stays that way."""
+
+        self.cycle(self.router())
+        self.assertIsNotNone(self.read("scope", f"{UUID_A}.json"))
+        self.assertIsNone(self.read("scope-previous", f"{UUID_A}.json"))
+        self.assertIsNone(self.read("catalog", "previous.json"))
+
+    def test_a_first_fetch_creates_current_without_inventing_a_previous(self):
+        summary = self.cycle(self.router())
+        self.assertEqual(summary["scope_retention"][worker.ROTATION_CREATED], 1)
+        self.assertEqual(summary["catalog_rotation"], worker.ROTATION_CREATED)
+
+    def test_an_unchanged_fetch_manufactures_no_revision(self):
+        self.cycle(self.router())
+        summary = self.cycle(self.router())
+        self.assertEqual(summary["scope_retention"][worker.ROTATION_UNCHANGED], 1)
+        self.assertEqual(summary["catalog_rotation"], worker.ROTATION_UNCHANGED)
+        self.assertIsNone(self.read("scope-previous", f"{UUID_A}.json"))
+
+    def test_a_changed_fetch_rotates_exactly_one_revision(self):
+        self.cycle(self.router())
+        before = self.read("scope", f"{UUID_A}.json")
+        summary = self.cycle(self.router(scopes=self.moved_scope()))
+        self.assertEqual(summary["scope_retention"][worker.ROTATION_ROTATED], 1)
+        self.assertEqual(self.read("scope-previous", f"{UUID_A}.json"), before)
+        current = self.read("scope", f"{UUID_A}.json")
+        self.assertNotEqual(current["semantic_sha256"],
+                            before["semantic_sha256"])
+
+    def test_retention_never_grows_past_two_revisions(self):
+        self.cycle(self.router())
+        for index in range(4):
+            self.cycle(self.router(
+                scopes=self.moved_scope(f"https://step{index}.example")))
+        self.assertEqual(len(list((self.state_root / "scope").iterdir())), 1)
+        self.assertEqual(
+            len(list((self.state_root / "scope-previous").iterdir())), 1)
+        previous = self.read("scope-previous", f"{UUID_A}.json")
+        current = self.read("scope", f"{UUID_A}.json")
+        self.assertNotEqual(previous["semantic_sha256"],
+                            current["semantic_sha256"])
+
+    def test_the_retained_pair_is_a_usable_delta(self):
+        self.cycle(self.router())
+        self.cycle(self.router(scopes=self.moved_scope()))
+        delta = alert.compute_delta(self.read("scope-previous", f"{UUID_A}.json"),
+                                    self.read("scope", f"{UUID_A}.json"))
+        self.assertTrue(alert.is_actionable(delta))
+        self.assertEqual(delta["counts"].get(alert.DELTA_VALUE_CHANGED), 1)
+
+    def test_a_403_never_rotates_and_erases_neither_artifact(self):
+        self.cycle(self.router())
+        self.cycle(self.router(scopes=self.moved_scope()))
+        previous = self.read("scope-previous", f"{UUID_A}.json")
+        current = self.read("scope", f"{UUID_A}.json")
+        self.cycle(self.router(failures={UUID_A: 403}))
+        self.assertEqual(self.read("scope-previous", f"{UUID_A}.json"), previous)
+        self.assertEqual(self.read("scope", f"{UUID_A}.json"), current)
+
+    def test_a_403_before_any_readable_scope_writes_nothing(self):
+        self.cycle(self.router(failures={UUID_A: 403}))
+        self.assertIsNone(self.read("scope", f"{UUID_A}.json"))
+        self.assertIsNone(self.read("scope-previous", f"{UUID_A}.json"))
+
+    def test_a_first_readable_scope_after_a_403_creates_only_current(self):
+        self.cycle(self.router(failures={UUID_A: 403}))
+        summary = self.cycle(self.router())
+        self.assertEqual(summary["scope_retention"][worker.ROTATION_CREATED], 1)
+        self.assertIsNone(self.read("scope-previous", f"{UUID_A}.json"))
+
+    def test_readable_then_403_then_changed_compares_to_the_last_readable(self):
+        self.cycle(self.router())
+        original = self.read("scope", f"{UUID_A}.json")
+        self.cycle(self.router(failures={UUID_A: 403}))
+        self.cycle(self.router(scopes=self.moved_scope()))
+        self.assertEqual(self.read("scope-previous", f"{UUID_A}.json"), original)
+
+    def test_a_source_failure_moves_neither_revision(self):
+        self.cycle(self.router())
+        self.cycle(self.router(scopes=self.moved_scope()))
+        previous = self.read("scope-previous", f"{UUID_A}.json")
+        current = self.read("scope", f"{UUID_A}.json")
+
+        def refuse(url, *, header, maximum=None, timeout=None):
+            return 401, b'{"message":"unauthorized"}'
+
+        with self.assertRaises(api.IntigritiAccountError):
+            self.cycle(refuse)
+        self.assertEqual(self.read("scope-previous", f"{UUID_A}.json"), previous)
+        self.assertEqual(self.read("scope", f"{UUID_A}.json"), current)
+        self.assertIsNotNone(self.read("catalog", "current.json"))
+
+    def test_a_crash_between_the_two_writes_costs_a_repeat_not_a_loss(self):
+        """previous is written first, so the survivable failure is a repeat."""
+
+        previous_path = self.state_root / "scope-previous" / f"{UUID_A}.json"
+        current_path = self.state_root / "scope" / f"{UUID_A}.json"
+        previous_path.parent.mkdir(mode=0o700, exist_ok=True)
+        current_path.parent.mkdir(mode=0o700, exist_ok=True)
+        original = api.build_scope(scope_document(), program_id=UUID_A,
+                                   account_alias=ALIAS)
+        worker._write_json(current_path, original)
+
+        moved = api.build_scope(
+            scope_document(assets=[asset(endpoint="https://moved.example")],
+                           version_id=VERSION_B),
+            program_id=UUID_A, account_alias=ALIAS)
+
+        # Simulate the crash: previous landed, current did not.
+        worker._write_json(previous_path, original)
+        self.assertEqual(json.loads(previous_path.read_text()), original)
+        self.assertEqual(json.loads(current_path.read_text()), original)
+
+        # The next cycle resolves it into a correct pair rather than a gap.
+        outcome = worker.rotate_artifact(previous_path, current_path, moved)
+        self.assertEqual(outcome, worker.ROTATION_ROTATED)
+        self.assertEqual(json.loads(previous_path.read_text()), original)
+        self.assertEqual(json.loads(current_path.read_text()), moved)
+
+    def test_the_catalog_retains_one_revision_for_field_level_evidence(self):
+        self.cycle(self.router(programs=[program_record(UUID_A)]))
+        summary = self.cycle(self.router(
+            programs=[program_record(UUID_A, status="Suspended")]))
+        self.assertEqual(summary["catalog_rotation"], worker.ROTATION_ROTATED)
+        previous = self.read("catalog", "previous.json")
+        current = self.read("catalog", "current.json")
+        delta = alert.program_metadata_delta(previous["programs"][0],
+                                             current["programs"][0])
+        self.assertEqual(delta["changed_fields"], ["status"])
 
 
 class MeasurementTests(WorkerFixture):

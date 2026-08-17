@@ -112,6 +112,40 @@ def _directory(root, name):
     return path
 
 
+ROTATION_CREATED = "CREATED"
+ROTATION_UNCHANGED = "UNCHANGED"
+ROTATION_ROTATED = "ROTATED"
+
+
+def rotate_artifact(previous_path, current_path, artifact):
+    """Keep exactly one revision back, so a future delta has something to
+    compare against.
+
+    The soak could observe that six scope changes happened and could not say
+    what changed in any of them, because each scope was overwritten in place
+    and no earlier revision survived.  One revision is enough to fix that and
+    is all that is kept -- this is retention, not history.
+
+    Two rules make it safe.  An unchanged artifact does not rotate: inventing a
+    revision where the provider changed nothing would fill ``previous`` with a
+    copy of ``current`` and destroy the only real comparison we had.  And the
+    previous copy is written *before* the new current, so a crash between the
+    two leaves ``previous == current == old`` -- a repeat, which the next cycle
+    resolves -- instead of a new current beside a stale previous, which would
+    silently lose the last readable baseline.
+    """
+
+    existing = _read_json(current_path)
+    if existing is None:
+        _write_json(current_path, artifact)
+        return ROTATION_CREATED
+    if existing.get("semantic_sha256") == artifact.get("semantic_sha256"):
+        return ROTATION_UNCHANGED
+    _write_json(previous_path, existing)
+    _write_json(current_path, artifact)
+    return ROTATION_ROTATED
+
+
 def verify_state_root(root):
     """Everything knowable without the network, checked before the network.
 
@@ -203,6 +237,7 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
     activity_dir = _directory(root, "activities")
     rotation_dir = _directory(root, "rotation")
     scope_dir = _directory(root, "scope")
+    scope_previous_dir = _directory(root, "scope-previous")
     measurement_dir = _directory(root, "measurement")
     runs_dir = _directory(root, "runs")
 
@@ -254,6 +289,8 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
     )
 
     changed_rows = set(plan["catalog_changed"])
+    rotations = {ROTATION_CREATED: 0, ROTATION_ROTATED: 0,
+                 ROTATION_UNCHANGED: 0}
     rows = []
     validated = []
     failures = []
@@ -272,6 +309,7 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
             continue
         path = scope_dir / f"{program_id}.json"
         previous_scope = _read_json(path)
+        previous_path = scope_previous_dir / f"{program_id}.json"
         rows.append(
             correlation_row(
                 program_id,
@@ -282,14 +320,15 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
                 catalog_row_changed=program_id in changed_rows,
             )
         )
-        _write_json(path, scope)
+        rotations[rotate_artifact(previous_path, path, scope)] += 1
         validated.append(program_id)
 
     # Durable in dependency order.  The cursor is last, so a crash costs a
     # repeated window rather than an activity nobody ever looked at.
     if rows:
         append_correlation(measurement_dir, rows)
-    _write_json(catalog_dir / "current.json", catalog)
+    catalog_rotation = rotate_artifact(catalog_dir / "previous.json",
+                                       catalog_dir / "current.json", catalog)
     reached = validated + [row["program_id"] for row in failures]
     if reached:
         # Everything the pass reached moves to the back of the queue; only what
@@ -309,6 +348,7 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
         "catalog_appeared": len(plan["appeared"]),
         "catalog_changed": len(plan["catalog_changed"]),
         "catalog_disappeared": len(plan["disappeared"]),
+        "catalog_rotation": catalog_rotation,
         "correlation_rows_added": len(rows),
         "deferred_count": plan["deferred_count"],
         "deferred_by_reason": plan["deferred_by_reason"],
@@ -319,6 +359,7 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
         "rotation_pending": plan["rotation_pending"],
         "run_status": RUN_OK,
         "scope_failures": failures,
+        "scope_retention": {k: rotations[k] for k in sorted(rotations)},
         "scope_validated": len(validated),
         "signalled_programs": len(signalled_versions),
         "telegram_messages": 0,
