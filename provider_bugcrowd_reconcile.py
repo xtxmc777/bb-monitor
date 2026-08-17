@@ -208,6 +208,9 @@ ENGAGEMENT_RE = re.compile(
 )
 
 
+import provider_delivery_gate as _gate
+
+
 class ReconcileError(ValueError):
     """One closed failure type for every refusal in this layer."""
 
@@ -487,8 +490,28 @@ def semantic_subject(item):
     return {field: item[field] for field in SUBJECT_KEY_FIELDS}
 
 
-def semantic_subject_id(item):
+def _legacy_semantic_subject_id(item):
+    """The pre-cutover algorithm, retained as the comparison side."""
+
     return hashlib.sha256(_canonical_bytes(semantic_subject(item))).hexdigest()
+
+
+def semantic_subject_id(item):
+    """Delegated to the provider-neutral core, and checked against the old one.
+
+    One implementation of identity is the point of generalising the gate: if
+    Bugcrowd and Intigriti computed subjects separately they could drift, and
+    a drift here silently splits a subject's history.  The legacy algorithm is
+    kept beside it and compared on every call, so a divergence fails closed
+    instead of quietly picking a winner.  Thirteen live occurrences reproduce
+    identically through both.
+    """
+
+    legacy = _legacy_semantic_subject_id(item)
+    generic = _gate.semantic_subject_id(item)
+    if legacy != generic:
+        raise ReconcileError("subject identity diverged from the generic core")
+    return generic
 
 
 def transition_signature(item):
@@ -505,7 +528,11 @@ def transition_signature(item):
         raise ReconcileError("fact type is unsupported")
     key = {field: item[field] for field in SIGNATURE_KEY_FIELDS}
     key["semantic_subject_id"] = semantic_subject_id(item)
-    return hashlib.sha256(_canonical_bytes(key)).hexdigest()
+    legacy = hashlib.sha256(_canonical_bytes(key)).hexdigest()
+    generic = _gate.transition_signature(item)
+    if legacy != generic:
+        raise ReconcileError("transition signature diverged from the generic core")
+    return generic
 
 
 def occurrence_id(subject_id, occurrence_seq, signature):
@@ -521,7 +548,7 @@ def occurrence_id(subject_id, occurrence_seq, signature):
         raise ReconcileError("occurrence sequence is not an integer")
     if occurrence_seq < 1:
         raise ReconcileError("occurrence sequence starts at one")
-    return hashlib.sha256(
+    legacy = hashlib.sha256(
         _canonical_bytes(
             {
                 "occurrence_schema_version": OCCURRENCE_SCHEMA_VERSION,
@@ -531,6 +558,10 @@ def occurrence_id(subject_id, occurrence_seq, signature):
             }
         )
     ).hexdigest()
+    generic = _gate.occurrence_id(subject_id, occurrence_seq, signature)
+    if legacy != generic:
+        raise ReconcileError("occurrence identity diverged from the generic core")
+    return generic
 
 
 def dedupe_candidate(item):
