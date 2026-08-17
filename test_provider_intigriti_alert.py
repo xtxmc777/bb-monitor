@@ -405,6 +405,138 @@ class MetadataTests(unittest.TestCase):
         self.assertNotIn(alert.FACT_PROGRAM_METADATA_CHANGED, alert.FACT_TYPES)
 
 
+class TargetingDigestTests(unittest.TestCase):
+    """Seven real retained pairs; every one a status flip, assets identical."""
+
+    def program(self, assets=None, status_value="Open", version_id=VERSION_A,
+                confidentiality="Registered"):
+        document = scope_document(program_id=UUID_A, version_id=version_id,
+                                  assets=assets, confidentiality=confidentiality)
+        document["status"] = {"id": 1, "value": status_value}
+        return api.build_scope(document, program_id=UUID_A, account_alias=ALIAS)
+
+    def test_a_status_only_change_moves_the_artifact_not_the_targeting(self):
+        before = self.program([one()], status_value="Suspended")
+        after = self.program([one()], status_value="Open")
+        delta = alert.compute_delta(before, after)
+        self.assertTrue(delta["digest_changed"])
+        self.assertFalse(alert.targeting_changed(before, after))
+        self.assertEqual(delta["targeting_change_count"], 0)
+        self.assertFalse(alert.is_actionable(delta))
+        self.assertEqual(alert.explain_artifact_change(before, after),
+                         alert.EXPLAINED_METADATA)
+
+    def test_a_confidentiality_change_is_metadata_not_targeting(self):
+        before = self.program([one()], confidentiality="Public")
+        after = self.program([one()], confidentiality="Registered")
+        self.assertFalse(alert.targeting_changed(before, after))
+        self.assertEqual(alert.explain_artifact_change(before, after),
+                         alert.EXPLAINED_METADATA)
+
+    def test_a_description_only_change_leaves_the_targeting_digest_still(self):
+        before = self.program([one(description="old")])
+        after = self.program([one(description="new")])
+        self.assertTrue(alert.compute_delta(before, after)["digest_changed"])
+        self.assertFalse(alert.targeting_changed(before, after))
+        self.assertEqual(alert.explain_artifact_change(before, after),
+                         alert.EXPLAINED_DESCRIPTIVE)
+
+    def test_a_required_skills_change_leaves_the_targeting_digest_still(self):
+        before = self.program([one(skills=[{"id": "1", "name": "Web"}])])
+        after = self.program([one(skills=[{"id": "2", "name": "Mobile"}])])
+        self.assertFalse(alert.targeting_changed(before, after))
+
+    def test_a_provider_revision_bump_alone_leaves_the_targeting_digest_still(self):
+        before = self.program([one()], version_id=VERSION_A)
+        after = self.program([one()], version_id=VERSION_B)
+        self.assertTrue(alert.compute_delta(before, after)["digest_changed"])
+        self.assertFalse(alert.targeting_changed(before, after))
+
+    def test_an_added_asset_moves_the_targeting_digest(self):
+        before = self.program([one()])
+        after = self.program([one(), one(value="https://b.example",
+                                         asset_id=ASSET_B)])
+        self.assertTrue(alert.targeting_changed(before, after))
+        self.assertTrue(alert.is_actionable(alert.compute_delta(before, after)))
+
+    def test_a_removed_asset_moves_the_targeting_digest(self):
+        before = self.program([one(), one(value="https://b.example",
+                                          asset_id=ASSET_B)])
+        after = self.program([one()])
+        self.assertTrue(alert.targeting_changed(before, after))
+
+    def test_a_tier_set_change_moves_the_targeting_digest(self):
+        before = self.program([one(tier="Tier 1")])
+        after = self.program([one(tier="Tier 3")])
+        self.assertTrue(alert.targeting_changed(before, after))
+
+    def test_tier_four_to_tier_five_moves_the_digest_without_a_scope_claim(self):
+        before = self.program([one(tier="Tier 4")])
+        after = self.program([one(tier="Tier 5")])
+        self.assertTrue(alert.targeting_changed(before, after))
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["counts"].get(alert.DELTA_TIER_CHANGED), 1)
+        self.assertIsNone(delta["counts"].get(alert.DELTA_STATUS_CHANGED))
+        self.assertEqual(delta["changes"][0]["old_status"],
+                         api.SCOPE_UNDETERMINED)
+        self.assertEqual(delta["changes"][0]["new_status"],
+                         api.SCOPE_UNDETERMINED)
+
+    def test_duplicate_row_churn_without_effective_change_is_invisible(self):
+        twin = self.program([one(asset_id=ASSET_A),
+                             one(asset_id=ASSET_B, description="second")])
+        single = self.program([one(asset_id=ASSET_A)])
+        self.assertFalse(alert.targeting_changed(twin, single))
+        delta = alert.compute_delta(twin, single)
+        self.assertIsNone(delta["counts"].get(alert.DELTA_REMOVED))
+
+    def test_a_reissued_asset_id_does_not_move_the_targeting_digest(self):
+        before = self.program([one(asset_id=ASSET_A)])
+        after = self.program([one(asset_id=ASSET_C)])
+        self.assertFalse(alert.targeting_changed(before, after))
+
+    def test_the_digest_is_stable_across_asset_order(self):
+        first = self.program([one(), one(value="https://b.example",
+                                         asset_id=ASSET_B)])
+        second = self.program([one(value="https://b.example",
+                                   asset_id=ASSET_B), one()])
+        self.assertEqual(alert.targeting_digest(first),
+                         alert.targeting_digest(second))
+
+    def test_the_targeting_digest_and_the_delta_always_agree(self):
+        cases = (
+            (self.program([one()], status_value="Suspended"),
+             self.program([one()], status_value="Open")),
+            (self.program([one(description="a")]),
+             self.program([one(description="b")])),
+            (self.program([one()]),
+             self.program([one(), one(value="https://b.example",
+                                      asset_id=ASSET_B)])),
+            (self.program([one(tier="Tier 1")]),
+             self.program([one(tier=api.OUT_OF_SCOPE_TIER)])),
+            (self.program([one(tier="Tier 4")]),
+             self.program([one(tier="Tier 5")])),
+            (self.program([one()]), self.program([one()])),
+        )
+        for before, after in cases:
+            report = alert.consistency(before, after)
+            self.assertTrue(report["agree"], report)
+
+    def test_an_unexplained_artifact_change_is_named_as_such(self):
+        """A field nobody compares moved.  That must stay visible."""
+
+        before = self.program([one()])
+        after = dict(before, rejected_asset_counts={"asset_missing_field": 1},
+                     semantic_sha256="0" * 64)
+        self.assertEqual(alert.explain_artifact_change(before, after),
+                         alert.EXPLAINED_UNEXPLAINED)
+        self.assertFalse(alert.targeting_changed(before, after))
+
+    def test_an_unchanged_artifact_has_nothing_to_explain(self):
+        before = self.program([one()])
+        self.assertIsNone(alert.explain_artifact_change(before, before))
+
+
 class SignalIndependenceTests(unittest.TestCase):
     """Four of six observed changes had no activity and no version move."""
 

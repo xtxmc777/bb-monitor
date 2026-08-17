@@ -527,6 +527,60 @@ def change_signal_row(program_id, *, previous_scope, current_scope,
     }
 
 
+# Named hypotheses.  The earlier verdict said "activity FALSIFIED", which read
+# as "the provider's activity feed misses scope changes" and tested something
+# much narrower: whether a *domains-version* activity preceded an *artifact*
+# change.  Since artifact changes are dominated by programme status flips --
+# which raise a status activity, not a domains one -- counterexamples were
+# guaranteed and meant nothing.  Each hypothesis is now stated in full and
+# judged only on the observations that can bear on it.
+HYPOTHESIS_H1 = "H1_domains_activity_accompanies_targeting_change"
+HYPOTHESIS_H2 = "H2_any_activity_accompanies_targeting_change"
+HYPOTHESIS_H3 = "H3_status_activity_accompanies_program_status_change"
+HYPOTHESES = (HYPOTHESIS_H1, HYPOTHESIS_H2, HYPOTHESIS_H3)
+
+
+def hypothesis_status(rows):
+    """Evaluate the named hypotheses over correlation rows of the new schema.
+
+    A metadata-only artifact change is never a counterexample to H1 or H2:
+    those are claims about *targeting* changes, and using an unrelated
+    observation to refute them is how the previous verdict came to say
+    something it had not measured.
+    """
+
+    if not isinstance(rows, list):
+        raise IntigritiAccountStateError("correlation rows are malformed")
+    comparable = [row for row in rows if not row.get("first_observation")]
+    report = {}
+    for name, population, signal in (
+        (HYPOTHESIS_H1,
+         [r for r in comparable if r.get("targeting_digest_changed")],
+         "domains_activity"),
+        (HYPOTHESIS_H2,
+         [r for r in comparable if r.get("targeting_digest_changed")],
+         "any_activity"),
+        (HYPOTHESIS_H3,
+         [r for r in comparable if r.get("program_status_changed")],
+         "status_activity"),
+    ):
+        misses = [row for row in population if not row.get(signal)]
+        if not population:
+            verdict = ORACLE_INSUFFICIENT
+        elif misses:
+            verdict = ORACLE_DISPROVEN
+        else:
+            verdict = ORACLE_CANDIDATE
+        report[name] = {
+            "counterexamples": len(misses),
+            "observations": len(comparable),
+            "relevant_observations": len(population),
+            "signal": signal,
+            "verdict": verdict,
+        }
+    return report
+
+
 def oracle_status(rows):
     """What the evidence so far entitles us to say about each signal.
 

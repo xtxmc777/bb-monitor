@@ -539,6 +539,158 @@ class MeasurementTests(WorkerFixture):
         self.assertEqual(rows[-1]["n"], worker.MAX_CORRELATION_ROWS + 9)
 
 
+class CorrelationV2Tests(WorkerFixture):
+    """Each claim recorded separately, so a hypothesis can be judged honestly."""
+
+    def suspended(self, value="Suspended"):
+        document = scope_document()
+        document["status"] = {"id": 1, "value": value}
+        return {UUID_A: document}
+
+    def rows(self):
+        return self.read("measurement", "correlation-v2.json")["rows"]
+
+    def test_the_new_schema_lives_in_its_own_file(self):
+        self.cycle(self.router())
+        self.assertIsNotNone(self.read("measurement", "correlation.json"))
+        self.assertIsNotNone(self.read("measurement", "correlation-v2.json"))
+        self.assertEqual(worker.CORRELATION_SCHEMA_VERSION, 2)
+
+    def test_historical_rows_are_never_rewritten(self):
+        self.cycle(self.router())
+        before = self.read("measurement", "correlation.json")["rows"]
+        for row in before:
+            self.assertNotIn("targeting_digest_changed", row)
+            self.assertNotIn("correlation_schema_version", row)
+
+    def test_a_status_only_change_separates_artifact_from_targeting(self):
+        self.cycle(self.router())
+        self.cycle(self.router(scopes=self.suspended()))
+        row = self.rows()[-1]
+        self.assertTrue(row["artifact_changed"])
+        self.assertFalse(row["targeting_digest_changed"])
+        self.assertEqual(row["actionable_delta_count"], 0)
+        self.assertTrue(row["program_status_changed"])
+        self.assertTrue(row["program_metadata_changed"])
+        self.assertEqual(row["artifact_explanation"],
+                         alert.EXPLAINED_METADATA)
+
+    def test_a_real_targeting_change_is_recorded_as_one(self):
+        self.cycle(self.router())
+        moved = {UUID_A: scope_document(
+            assets=[asset(endpoint="https://moved.example")],
+            version_id=VERSION_B)}
+        self.cycle(self.router(scopes=moved))
+        row = self.rows()[-1]
+        self.assertTrue(row["targeting_digest_changed"])
+        self.assertGreater(row["actionable_delta_count"], 0)
+        self.assertEqual(row["artifact_explanation"],
+                         alert.EXPLAINED_TARGETING)
+
+    def test_every_activity_dimension_is_recorded_separately(self):
+        self.cycle(self.router())
+        records = [
+            activity_record(UUID_A, created_at=1786890001, type_id=1,
+                            activity={"toVersionId": VERSION_B}),
+            activity_record(UUID_A, created_at=1786890002, type_id=3,
+                            activity={"toStatus": "Open"}),
+        ]
+        self.cycle(self.router(activities=records))
+        row = self.rows()[-1]
+        self.assertTrue(row["any_activity"])
+        self.assertTrue(row["domains_activity"])
+        self.assertTrue(row["status_activity"])
+        self.assertFalse(row["rules_activity"])
+        self.assertEqual(row["activity_type_ids"], [1, 3])
+
+    def test_no_activity_leaves_every_dimension_false(self):
+        self.cycle(self.router())
+        self.cycle(self.router())
+        row = self.rows()[-1]
+        for field in ("any_activity", "domains_activity", "status_activity",
+                      "rules_activity"):
+            self.assertFalse(row[field], field)
+
+    def test_an_unknown_activity_type_is_preserved_not_rejected(self):
+        self.cycle(self.router())
+        self.cycle(self.router(activities=[
+            activity_record(UUID_A, created_at=1786890003, type_id=97,
+                            type_value="Something New",
+                            activity={"unheardOf": 1})]))
+        row = self.rows()[-1]
+        self.assertEqual(row["activity_type_ids"], [97])
+        self.assertTrue(row["any_activity"])
+        self.assertFalse(row["domains_activity"])
+
+    def test_rotation_provenance_is_recorded(self):
+        self.cycle(self.router())
+        self.cycle(self.router())
+        self.assertTrue(self.rows()[-1]["rotation_selected"])
+
+    def test_a_first_observation_concludes_nothing(self):
+        self.cycle(self.router())
+        row = self.rows()[-1]
+        self.assertTrue(row["first_observation"])
+        self.assertIsNone(row["targeting_digest_changed"])
+        self.assertIsNone(row["artifact_changed"])
+
+    def test_the_hypotheses_are_judged_on_relevant_observations_only(self):
+        self.cycle(self.router())
+        self.cycle(self.router(scopes=self.suspended()))
+        report = state.hypothesis_status(self.rows())
+        # A metadata-only change is not a counterexample to a targeting claim.
+        self.assertEqual(report[state.HYPOTHESIS_H1]["verdict"],
+                         state.ORACLE_INSUFFICIENT)
+        self.assertEqual(report[state.HYPOTHESIS_H1]["relevant_observations"], 0)
+        # ...but it IS the population for the status hypothesis.
+        self.assertEqual(report[state.HYPOTHESIS_H3]["relevant_observations"], 1)
+        self.assertEqual(report[state.HYPOTHESIS_H3]["verdict"],
+                         state.ORACLE_DISPROVEN)
+
+    def test_a_targeting_change_without_domains_activity_falsifies_h1(self):
+        self.cycle(self.router())
+        moved = {UUID_A: scope_document(
+            assets=[asset(endpoint="https://moved.example")])}
+        self.cycle(self.router(scopes=moved))
+        report = state.hypothesis_status(self.rows())
+        self.assertEqual(report[state.HYPOTHESIS_H1]["verdict"],
+                         state.ORACLE_DISPROVEN)
+        self.assertEqual(report[state.HYPOTHESIS_H2]["verdict"],
+                         state.ORACLE_DISPROVEN)
+
+    def test_a_status_activity_accompanying_a_status_change_supports_h3(self):
+        self.cycle(self.router())
+        self.cycle(self.router(
+            scopes=self.suspended(),
+            activities=[activity_record(UUID_A, created_at=1786890004,
+                                        type_id=3,
+                                        activity={"toStatus": "Suspended"})]))
+        report = state.hypothesis_status(self.rows())
+        self.assertEqual(report[state.HYPOTHESIS_H3]["verdict"],
+                         state.ORACLE_CANDIDATE)
+        self.assertNotEqual(report[state.HYPOTHESIS_H3]["verdict"], "PROVEN")
+
+    def test_the_run_summary_counts_artifact_explanations(self):
+        self.cycle(self.router())
+        summary = self.cycle(self.router(scopes=self.suspended()))
+        self.assertEqual(
+            summary["artifact_change_explanations"].get(
+                alert.EXPLAINED_METADATA), 1)
+
+    def test_catalog_field_level_changes_are_reported(self):
+        self.cycle(self.router(programs=[program_record(UUID_A)]))
+        summary = self.cycle(self.router(
+            programs=[program_record(UUID_A, status="Suspended")]))
+        self.assertEqual(summary["catalog_metadata_changes"], {"status": 1})
+
+    def test_the_v2_table_is_bounded_like_the_first(self):
+        self.cycle(self.router())
+        document = self.read("measurement", "correlation-v2.json")
+        self.assertEqual(document["schema_version"],
+                         worker.WORKER_SCHEMA_VERSION)
+        self.assertLessEqual(len(document["rows"]), worker.MAX_CORRELATION_ROWS)
+
+
 class IsolationTests(WorkerFixture):
     def test_no_secret_reaches_any_state_file(self):
         self.cycle(self.router(

@@ -318,6 +318,120 @@ def _subject_map(scope):
     return subjects
 
 
+TARGETING_DIGEST_VERSION = 1
+
+
+def targeting_digest(scope):
+    """Deterministic digest of targeting semantics, and nothing else.
+
+    The stored artifact's ``semantic_sha256`` covers the whole provider
+    document, which makes it a faithful storage-change detector and a bad
+    scope-change oracle: every one of the seven genuinely retained revision
+    pairs changed it, and every one of them was a programme flipping between
+    Suspended and Open with byte-identical assets.  Programmes oscillate --
+    five went to Open, two to Suspended -- so that noise is not a one-off.
+
+    This carries only what can change what is worth testing: the target set,
+    each target's effective in/out answer, and its complete tier set.  Programme
+    status, confidentiality, handle, descriptions, required skills, the
+    provider's revision id and timestamp, and the provider asset ids are all
+    excluded -- the ids because they are evidence about identity stability, not
+    identity itself.
+
+    It is built from ``_subject_map``, the same aggregation the delta uses, so
+    there is one implementation of semantic truth rather than two that can
+    drift apart.
+    """
+
+    subjects = _subject_map(scope)
+    body = []
+    for key in sorted(subjects):
+        entry = subjects[key]
+        body.append({
+            "asset_type": key[0],
+            # The literal provider tiers, whole: Tier 4 -> Tier 5 is a real
+            # provider change even though neither side means anything to us.
+            "provider_tiers": sorted(entry["tiers"],
+                                     key=lambda tier: (tier is None, tier or "")),
+            "scope_status_provisional": entry["status"],
+            "value": key[1],
+        })
+    return _digest({
+        "provider": PROVIDER,
+        "subjects": body,
+        "targeting_digest_version": TARGETING_DIGEST_VERSION,
+    })
+
+
+def targeting_changed(previous_scope, current_scope):
+    return targeting_digest(previous_scope) != targeting_digest(current_scope)
+
+
+# How a changed artifact is accounted for.  The last one matters most: an
+# artifact that moved for a reason no comparator can name is the signal that
+# something is being carried that nobody is comparing.
+EXPLAINED_TARGETING = "artifact_changed_targeting_explained"
+EXPLAINED_DESCRIPTIVE = "artifact_changed_descriptive_only"
+EXPLAINED_METADATA = "artifact_changed_program_metadata_only"
+EXPLAINED_MIXED = "artifact_changed_mixed"
+EXPLAINED_UNEXPLAINED = "artifact_changed_unexplained"
+EXPLANATIONS = (
+    EXPLAINED_DESCRIPTIVE,
+    EXPLAINED_METADATA,
+    EXPLAINED_MIXED,
+    EXPLAINED_TARGETING,
+    EXPLAINED_UNEXPLAINED,
+)
+
+# Programme-level fields the scope artifact carries beside its assets.
+ARTIFACT_METADATA_FIELDS = ("confidentiality_level", "handle", "status")
+
+
+def explain_artifact_change(previous_scope, current_scope, delta=None):
+    """Name what moved in a changed artifact, or admit that nothing does."""
+
+    delta = delta if delta is not None else compute_delta(previous_scope,
+                                                          current_scope)
+    if not delta["digest_changed"]:
+        return None
+    targeting = delta["targeting_change_count"] > 0
+    descriptive = delta["descriptive_change_count"] > 0
+    metadata = [field for field in ARTIFACT_METADATA_FIELDS
+                if previous_scope.get(field) != current_scope.get(field)]
+    if targeting and (descriptive or metadata):
+        return EXPLAINED_MIXED
+    if targeting:
+        return EXPLAINED_TARGETING
+    if descriptive and metadata:
+        return EXPLAINED_MIXED
+    if descriptive:
+        return EXPLAINED_DESCRIPTIVE
+    if metadata:
+        return EXPLAINED_METADATA
+    return EXPLAINED_UNEXPLAINED
+
+
+def consistency(previous_scope, current_scope):
+    """The targeting digest and the delta must agree, or something is wrong.
+
+    They are computed from the same subject map by design, so a disagreement
+    is not a tuning problem -- it means one of them is lying about semantics,
+    and the delta stays the alert authority either way.
+    """
+
+    delta = compute_delta(previous_scope, current_scope)
+    digest_moved = targeting_changed(previous_scope, current_scope)
+    actionable = is_actionable(delta)
+    return {
+        "actionable_delta": actionable,
+        "agree": digest_moved == actionable,
+        "artifact_changed": delta["digest_changed"],
+        "explanation": explain_artifact_change(previous_scope, current_scope,
+                                               delta),
+        "targeting_digest_changed": digest_moved,
+    }
+
+
 def compute_delta(previous_scope, current_scope):
     """Exactly what changed between two readable provider-native scopes.
 

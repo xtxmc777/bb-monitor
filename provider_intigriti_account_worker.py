@@ -42,6 +42,7 @@ from pathlib import Path
 
 import provider_intigriti_account as api
 import provider_intigriti_account_state as state
+import provider_intigriti_alert as alert
 
 
 WORKER_SCHEMA_VERSION = 1
@@ -61,6 +62,22 @@ DIR_MODE = 0o700
 FILE_MODE = 0o600
 
 MAX_CORRELATION_ROWS = 5000
+
+# Version 2 lives in its own file.  The old rows recorded a boolean called
+# ``activity_signalled`` that meant "a domains-version activity was seen", and
+# a ``scope_digest_changed`` that meant "the whole artifact moved".  Both are
+# honest records of what was measured then; reinterpreting them as if
+# asset-level history had existed would be rewriting evidence, so they are left
+# exactly where they are and nothing new is appended to them.
+CORRELATION_SCHEMA_VERSION = 2
+CORRELATION_V1_FILE = "correlation.json"
+CORRELATION_V2_FILE = "correlation-v2.json"
+
+# Provider activity types observed so far.  Unknown ones are preserved and
+# counted toward "any", never rejected.
+ACTIVITY_DOMAINS = 1
+ACTIVITY_RULES = 2
+ACTIVITY_STATUS = 3
 
 RUN_OK = "ACCOUNT_SHADOW_OK"
 RUN_FAILED = api.SOURCE_FAILED
@@ -186,9 +203,66 @@ def verify_token_file(path):
 # --------------------------------------------------------------- measurement
 
 
+def correlation_row_v2(program_id, *, previous_scope, current_scope,
+                       activity_type_ids, activity_to_version_ids,
+                       catalog_row_changed, rotation_selected):
+    """One line of the evidence table, with each claim separated from the rest.
+
+    The previous row collapsed four different questions into two booleans, and
+    the verdicts drawn from it therefore answered a question nobody had asked.
+    Here the artifact moving, the targeting semantics moving, the programme
+    metadata moving and each kind of provider activity are all recorded
+    separately, so a later hypothesis can be evaluated on the observations that
+    actually bear on it.
+    """
+
+    types = sorted(set(activity_type_ids or []))
+    row = {
+        "actionable_delta_count": 0,
+        "any_activity": bool(types),
+        "activity_to_version_ids": sorted(
+            value for value in (activity_to_version_ids or [])
+            if isinstance(value, str)),
+        "activity_type_ids": types,
+        "artifact_changed": None,
+        "artifact_explanation": None,
+        "catalog_row_changed": bool(catalog_row_changed),
+        "correlation_schema_version": CORRELATION_SCHEMA_VERSION,
+        "descriptive_only_changed": None,
+        "domains_activity": ACTIVITY_DOMAINS in types,
+        "first_observation": previous_scope is None,
+        "program_id": program_id,
+        "program_metadata_changed": None,
+        "program_status_changed": None,
+        "rotation_selected": bool(rotation_selected),
+        "rules_activity": ACTIVITY_RULES in types,
+        "scope_version_id": current_scope["scope_version_id"],
+        "status_activity": ACTIVITY_STATUS in types,
+        "targeting_digest_changed": None,
+        "version_changed": None,
+    }
+    if previous_scope is None:
+        return row
+    delta = alert.compute_delta(previous_scope, current_scope)
+    metadata = [field for field in alert.ARTIFACT_METADATA_FIELDS
+                if previous_scope.get(field) != current_scope.get(field)]
+    row["actionable_delta_count"] = delta["targeting_change_count"]
+    row["artifact_changed"] = delta["digest_changed"]
+    row["artifact_explanation"] = alert.explain_artifact_change(
+        previous_scope, current_scope, delta)
+    row["descriptive_only_changed"] = (delta["descriptive_change_count"] > 0
+                                       and delta["targeting_change_count"] == 0)
+    row["program_metadata_changed"] = bool(metadata)
+    row["program_status_changed"] = "status" in metadata
+    row["targeting_digest_changed"] = alert.targeting_changed(previous_scope,
+                                                              current_scope)
+    row["version_changed"] = delta["version_changed"]
+    return row
+
+
 def correlation_row(program_id, *, previous_scope, current_scope, signalled,
                     activity_to_version_ids, catalog_row_changed):
-    """One line of the evidence table this whole phase exists to build."""
+    """Version 1.  Retained unchanged so historical rows keep their meaning."""
 
     row = state.change_signal_row(
         program_id,
@@ -208,10 +282,10 @@ def correlation_row(program_id, *, previous_scope, current_scope, signalled,
     return row
 
 
-def append_correlation(root, rows):
+def append_correlation(root, rows, *, name=CORRELATION_V1_FILE):
     """Bounded evidence.  Old rows are dropped, never the newest ones."""
 
-    path = root / "correlation.json"
+    path = root / name
     document = _read_json(path) or {"rows": [], "schema_version": WORKER_SCHEMA_VERSION}
     document["rows"] = (document["rows"] + rows)[-MAX_CORRELATION_ROWS:]
     document["schema_version"] = WORKER_SCHEMA_VERSION
@@ -271,8 +345,13 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
     )
     novel = state.novel_activities(cursor, activities)
 
+    # Every observed activity type is recorded per programme, including types
+    # we have never seen: an unfamiliar activity is evidence, not an error.
+    activity_types = {}
     signalled_versions = {}
     for record in novel:
+        activity_types.setdefault(record["program_id"], set()).add(
+            record["type_id"])
         if record["type_id"] != api.ACTIVITY_TYPE_DOMAINS_VERSION:
             continue
         payload = record["activity_payload"]
@@ -291,7 +370,9 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
     changed_rows = set(plan["catalog_changed"])
     rotations = {ROTATION_CREATED: 0, ROTATION_ROTATED: 0,
                  ROTATION_UNCHANGED: 0}
+    explanations = {name: 0 for name in alert.EXPLANATIONS}
     rows = []
+    rows_v2 = []
     validated = []
     failures = []
     for program_id in plan["selected"]:
@@ -320,6 +401,19 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
                 catalog_row_changed=program_id in changed_rows,
             )
         )
+        row2 = correlation_row_v2(
+            program_id,
+            previous_scope=previous_scope,
+            current_scope=scope,
+            activity_type_ids=activity_types.get(program_id, ()),
+            activity_to_version_ids=signalled_versions.get(program_id, []),
+            catalog_row_changed=program_id in changed_rows,
+            rotation_selected=(plan["reasons"].get(program_id)
+                               == state.REASON_ROTATION),
+        )
+        rows_v2.append(row2)
+        if row2["artifact_explanation"]:
+            explanations[row2["artifact_explanation"]] += 1
         rotations[rotate_artifact(previous_path, path, scope)] += 1
         validated.append(program_id)
 
@@ -327,8 +421,22 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
     # repeated window rather than an activity nobody ever looked at.
     if rows:
         append_correlation(measurement_dir, rows)
+    if rows_v2:
+        append_correlation(measurement_dir, rows_v2, name=CORRELATION_V2_FILE)
+    previous_catalog_stored = _read_json(catalog_dir / "current.json")
     catalog_rotation = rotate_artifact(catalog_dir / "previous.json",
                                        catalog_dir / "current.json", catalog)
+    catalog_fields = {}
+    if catalog_rotation == ROTATION_ROTATED and previous_catalog_stored:
+        before_rows = {r["program_id"]: r
+                       for r in previous_catalog_stored["programs"]}
+        for row in catalog["programs"]:
+            earlier = before_rows.get(row["program_id"])
+            if earlier is None:
+                continue
+            for field in alert.program_metadata_delta(
+                    earlier, row)["changed_fields"]:
+                catalog_fields[field] = catalog_fields.get(field, 0) + 1
     reached = validated + [row["program_id"] for row in failures]
     if reached:
         # Everything the pass reached moves to the back of the queue; only what
@@ -348,7 +456,12 @@ def run_cycle(*, state_root, token_file, account_alias, scope_batch,
         "catalog_appeared": len(plan["appeared"]),
         "catalog_changed": len(plan["catalog_changed"]),
         "catalog_disappeared": len(plan["disappeared"]),
+        "catalog_metadata_changes": {k: catalog_fields[k]
+                                     for k in sorted(catalog_fields)},
         "catalog_rotation": catalog_rotation,
+        "artifact_change_explanations": {k: explanations[k]
+                                         for k in sorted(explanations)
+                                         if explanations[k]},
         "correlation_rows_added": len(rows),
         "deferred_count": plan["deferred_count"],
         "deferred_by_reason": plan["deferred_by_reason"],
