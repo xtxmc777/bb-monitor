@@ -91,11 +91,23 @@ DELTA_STATUS_CHANGED = "ASSET_SCOPE_STATUS_CHANGED"
 DELTA_TYPE_CHANGED = "ASSET_TYPE_CHANGED"
 DELTA_VALUE_CHANGED = "ASSET_VALUE_CHANGED"
 DELTA_TIER_CHANGED = "ASSET_TIER_CHANGED"
+
+# A tier move where one side is a tier whose meaning the provider has never
+# published.  It is a real provider change and it is *not* a statement that the
+# target entered or left scope -- saying either would be inventing the meaning
+# of Tier 4 and Tier 5.  It stays actionable, because the alternative is
+# silently swallowing what might be a removal.
+DELTA_TIER_UNRESOLVED = "ASSET_TIER_CHANGED_SEMANTICS_UNRESOLVED"
+
+# Statuses we can reason about.  Anything else is a tier we cannot interpret.
+KNOWN_SCOPE_STATUSES = ("in_scope", "out_of_scope")
+
 TARGETING_DELTAS = (
     DELTA_ADDED,
     DELTA_REMOVED,
     DELTA_STATUS_CHANGED,
     DELTA_TIER_CHANGED,
+    DELTA_TIER_UNRESOLVED,
     DELTA_TYPE_CHANGED,
     DELTA_VALUE_CHANGED,
 )
@@ -124,7 +136,12 @@ DELTA_CLASSES = tuple(sorted(TARGETING_DELTAS + DESCRIPTIVE_DELTAS))
 FACT_ASSET_ADDED = "ASSET_ADDED"
 FACT_ASSET_REMOVED = "ASSET_REMOVED"
 FACT_ASSET_STATUS_CHANGED = "ASSET_SCOPE_STATUS_CHANGED"
-FACT_TYPES = (FACT_ASSET_ADDED, FACT_ASSET_REMOVED, FACT_ASSET_STATUS_CHANGED)
+# A tier move is durable too: it is the only way a change touching an
+# uninterpretable tier can reach the delivery gate and be deduplicated instead
+# of being re-alerted on every rotation pass.
+FACT_ASSET_TIER_CHANGED = "ASSET_TIER_CHANGED"
+FACT_TYPES = (FACT_ASSET_ADDED, FACT_ASSET_REMOVED, FACT_ASSET_STATUS_CHANGED,
+              FACT_ASSET_TIER_CHANGED)
 
 # Programme presence is a different subject class entirely and needs a healthy
 # account catalog to move at all.
@@ -283,10 +300,20 @@ def _subject_map(scope):
                 "status": asset["scope_status_provisional"],
                 "tiers": set(),
             }
+        elif entry["status"] != asset["scope_status_provisional"]:
+            # The collector already refuses a programme whose rows disagree
+            # about in/out, so this cannot arrive from a valid artifact.  It is
+            # enforced here too rather than assumed: taking whichever row came
+            # first would silently decide whether a target is in scope.
+            raise IntigritiAlertError(
+                "duplicate rows disagree about in/out for one target")
         entry["descriptions"].add(asset["description"])
         entry["ids"].add(asset["provider_asset_id"])
         entry["rows"] += 1
         entry["skills"].add(tuple(asset["required_skills"]))
+        # The complete targeting state, not a representative row: four of the
+        # eight duplicate groups in the real corpus carry three different tiers
+        # for one target, so a single value would discard provider semantics.
         entry["tiers"].add(asset["provider_tier"])
     return subjects
 
@@ -347,7 +374,15 @@ def compute_delta(previous_scope, current_scope):
         if old["ids"] != new["ids"]:
             id_reissued += 1
         if old["status"] != new["status"]:
-            changes.append(_change(DELTA_STATUS_CHANGED, key, old, key, new))
+            both_known = all(status in KNOWN_SCOPE_STATUSES
+                             for status in (old["status"], new["status"]))
+            # Only claim a scope entry or exit when both sides mean something.
+            # Tier 4 and Tier 5 exist in the corpus (119 and 50 assets) and the
+            # provider publishes no meaning for them, so a move touching one is
+            # reported as a tier change whose consequence is unknown.
+            changes.append(_change(
+                DELTA_STATUS_CHANGED if both_known else DELTA_TIER_UNRESOLVED,
+                key, old, key, new))
         elif old["tiers"] != new["tiers"]:
             # Same in/out answer, different tier: the bounty moved, the target
             # did not leave.  Not the same fact.
@@ -399,6 +434,11 @@ def _change(delta_class, old_key, old, new_key, new):
         "new_tier": _tier(new),
         "old_status": old["status"] if old else None,
         "old_tier": _tier(old),
+        # The old type is carried as well as the old value.  Both halves of the
+        # subject can move, and reusing the new type for the departing subject
+        # collapses a type change onto a single subject that then both arrives
+        # and leaves -- which is not a thing that can happen.
+        "previous_asset_type": old_key[0] if old_key is not None else None,
         "previous_value": old_key[1] if old_key is not None else None,
         "value": key[1],
     }
@@ -435,13 +475,16 @@ def semantic_subject_id(program_key, asset_type, value):
     })
 
 
-def transition_signature(subject_id, fact_type, old_status, new_status):
+def transition_signature(subject_id, fact_type, old_state, new_state):
+    """``old_state``/``new_state`` carry in/out for status facts and the tier
+    for tier facts; ``fact_type`` keeps the two from ever colliding."""
+
     if fact_type not in FACT_TYPES:
         raise IntigritiAlertError("fact type is unsupported")
     return _digest({
         "fact_type": fact_type,
-        "new_status": new_status,
-        "old_status": old_status,
+        "new_state": new_state,
+        "old_state": old_state,
         "subject_id": subject_id,
     })
 
@@ -478,7 +521,11 @@ def plan_occurrences(delta, program_key):
         klass = change["delta_class"]
         if klass in DESCRIPTIVE_DELTAS:
             continue
-        if klass == DELTA_TIER_CHANGED:
+        if klass in (DELTA_TIER_CHANGED, DELTA_TIER_UNRESOLVED):
+            planned.append(_transition(program_key, change["asset_type"],
+                                       change["value"],
+                                       FACT_ASSET_TIER_CHANGED,
+                                       change["old_tier"], change["new_tier"]))
             continue
         if klass == DELTA_ADDED:
             planned.append(_transition(program_key, change["asset_type"],
@@ -495,7 +542,13 @@ def plan_occurrences(delta, program_key):
                                        change["old_status"],
                                        change["new_status"]))
         elif klass in (DELTA_VALUE_CHANGED, DELTA_TYPE_CHANGED):
-            planned.append(_transition(program_key, change["asset_type"],
+            # There is no stable single subject under a type or value change.
+            # The subject *is* (type, value), so moving either half means one
+            # subject left and a different one arrived -- two durable facts.
+            # The alert text may still summarise the correlated pair as
+            # "changed"; the occurrences stay honest.
+            planned.append(_transition(program_key,
+                                       change["previous_asset_type"],
                                        change["previous_value"],
                                        FACT_ASSET_REMOVED,
                                        change["old_status"], None))
@@ -628,6 +681,7 @@ def _label(delta_class):
         DELTA_REMOVED: "removed",
         DELTA_STATUS_CHANGED: "in/out changed",
         DELTA_TIER_CHANGED: "tier changed",
+        DELTA_TIER_UNRESOLVED: "tier changed (scope effect unknown)",
         DELTA_TYPE_CHANGED: "type changed",
         DELTA_VALUE_CHANGED: "value changed",
     }[delta_class]
@@ -647,6 +701,11 @@ def _line(change):
     if klass == DELTA_TIER_CHANGED:
         return (f"~ {value} [{kind}] tier {change['old_tier']} -> "
                 f"{change['new_tier']}")
+    if klass == DELTA_TIER_UNRESOLVED:
+        # Deliberately never "entered scope" or "left scope".
+        return (f"~ {value} [{kind}] tier {change['old_tier']} -> "
+                f"{change['new_tier']} — provider publishes no meaning for "
+                f"this tier, scope effect unknown")
     if klass == DELTA_TYPE_CHANGED:
         return f"~ {value} type changed -> {kind}"
     return f"~ {change['previous_value']} -> {value} [{kind}]"

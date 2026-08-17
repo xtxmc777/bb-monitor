@@ -240,6 +240,77 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual(delta["counts"].get(alert.DELTA_VALUE_CHANGED), 1)
         self.assertEqual(delta["id_reissue_suspected"], 0)
 
+    def test_a_move_into_an_uninterpretable_tier_claims_no_scope_exit(self):
+        """Tier 4 and Tier 5 are real (119 and 50 assets) and undocumented."""
+
+        for unknown in ("Tier 4", "Tier 5"):
+            before = scope([one(tier="Tier 1")])
+            after = scope([one(tier=unknown)])
+            delta = alert.compute_delta(before, after)
+            self.assertEqual(delta["counts"].get(alert.DELTA_TIER_UNRESOLVED), 1)
+            self.assertIsNone(delta["counts"].get(alert.DELTA_STATUS_CHANGED))
+            self.assertTrue(alert.is_actionable(delta))
+            planned = alert.plan_occurrences(
+                delta, alert.canonical_program_key(UUID_A))
+            self.assertEqual([t["fact_type"] for t in planned],
+                             [alert.FACT_ASSET_TIER_CHANGED])
+            for transition in planned:
+                self.assertNotEqual(transition["fact_type"],
+                                    alert.FACT_ASSET_REMOVED)
+
+    def test_a_move_out_of_an_uninterpretable_tier_claims_no_scope_entry(self):
+        before = scope([one(tier="Tier 4")])
+        after = scope([one(tier="Tier 1")])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["counts"].get(alert.DELTA_TIER_UNRESOLVED), 1)
+        self.assertIsNone(delta["counts"].get(alert.DELTA_STATUS_CHANGED))
+
+    def test_a_known_in_out_move_is_still_a_status_change(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier=api.OUT_OF_SCOPE_TIER)])
+        delta = alert.compute_delta(before, after)
+        self.assertEqual(delta["counts"].get(alert.DELTA_STATUS_CHANGED), 1)
+        self.assertIsNone(delta["counts"].get(alert.DELTA_TIER_UNRESOLVED))
+
+    def test_an_unresolved_tier_alert_never_says_entered_or_left(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier="Tier 4")])
+        text = alert.render_alert(
+            alert.compute_delta(before, after), program_name="P",
+            program_handle=None, confidentiality_level=None, presence=None)
+        lowered = text.lower()
+        self.assertIn("scope effect unknown", lowered)
+        for forbidden in ("entered scope", "left scope", "out_of_scope",
+                          "in_scope"):
+            self.assertNotIn(forbidden, lowered)
+
+    def test_duplicate_rows_disagreeing_about_in_out_fail_closed(self):
+        """The collector refuses these; this layer refuses them too."""
+
+        broken = scope([one(tier="Tier 1")])
+        twin = dict(broken["assets"][0])
+        twin["provider_asset_id"] = ASSET_B
+        twin["scope_status_provisional"] = api.SCOPE_OUT
+        broken = dict(broken, assets=broken["assets"] + [twin])
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert.compute_delta(broken, broken)
+
+    def test_duplicate_rows_with_different_tiers_keep_the_whole_set(self):
+        """Four of eight real duplicate groups carry three tiers at once."""
+
+        rows = [one(asset_id=ASSET_A, tier="Tier 1"),
+                one(asset_id=ASSET_B, tier="Tier 2"),
+                one(asset_id=ASSET_C, tier="Tier 3")]
+        many = scope(rows)
+        fewer = scope(rows[:2])
+        delta = alert.compute_delta(many, fewer)
+        # The target is still in scope through the remaining rows.
+        self.assertIsNone(delta["counts"].get(alert.DELTA_REMOVED))
+        self.assertIsNone(delta["counts"].get(alert.DELTA_STATUS_CHANGED))
+        # But the provider's tier set genuinely changed, and that is said.
+        self.assertEqual(delta["counts"].get(alert.DELTA_TIER_CHANGED), 1)
+        self.assertEqual(delta["duplicate_rows_folded"], 1)
+
     def test_an_unknown_tier_never_becomes_silently_in_scope(self):
         before = scope([one(tier="Tier 1")])
         after = scope([one(tier="Tier 9")])
@@ -441,6 +512,36 @@ class OccurrenceTests(unittest.TestCase):
         self.assertEqual(sorted(t["fact_type"] for t in planned),
                          [alert.FACT_ASSET_ADDED, alert.FACT_ASSET_REMOVED])
         self.assertEqual(len({t["semantic_subject_id"] for t in planned}), 2)
+
+    def test_a_type_change_moves_to_a_different_subject(self):
+        """The subject is (type, value): moving either half moves the subject.
+
+        Reusing the new type for the departing half collapsed both facts onto
+        one subject, which would have made a target simultaneously arrive and
+        leave.
+        """
+
+        before = scope([one(kind="Url")])
+        after = scope([one(kind="Wildcard")])
+        planned = self.plan(before, after)
+        self.assertEqual(sorted(t["fact_type"] for t in planned),
+                         [alert.FACT_ASSET_ADDED, alert.FACT_ASSET_REMOVED])
+        self.assertEqual(len({t["semantic_subject_id"] for t in planned}), 2)
+        departing = next(t for t in planned
+                         if t["fact_type"] == alert.FACT_ASSET_REMOVED)
+        arriving = next(t for t in planned
+                        if t["fact_type"] == alert.FACT_ASSET_ADDED)
+        self.assertEqual(departing["asset_type"], "Url")
+        self.assertEqual(arriving["asset_type"], "Wildcard")
+
+    def test_a_tier_change_is_durable_on_one_subject(self):
+        before = scope([one(tier="Tier 1")])
+        after = scope([one(tier="Tier 3")])
+        planned = self.plan(before, after)
+        self.assertEqual([t["fact_type"] for t in planned],
+                         [alert.FACT_ASSET_TIER_CHANGED])
+        self.assertEqual(planned[0]["old_status"], "Tier 1")
+        self.assertEqual(planned[0]["new_status"], "Tier 3")
 
     def test_a_status_change_keeps_one_subject(self):
         before = scope([one(tier="Tier 1")])
