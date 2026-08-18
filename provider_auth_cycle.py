@@ -298,6 +298,10 @@ def account_paths(shadow_root, account_alias):
         "catalog": root / "catalog.json",
         "lock": root / "cycle.lock",
         "root": root,
+        # Shadow retrieval provenance, beside the store and never inside it:
+        # widening an Observation Store receipt would make a describing
+        # artifact look like part of the observation contract.
+        "provenance": root / "retrieval-provenance",
         "rotation": root / "rotation.json",
         "store": root / "observation-store",
     }
@@ -534,7 +538,8 @@ def _outcome_counts(outcomes):
 
 
 def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
-                   toolkit_root, auth_root, fetched_at, run_id, confirm_auth):
+                   toolkit_root, auth_root, fetched_at, run_id, confirm_auth,
+                   provenance_root=None):
     """Attempt each selected program, appending one structured outcome each.
 
     `outcomes` and `progress` belong to the caller and are written as the
@@ -567,6 +572,12 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                     "slug": record["raw_slug"],
                 },
                 store_root=paths["store"],
+                # None unless the operator asked for it. Retrieval provenance
+                # writes one immutable file per source per run and this slice
+                # deliberately ships no retention, so always-on would grow
+                # without bound; the cycle stays exactly as it was until the
+                # flag is passed.
+                provenance_root=provenance_root,
                 run_id=run_id,
                 toolkit_head=_shadow.TOOLKIT_HEAD,
                 toolkit_root=toolkit_root,
@@ -630,6 +641,7 @@ def run_cycle(
     batch_size,
     toolkit_root=None,
     auth_root=None,
+    retrieval_provenance=False,
     observed_at=None,
     completed_at=None,
 ):
@@ -676,13 +688,17 @@ def run_cycle(
             auth_root=resolved_auth,
             stamp=stamp,
             completed_at=completed_at,
+            # The path exists in `paths` either way; whether it is ever handed
+            # to the collector is this one decision, made here and nowhere else.
+            provenance_root=(paths["provenance"] if retrieval_provenance
+                             else None),
         )
     finally:
         lock.__exit__()
 
 
 def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
-                stamp, completed_at=None):
+                stamp, completed_at=None, provenance_root=None):
     try:
         state = _rotation.load_private_state(paths["rotation"])
     except _rotation.RotationError:
@@ -837,6 +853,7 @@ def _run_locked(*, account_alias, paths, batch_size, toolkit_root, auth_root,
             toolkit_root=toolkit_root,
             auth_root=auth_root,
             fetched_at=stamp,
+            provenance_root=provenance_root,
             run_id=_run_id_for(stamp),
             # Confirmation asks the same deterministic candidates as the
             # preflight -- never the engagement that just failed, which is
@@ -979,6 +996,12 @@ def build_parser():
     parser.add_argument("--batch-size", required=True, type=int)
     parser.add_argument("--toolkit-root", default=None, type=Path)
     parser.add_argument("--auth-root", default=None, type=Path)
+    # Off unless the ExecStart line asks for it. This reuses the mechanism
+    # every other knob on this worker already uses -- an explicit flag the
+    # unit passes -- rather than introducing a configuration system for one
+    # shadow artifact.
+    parser.add_argument(
+        "--retrieval-provenance", action="store_true", default=False)
     parser.add_argument("--observed-at", default=None)
     return parser
 
@@ -993,6 +1016,7 @@ def main(argv=None):
             batch_size=args.batch_size,
             toolkit_root=args.toolkit_root,
             auth_root=args.auth_root,
+            retrieval_provenance=args.retrieval_provenance,
             observed_at=args.observed_at,
         )
     except CycleError as exc:

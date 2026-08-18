@@ -42,6 +42,7 @@ import tempfile
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 SHADOW_MODULE_PATH = REPOSITORY_ROOT / "provider_shadow.py"
 STORE_HELPER_PATH = REPOSITORY_ROOT / "provider_shadow_store_observation.py"
+PROVENANCE_MODULE_PATH = REPOSITORY_ROOT / "provider_auth_retrieval_provenance.py"
 
 NORMALIZER_RELATIVE = Path("program-intelligence/bin/bb-provider-normalize-auth-scope")
 
@@ -75,8 +76,29 @@ MAX_CHANGELOG_LIST_BYTES = 2 * 1024 * 1024
 MAX_NORMALIZER_STDOUT_BYTES = 32 * 1024 * 1024
 MAX_NORMALIZER_STDERR_BYTES = 64 * 1024
 MAX_HELPER_STDOUT_BYTES = 64 * 1024
+# curl's transfer report, not the response.  Three bytes, as it has always
+# been: when nobody asked for retrieval provenance the monitored fetch must be
+# the monitored fetch, down to the bound its output is measured against.
 MAX_CURL_STDOUT_BYTES = 32
 MAX_CURL_STDERR_BYTES = 64 * 1024
+
+# The larger bound belongs to the larger report, and only to it.  The effective
+# URL alone is longer than 32 bytes, so asking the extra questions requires
+# raising the bound -- but raising it for every fetch would mean the default
+# path stopped being the baseline path, which is the whole point of the
+# provenance gate being off by default.
+MAX_CURL_PROVENANCE_STDOUT_BYTES = 8 * 1024
+
+CURL_WRITE_OUT_BASELINE = "%{http_code}"
+
+# One line per field, fixed order, newline-separated.  A header value cannot
+# contain a bare newline -- CRLF is what ends a header -- so the framing cannot
+# be forged from the response side, and a report that does not parse is treated
+# as no report rather than as a wrong one.
+CURL_WRITE_OUT_PROVENANCE = (
+    "%{http_code}\\n%{content_type}\\n%{num_redirects}\\n%{url_effective}\\n"
+)
+CURL_WRITE_OUT_FIELDS = 4
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_PROFILE_BYTES = 4 * 1024 * 1024
 MAX_WATCH_ENTRIES = 64
@@ -93,6 +115,25 @@ STATUS_OBSERVED = "OBSERVED"
 STATUS_SOURCE_FAILED = "SOURCE_FAILED"
 
 RECEIPT_NONE = "NONE"
+
+# Bounded local telemetry for the shadow artifact. It is a separate axis from
+# `status` on purpose: provenance is additive, so it must be able to fail
+# loudly here without any of its values being reachable from the reason code
+# that decides whether an observation happened.
+PROVENANCE_NOT_REQUESTED = "NOT_REQUESTED"
+PROVENANCE_WRITTEN = "WRITTEN"
+# A retried run re-deriving byte-identical evidence. Success, and nothing on
+# disk moved.
+PROVENANCE_IDEMPOTENT = "IDEMPOTENT"
+# Evidence disagreeing with itself at one key. Reported on its own value
+# rather than folded into FAILED, because a disk error and a contradiction
+# need different responses from whoever reads this.
+PROVENANCE_COLLISION = "COLLISION"
+PROVENANCE_FAILED = "FAILED"
+PROVENANCE_STATES = frozenset(
+    {PROVENANCE_NOT_REQUESTED, PROVENANCE_WRITTEN, PROVENANCE_IDEMPOTENT,
+     PROVENANCE_COLLISION, PROVENANCE_FAILED}
+)
 ACCEPTED_STATE_UNCHANGED = "UNCHANGED"
 ACCEPTED_STATE_NOT_EVALUATED = "NOT_EVALUATED_BY_COLLECTOR"
 
@@ -250,6 +291,9 @@ def _load_repository_module(path, private_name):
 
 _shadow = _load_repository_module(
     SHADOW_MODULE_PATH, "provider_shadow_auth_collect_private"
+)
+_provenance = _load_repository_module(
+    PROVENANCE_MODULE_PATH, "provider_auth_retrieval_provenance_private"
 )
 
 
@@ -544,7 +588,39 @@ def _run(argv, *, stdout_path, stderr_path, timeout, stdout_limit, environment, 
     )
 
 
-def _fetch_bounded(url, *, jar_path, body_path, spool, max_bytes, label):
+def _parse_transport_report(text, *, requested_url):
+    """curl's own report of the request it just made, or None.
+
+    Strict on purpose.  Every field here exists to answer "what did the
+    transport actually do", so a report that does not parse exactly must
+    become *no* metadata rather than a plausible guess -- and in particular
+    the content type is never filled in from the URL suffix, from the
+    ``Accept`` header we sent, or from the body having parsed as JSON.
+    """
+
+    lines = text.split("\n")
+    if len(lines) < CURL_WRITE_OUT_FIELDS:
+        return None
+    status, content_type, redirects, final_url = lines[:CURL_WRITE_OUT_FIELDS]
+
+    if not re.fullmatch(r"[0-9]{3}", status.strip()):
+        return None
+    if not re.fullmatch(r"[0-9]{1,3}", redirects.strip()):
+        return None
+    # curl reports an empty string when the response carried no Content-Type.
+    # That absence is itself the observation and is recorded as such.
+    observed_type = content_type.strip() or None
+
+    return {
+        "content_type": observed_type,
+        "final_url": final_url.strip() or requested_url,
+        "http_status": int(status.strip()),
+        "redirect_count": int(redirects.strip()),
+    }
+
+
+def _fetch_bounded(url, *, jar_path, body_path, spool, max_bytes, label,
+                   transport=None):
     """One bounded GET. Returns (reason_code_or_None, http_code, byte_count).
 
     Both authenticated requests a program needs — the changelog list and the
@@ -587,7 +663,12 @@ def _fetch_bounded(url, *, jar_path, body_path, spool, max_bytes, label):
         "--output",
         str(body_path),
         "--write-out",
-        "%{http_code}",
+        # The only thing the gate changes about this request. Everything above
+        # -- URL, method, headers, jar, redirect policy, timeouts, size bound,
+        # body destination -- is identical in both modes, and a test pins that
+        # the two argv lists differ at exactly this one position.
+        (CURL_WRITE_OUT_PROVENANCE if transport is not None
+         else CURL_WRITE_OUT_BASELINE),
         url,
     ]
     outcome = _shadow.run_bounded_process(
@@ -595,7 +676,8 @@ def _fetch_bounded(url, *, jar_path, body_path, spool, max_bytes, label):
         stdout_path=metadata_path,
         stderr_path=stderr_path,
         timeout_seconds=TOTAL_TIMEOUT_SECONDS + 1,
-        stdout_limit=MAX_CURL_STDOUT_BYTES,
+        stdout_limit=(MAX_CURL_PROVENANCE_STDOUT_BYTES if transport is not None
+                      else MAX_CURL_STDOUT_BYTES),
         stderr_limit=MAX_CURL_STDERR_BYTES,
         environment=_minimal_environment(),
         cwd=spool,
@@ -605,11 +687,27 @@ def _fetch_bounded(url, *, jar_path, body_path, spool, max_bytes, label):
 
     http_code = None
     try:
-        metadata = metadata_path.read_text(encoding="ascii")
-        if re.fullmatch(r"[0-9]{3}", metadata.strip()):
-            http_code = int(metadata.strip())
-    except (OSError, UnicodeError, ValueError):
-        http_code = None
+        report = metadata_path.read_bytes()
+    except OSError:
+        report = b""
+
+    # The status is read from the first line on its own, byte-for-byte as it
+    # was before this report grew: a Content-Type that is not ASCII must not be
+    # able to turn a readable status into `transport_error`.
+    first_line = report.split(b"\n", 1)[0]
+    try:
+        candidate = first_line.decode("ascii").strip()
+    except UnicodeError:
+        candidate = ""
+    if re.fullmatch(r"[0-9]{3}", candidate):
+        http_code = int(candidate)
+
+    if transport is not None:
+        observed = _parse_transport_report(
+            report.decode("utf-8", "replace"), requested_url=url
+        )
+        if observed is not None:
+            transport.update(observed)
 
     if byte_count > max_bytes or outcome.returncode == 63:
         return "body_too_large", http_code, byte_count
@@ -647,11 +745,17 @@ def fetch_changelog_list(entry, *, jar_path, body_path, spool):
     )
 
 
-def fetch_brief(entry, *, record_id, jar_path, body_path, spool):
+def fetch_brief(entry, *, record_id, jar_path, body_path, spool, transport=None):
     """Fetch the one brief document the changelog list selected.
 
     The record id is the discovered one, never the configured one: a watch
     entry's `uuid` is deprecated and is not consulted here.
+
+    `transport` is an optional dictionary that receives what curl reported
+    about *this* request.  It is an out-parameter rather than a fourth return
+    value so the reason-code contract every caller unpacks stays exactly three
+    elements wide: retrieval provenance is additive, and additive has to mean
+    callers that do not ask for it are not touched.
     """
 
     return _fetch_bounded(
@@ -661,6 +765,7 @@ def fetch_brief(entry, *, record_id, jar_path, body_path, spool):
         spool=spool,
         max_bytes=MAX_BODY_BYTES,
         label="brief",
+        transport=transport,
     )
 
 
@@ -1125,7 +1230,8 @@ def prepare_store(store_root, *, spool, toolkit_root):
 
 
 def _failed(entry, *, reason_code, http_code=None, byte_count=0, raw_sha256=None,
-            normalizer_reason=None, normalizer_subreason=None):
+            normalizer_reason=None, normalizer_subreason=None,
+            provenance=PROVENANCE_NOT_REQUESTED):
     if reason_code not in REASON_CODES:
         raise CollectError("collector produced an unreviewed reason code")
     return {
@@ -1139,6 +1245,8 @@ def _failed(entry, *, reason_code, http_code=None, byte_count=0, raw_sha256=None
         # was readable. Both are codes from the table above, never text.
         "normalizer_reason_code": normalizer_reason,
         "normalizer_subreason_code": normalizer_subreason,
+        # Bounded local telemetry for the shadow artifact, on its own axis.
+        "provenance": provenance,
         "raw_sha256": raw_sha256,
         "reason_code": reason_code,
         "receipt": RECEIPT_NONE,
@@ -1147,6 +1255,52 @@ def _failed(entry, *, reason_code, http_code=None, byte_count=0, raw_sha256=None
         "source_id": source_id_for(entry),
         "status": STATUS_SOURCE_FAILED,
     }
+
+
+def write_retrieval_provenance(
+    entry, *, provenance_root, body_path, raw_sha256, transport, record_id,
+    run_id, fetched_at,
+):
+    """Write the shadow provenance artifact. Returns a bounded state string.
+
+    Every failure mode ends at this function. The collector's observation
+    path has already succeeded by the time this runs, and nothing it does may
+    reach back into that result -- so `Exception` is caught deliberately and
+    widely, and what escapes is one of three fixed strings.
+    """
+
+    if provenance_root is None:
+        return PROVENANCE_NOT_REQUESTED
+    try:
+        document = _provenance.build(
+            account_alias=entry["account_alias"],
+            body_bytes=body_path.read_bytes(),
+            current_record_id=record_id,
+            fetched_at=fetched_at,
+            raw_response_sha256=raw_sha256,
+            run_id=run_id,
+            slug=entry["slug"],
+            source_key=source_id_for(entry),
+            source_url=brief_url_for(entry, record_id),
+            transport=transport,
+        )
+        outcome, _path = _provenance.write(
+            provenance_root, document,
+            source_key=source_id_for(entry), run_id=run_id,
+        )
+    except _provenance.ProvenanceCollision:
+        # An artifact for this source and run already exists and says something
+        # else. The existing one is left exactly as it is: it was written when
+        # the evidence was first observed, and a later disagreement is a reason
+        # to look, never a reason to overwrite.
+        return PROVENANCE_COLLISION
+    except Exception:
+        # Nothing about the failure -- message, type, or any provider value it
+        # may carry -- reaches the report. The fixed state is the whole story.
+        return PROVENANCE_FAILED
+    if outcome == _provenance.WRITE_IDEMPOTENT:
+        return PROVENANCE_IDEMPOTENT
+    return PROVENANCE_WRITTEN
 
 
 def collect_entry(
@@ -1159,8 +1313,16 @@ def collect_entry(
     auth_root,
     fetched_at,
     spool_root,
+    provenance_root=None,
 ):
-    """Collect exactly one watched program. Never raises for its failures."""
+    """Collect exactly one watched program. Never raises for its failures.
+
+    `provenance_root` is optional and additive. When it is None this function
+    behaves exactly as it did before retrieval provenance existed; when it is
+    set, a shadow artifact describing the transport and the document's shape
+    is written beside the observation, and a failure to write it is reported
+    locally and changes nothing else.
+    """
 
     with tempfile.TemporaryDirectory(dir=spool_root) as raw_spool:
         spool = Path(raw_spool)
@@ -1169,6 +1331,14 @@ def collect_entry(
         list_path = spool / "changelog-list.json"
         body_path = spool / "brief.json"
         observation_path = spool / "observation.json"
+        # None unless provenance was asked for. This is what keeps the default
+        # fetch the baseline fetch: `_fetch_bounded` decides both the
+        # `--write-out` format and the stdout bound from whether anyone wants
+        # a transport report, so a dictionary created unconditionally here
+        # would silently instrument every monitored request.
+        transport = {} if provenance_root is not None else None
+        provenance_state = PROVENANCE_NOT_REQUESTED
+        record_id = None
 
         try:
             cookie_jar_from_profile(
@@ -1211,6 +1381,7 @@ def collect_entry(
                 jar_path=jar_path,
                 body_path=body_path,
                 spool=spool,
+                transport=transport,
             )
         finally:
             # The jar exists for exactly the requests above.
@@ -1234,6 +1405,21 @@ def collect_entry(
                 raw_sha256=raw_sha256,
             )
 
+        # Provenance describes retrieval, so it is written once the brief has
+        # been fetched and locally validated -- before normalization, and
+        # independent of whether the store later accepts anything. The
+        # artifact says so itself; see `acceptance_claim`.
+        provenance_state = write_retrieval_provenance(
+            entry,
+            provenance_root=provenance_root,
+            body_path=body_path,
+            raw_sha256=raw_sha256,
+            transport=transport,
+            record_id=record_id,
+            run_id=run_id,
+            fetched_at=fetched_at,
+        )
+
         reason, normalizer_reason, normalizer_subreason = normalize_brief(
             entry,
             body_path=body_path,
@@ -1251,6 +1437,7 @@ def collect_entry(
                 raw_sha256=raw_sha256,
                 normalizer_reason=normalizer_reason,
                 normalizer_subreason=normalizer_subreason,
+                provenance=provenance_state,
             )
 
         reason, receipt_id = persist_observation(
@@ -1270,6 +1457,7 @@ def collect_entry(
                 http_code=http_code,
                 byte_count=byte_count,
                 raw_sha256=raw_sha256,
+                provenance=provenance_state,
             )
 
     return {
@@ -1280,6 +1468,7 @@ def collect_entry(
         "http_code": http_code,
         "normalizer_reason_code": None,
         "normalizer_subreason_code": None,
+        "provenance": provenance_state,
         "raw_sha256": raw_sha256,
         "reason_code": None,
         "receipt": "WRITTEN",
@@ -1300,6 +1489,7 @@ def collect(
     auth_root=None,
     fetched_at=None,
     clock=None,
+    provenance_root=None,
 ):
     """Collect every enabled watched program and report each one exactly."""
 
@@ -1346,6 +1536,7 @@ def collect(
                         auth_root=resolved_auth,
                         fetched_at=stamp,
                         spool_root=spool_root,
+                        provenance_root=provenance_root,
                     )
                 )
             except CollectError:
@@ -1386,6 +1577,7 @@ def build_parser():
     parser.add_argument("--toolkit-head", required=True)
     parser.add_argument("--toolkit-root", default=None, type=Path)
     parser.add_argument("--auth-root", default=None, type=Path)
+    parser.add_argument("--provenance-root", default=None, type=Path)
     parser.add_argument("--fetched-at", default=None)
     return parser
 
@@ -1400,6 +1592,7 @@ def main(argv=None):
             toolkit_head=args.toolkit_head,
             toolkit_root=args.toolkit_root,
             auth_root=args.auth_root,
+            provenance_root=args.provenance_root,
             fetched_at=args.fetched_at,
         )
     except CollectError as exc:

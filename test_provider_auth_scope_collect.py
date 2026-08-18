@@ -132,6 +132,11 @@ def main():
     with (HERE / 'requests.log').open('a') as log:
         log.write(url + chr(10))
 
+    # The complete argv, so a test can compare the request curl was actually
+    # given -- not just which URL it was pointed at.
+    with (HERE / 'argv.log').open('a') as log:
+        log.write(chr(9).join(argv) + chr(10))
+
     listed = LIST_RE.search(url)
     brief = BRIEF_RE.search(url)
 
@@ -148,6 +153,22 @@ def main():
     status = spec.get('status', 200)
     encoded = body_for(spec).encode('utf-8')
 
+    def report():
+        # Expand the format curl was actually given, so the collector can only
+        # learn these values from this request. A scenario that says nothing
+        # gets curl's own behaviour: an empty content type is what curl emits
+        # when the response carried no Content-Type header.
+        fmt = argv[argv.index('--write-out') + 1]
+        values = {
+            'http_code': '%03d' % status,
+            'content_type': spec.get('content_type', ''),
+            'num_redirects': str(spec.get('num_redirects', 0)),
+            'url_effective': spec.get('url_effective', url),
+        }
+        for name, value in values.items():
+            fmt = fmt.replace('%{' + name + '}', value)
+        sys.stdout.write(fmt.replace(chr(92) + 'n', chr(10)))
+
     if '--max-filesize' in argv:
         limit = int(argv[argv.index('--max-filesize') + 1])
 
@@ -156,14 +177,14 @@ def main():
             with open(output, 'wb'):
                 pass
 
-            sys.stdout.write('%03d' % status)
+            report()
 
             return 63
 
     with open(output, 'wb') as handle:
         handle.write(encoded)
 
-    sys.stdout.write('%03d' % status)
+    report()
 
     return 0
 
@@ -242,6 +263,15 @@ def requested_urls(directory):
     if not log.is_file():
         return []
     return [line for line in log.read_text().splitlines() if line]
+
+
+def requested_argvs(directory):
+    """Every curl invocation, as the complete argument list it was given."""
+
+    log = Path(directory) / "argv.log"
+    if not log.is_file():
+        return []
+    return [line.split("\t") for line in log.read_text().splitlines() if line]
 
 
 def watch_entry(slug, uuid=STALE_CONFIG_UUID, *, alias="pilot", enabled=True):
@@ -920,7 +950,8 @@ class EntryAuthOracleTests(CollectorTestCase):
     def test_the_oracle_writes_no_store_and_leaves_no_spool(self):
         # The stub and its scenario file belong to this harness, not to the
         # probe; the request log is written by the stub itself.
-        harness = {"curl-stub.py", "scenarios.json", "requests.log", ".auth"}
+        harness = {"curl-stub.py", "scenarios.json", "requests.log",
+                   "argv.log", ".auth"}
 
         self.assertEqual(self.probe(self.brief_with(True)), collector.AUTH_OK)
 
