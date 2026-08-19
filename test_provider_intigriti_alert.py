@@ -780,6 +780,231 @@ class AlertContentTests(unittest.TestCase):
         self.assertIn(api.SCOPE_OUT, text)
 
 
+class OccurrenceRenderingTests(unittest.TestCase):
+    """One occurrence, one message, and only the claims the evidence carries.
+
+    The transitions here are produced by ``plan_occurrences`` from real deltas
+    rather than hand-written, so what is rendered is what the dry-run consumer
+    actually receives.
+    """
+
+    OPTIONS = {
+        "program_name": "Acme Programme",
+        "program_handle": "acme",
+        "confidentiality_level": "Registered",
+    }
+
+    def transitions(self, before, after):
+        key = alert.canonical_program_key(UUID_A)
+        return alert.plan_occurrences(alert.compute_delta(before, after), key)
+
+    def only(self, before, after):
+        planned = self.transitions(before, after)
+        self.assertEqual(len(planned), 1)
+        return planned[0]
+
+    def render(self, transition, **kwargs):
+        options = dict(self.OPTIONS)
+        options.update(kwargs)
+        return alert.render_occurrence(transition, **options)
+
+    def assert_absent(self, text, forbidden):
+        lowered = text.lower()
+        for phrase in forbidden:
+            self.assertNotIn(phrase, lowered)
+
+    # ----------------------------------------------------------------- shape
+
+    def test_the_message_names_the_platform_the_programme_and_one_target(self):
+        transition = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))
+        text = self.render(transition)
+        self.assertIn("Intigriti", text)
+        self.assertIn("Acme Programme", text)
+        self.assertIn("acme", text)
+        self.assertIn("https://b.example", text)
+        self.assertNotIn("https://a.example", text)
+
+    def test_the_message_leaks_no_internals(self):
+        transition = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))
+        text = self.render(transition)
+        for forbidden in (UUID_A, VERSION_A, ASSET_B, "semantic_sha256",
+                          "/var/lib", "cursor", "occurrence_seq", "subject"):
+            self.assertNotIn(forbidden, text)
+
+    def test_every_label_is_reviewed_vocabulary(self):
+        cases = (
+            (scope([one()]), scope([one(), one(value="https://b.example",
+                                               asset_id=ASSET_B)])),
+            (scope([one(), one(value="https://b.example", asset_id=ASSET_B)]),
+             scope([one()])),
+            (scope([one(tier=api.OUT_OF_SCOPE_TIER)]), scope([one(tier="Tier 1")])),
+            (scope([one(tier="Tier 1")]), scope([one(tier=api.OUT_OF_SCOPE_TIER)])),
+            (scope([one(tier="Tier 4")]), scope([one(tier="Tier 5")])),
+        )
+        for before, after in cases:
+            for transition in self.transitions(before, after):
+                self.assertIn(alert.occurrence_label(transition),
+                              alert.OCCURRENCE_LABELS)
+
+    # ------------------------------------------- B: None -> out_of_scope
+
+    def test_an_out_of_scope_addition_claims_no_new_testable_surface(self):
+        transition = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B,
+                              tier=api.OUT_OF_SCOPE_TIER)]))
+        self.assertEqual(transition["fact_type"], alert.FACT_ASSET_ADDED)
+        self.assertIsNone(transition["old_status"])
+        self.assertEqual(transition["new_status"], api.SCOPE_OUT)
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_ADDED_OUT_OF_SCOPE)
+        text = self.render(transition)
+        self.assertIn(alert.OCC_ADDED_OUT_OF_SCOPE, text)
+        self.assert_absent(text, (
+            "new target", "new attack surface", "attack surface",
+            "added to scope", "program expanded", "programme expanded",
+            "in scope", "in-scope", "entered scope", "now testable",
+        ))
+
+    # ------------------------------------------- C: in_scope -> None
+
+    def test_an_absent_in_scope_record_stays_a_document_level_claim(self):
+        transition = self.only(
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]),
+            scope([one()]))
+        self.assertEqual(transition["fact_type"], alert.FACT_ASSET_REMOVED)
+        self.assertEqual(transition["old_status"], api.SCOPE_IN)
+        self.assertIsNone(transition["new_status"])
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_ABSENT_WAS_IN_SCOPE)
+        text = self.render(transition)
+        self.assertIn("not present in the current readable scope document",
+                      text)
+        self.assert_absent(text, (
+            "left scope", "descoped", "removed from the program",
+            "removed from the programme", "removed from scope",
+            "no longer allowed", "no longer in scope", "out of the program",
+        ))
+
+    # ------------------------------------------- D: out_of_scope -> in_scope
+
+    def test_an_out_to_in_move_is_named_as_entry_into_scope(self):
+        transition = self.only(scope([one(tier=api.OUT_OF_SCOPE_TIER)]),
+                               scope([one(tier="Tier 1")]))
+        self.assertEqual(transition["fact_type"],
+                         alert.FACT_ASSET_STATUS_CHANGED)
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_ENTERED_SCOPE)
+        text = self.render(transition)
+        self.assertIn(alert.OCC_ENTERED_SCOPE, text)
+        self.assertIn("entry into scope", text)
+        self.assert_absent(text, ("scope effect unknown", "unresolved"))
+
+    # ------------------------------------------- E: in_scope -> out_of_scope
+
+    def test_an_in_to_out_move_is_named_as_movement_out_of_scope(self):
+        transition = self.only(scope([one(tier="Tier 1")]),
+                               scope([one(tier=api.OUT_OF_SCOPE_TIER)]))
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_LEFT_SCOPE)
+        text = self.render(transition)
+        self.assertIn(alert.OCC_LEFT_SCOPE, text)
+        self.assertIn("movement out of scope", text)
+        self.assert_absent(text, ("scope effect unknown", "unresolved"))
+
+    def test_entry_and_exit_are_not_confusable_with_one_another(self):
+        entering = self.render(self.only(
+            scope([one(tier=api.OUT_OF_SCOPE_TIER)]), scope([one(tier="Tier 1")])))
+        leaving = self.render(self.only(
+            scope([one(tier="Tier 1")]), scope([one(tier=api.OUT_OF_SCOPE_TIER)])))
+        self.assertNotEqual(entering, leaving)
+        self.assertNotIn(alert.OCC_LEFT_SCOPE, entering)
+        self.assertNotIn(alert.OCC_ENTERED_SCOPE, leaving)
+
+    # ------------------------------------------- F: unresolved tiers
+
+    def test_an_uninterpretable_tier_move_stays_unresolved(self):
+        transition = self.only(scope([one(tier="Tier 4")]),
+                               scope([one(tier="Tier 5")]))
+        self.assertEqual(transition["fact_type"], alert.FACT_ASSET_TIER_CHANGED)
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_TIER_UNRESOLVED)
+        text = self.render(transition)
+        self.assertIn("scope effect unknown", text)
+        self.assert_absent(text, ("entered scope", "left scope", "now in scope",
+                                  "now out of scope", "entry into scope",
+                                  "movement out of scope"))
+
+    def test_an_interpretable_tier_move_also_asserts_no_in_out_answer(self):
+        """Tier 1 -> Tier 3 keeps its in/out answer, and the occurrence does
+        not carry it: ``plan_occurrences`` passes tier strings and nothing
+        else, so claiming one here would be inference, not evidence."""
+
+        transition = self.only(scope([one(tier="Tier 1")]),
+                               scope([one(tier="Tier 3")]))
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_TIER_UNRESOLVED)
+        text = self.render(transition)
+        self.assertIn("scope effect unknown", text)
+        self.assert_absent(text, ("entered scope", "left scope"))
+
+    def test_an_addition_on_an_uninterpretable_tier_is_unresolved(self):
+        transition = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B,
+                              tier="Tier 4")]))
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_ADDED_UNRESOLVED)
+        text = self.render(transition)
+        self.assertIn("scope effect unknown", text)
+        self.assert_absent(text, ("in scope", "in-scope", "out of scope"))
+
+    # --------------------------------------------------- in-scope addition
+
+    def test_an_in_scope_addition_may_be_called_a_new_in_scope_record(self):
+        transition = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_ADDED_IN_SCOPE)
+        text = self.render(transition)
+        self.assertIn(alert.OCC_ADDED_IN_SCOPE, text)
+        self.assertIn("in-scope tier", text)
+
+    # --------------------------------------------------------- rejections
+
+    def test_an_unsupported_fact_type_is_refused_rather_than_guessed(self):
+        transition = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))
+        broken = dict(transition, fact_type="ASSET_TELEPORTED")
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert.occurrence_label(broken)
+
+    def test_a_status_change_that_is_not_a_scope_move_is_refused(self):
+        transition = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))
+        broken = dict(transition,
+                      fact_type=alert.FACT_ASSET_STATUS_CHANGED,
+                      old_status="undetermined", new_status=api.SCOPE_IN)
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert.occurrence_label(broken)
+
+    def test_the_renderer_takes_no_delta_and_cannot_see_sibling_facts(self):
+        """Structural, not textual: the signature has no way in for a delta."""
+
+        import inspect
+        parameters = inspect.signature(alert.render_occurrence).parameters
+        self.assertEqual(list(parameters)[0], "transition")
+        for forbidden in ("delta", "record", "changes", "counts"):
+            self.assertNotIn(forbidden, parameters)
+
+
 class ContractTests(unittest.TestCase):
     def test_the_module_sends_nothing_and_stores_nothing(self):
         text = Path(alert.__file__).read_text(encoding="utf-8")

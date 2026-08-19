@@ -260,22 +260,6 @@ def _correlation_rows(measurement_root):
     return rows
 
 
-def _delta_from(record):
-    """The delta shape the renderer and occurrence planner expect.
-
-    Rebuilt from the handoff rather than from the scope files, which is the
-    point: by the time this runs, neither file is guaranteed to still describe
-    the comparison that produced this record.
-    """
-
-    return {
-        "changes": record["changes"],
-        "counts": record["counts"],
-        "descriptive_change_count": record["descriptive_change_count"],
-        "targeting_change_count": record["targeting_change_count"],
-    }
-
-
 def run_cycle(*, measurement_root, dry_run_root, now=None):
     """One dry-run pass over durable handoff records.  No network, no delivery."""
 
@@ -317,15 +301,6 @@ def run_cycle(*, measurement_root, dry_run_root, now=None):
             counters["handoff_already_acknowledged"] += 1
             continue
 
-        delta = _delta_from(record)
-        rendered = alert.render_alert(
-            delta,
-            program_name=record["program"].get("name") or "(unnamed programme)",
-            program_handle=record["program"].get("handle"),
-            confidentiality_level=record["program"].get("confidentiality_level"),
-            presence=None,
-        )[:MAX_RENDER_CHARS]
-
         for transition in record["transitions"]:
             subject_id = transition["semantic_subject_id"]
             subject_path = subjects_dir / f"{subject_id}.json"
@@ -334,6 +309,21 @@ def run_cycle(*, measurement_root, dry_run_root, now=None):
             counters[decision] += 1
             if decision != DECISION_WOULD_SUBMIT:
                 continue
+            # Rendered here, from this transition alone.  A record-wide render
+            # hoisted above this loop was the defect: two removals in one
+            # handoff opened two occurrences and handed both the same text
+            # naming both targets, so the preview described a unit the delivery
+            # layer does not have.  The transition is also the only input a
+            # message about one occurrence is entitled to.
+            rendered = alert.render_occurrence(
+                transition,
+                program_name=record["program"].get("name")
+                or "(unnamed programme)",
+                program_handle=record["program"].get("handle"),
+                confidentiality_level=record["program"].get(
+                    "confidentiality_level"),
+                presence=None,
+            )[:MAX_RENDER_CHARS]
             occurrence = occurrence_record(
                 transition, occurrence_seq=moved["occurrence_seq"],
                 program=record["program"], provenance=record["provenance"],

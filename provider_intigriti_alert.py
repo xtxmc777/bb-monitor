@@ -100,7 +100,9 @@ DELTA_TIER_CHANGED = "ASSET_TIER_CHANGED"
 DELTA_TIER_UNRESOLVED = "ASSET_TIER_CHANGED_SEMANTICS_UNRESOLVED"
 
 # Statuses we can reason about.  Anything else is a tier we cannot interpret.
-KNOWN_SCOPE_STATUSES = ("in_scope", "out_of_scope")
+SCOPE_IN = "in_scope"
+SCOPE_OUT = "out_of_scope"
+KNOWN_SCOPE_STATUSES = (SCOPE_IN, SCOPE_OUT)
 
 TARGETING_DELTAS = (
     DELTA_ADDED,
@@ -830,3 +832,139 @@ def _line(change):
     if klass == DELTA_TYPE_CHANGED:
         return f"~ {value} type changed -> {kind}"
     return f"~ {change['previous_value']} -> {value} [{kind}]"
+
+
+# ------------------------------------------------------- occurrence rendering
+
+# One occurrence is one durable fact about one target, and every layer that
+# persists or delivers has always keyed on exactly that: the subject file, the
+# occurrence id, the delivery record.  Rendering the whole handoff instead was
+# a category error with a visible symptom in the real corpus -- a record
+# carrying two removals produced two occurrences wearing one identical message
+# that named both targets, so a reader could not tell which fact they were
+# being told about.
+#
+# The labels below are the entire vocabulary this layer may use, and they are
+# deliberately asymmetric.  An explicit tier move is the provider saying a
+# target entered or left scope, and may be reported as such.  A record simply
+# vanishing from the document is only a fact about the document: the provider's
+# own vocabulary contains an explicit out-of-scope tier, so deleting a row is a
+# *different* action whose meaning has never been established here.  Collapsing
+# the two would be inventing provider policy.
+OCC_ADDED_IN_SCOPE = "TARGET_RECORD_ADDED_IN_SCOPE"
+OCC_ADDED_OUT_OF_SCOPE = "TARGET_RECORD_ADDED_OUT_OF_SCOPE"
+OCC_ADDED_UNRESOLVED = "TARGET_RECORD_ADDED_SCOPE_UNRESOLVED"
+OCC_ABSENT_WAS_IN_SCOPE = "IN_SCOPE_TARGET_RECORD_ABSENT_FROM_DOCUMENT"
+OCC_ABSENT_WAS_OUT_OF_SCOPE = "OUT_OF_SCOPE_TARGET_RECORD_ABSENT_FROM_DOCUMENT"
+OCC_ABSENT_UNRESOLVED = "TARGET_RECORD_ABSENT_FROM_DOCUMENT_SCOPE_UNRESOLVED"
+OCC_ENTERED_SCOPE = "TARGET_ENTERED_SCOPE"
+OCC_LEFT_SCOPE = "TARGET_LEFT_SCOPE"
+OCC_TIER_UNRESOLVED = "TARGET_TIER_CHANGED_SCOPE_EFFECT_UNRESOLVED"
+
+OCCURRENCE_LABELS = (
+    OCC_ABSENT_UNRESOLVED,
+    OCC_ABSENT_WAS_IN_SCOPE,
+    OCC_ABSENT_WAS_OUT_OF_SCOPE,
+    OCC_ADDED_IN_SCOPE,
+    OCC_ADDED_OUT_OF_SCOPE,
+    OCC_ADDED_UNRESOLVED,
+    OCC_ENTERED_SCOPE,
+    OCC_LEFT_SCOPE,
+    OCC_TIER_UNRESOLVED,
+)
+
+
+def occurrence_label(transition):
+    """Which of the reviewed meanings this one occurrence carries.
+
+    Separate from the text so a test, a reviewer and a future delivery layer
+    can agree on the meaning without parsing prose.
+    """
+
+    fact = transition["fact_type"]
+    if fact not in FACT_TYPES:
+        raise IntigritiAlertError("fact type is unsupported")
+    old, new = transition["old_status"], transition["new_status"]
+    if fact == FACT_ASSET_TIER_CHANGED:
+        # ``plan_occurrences`` carries tier strings here and no in/out answer,
+        # so this layer has none to give.  Both the interpretable tier move and
+        # the uninterpretable one arrive identically, and guessing which is
+        # which from the strings would be exactly the inference this whole
+        # module refuses to make.
+        return OCC_TIER_UNRESOLVED
+    if fact == FACT_ASSET_ADDED:
+        return {SCOPE_IN: OCC_ADDED_IN_SCOPE,
+                SCOPE_OUT: OCC_ADDED_OUT_OF_SCOPE}.get(new, OCC_ADDED_UNRESOLVED)
+    if fact == FACT_ASSET_REMOVED:
+        return {SCOPE_IN: OCC_ABSENT_WAS_IN_SCOPE,
+                SCOPE_OUT: OCC_ABSENT_WAS_OUT_OF_SCOPE}.get(
+                    old, OCC_ABSENT_UNRESOLVED)
+    # A status change reaches here only when both sides were interpretable --
+    # ``compute_delta`` sends anything else down the tier path -- so this is the
+    # one place entry and exit may be named.
+    if old == SCOPE_OUT and new == SCOPE_IN:
+        return OCC_ENTERED_SCOPE
+    if old == SCOPE_IN and new == SCOPE_OUT:
+        return OCC_LEFT_SCOPE
+    raise IntigritiAlertError("status change is not an interpretable scope move")
+
+
+def _occurrence_meaning(label, transition):
+    """What the reader is allowed to conclude, in one sentence."""
+
+    if label == OCC_ADDED_IN_SCOPE:
+        return "Newly observed target record, listed with an in-scope tier."
+    if label == OCC_ADDED_OUT_OF_SCOPE:
+        return ("The provider lists this record with its out-of-scope tier. "
+                "It is not testable surface.")
+    if label == OCC_ADDED_UNRESOLVED:
+        return ("Target record appeared carrying a provider tier with no "
+                "published meaning — scope effect unknown.")
+    if label == OCC_ABSENT_WAS_IN_SCOPE:
+        return ("A target record we tracked with an in-scope tier is not "
+                "present in the current readable scope document. This is a "
+                "fact about the document: the provider's own vocabulary has an "
+                "explicit out-of-scope tier, which this record did not "
+                "receive, so the reason for its absence is not established.")
+    if label == OCC_ABSENT_WAS_OUT_OF_SCOPE:
+        return ("A target record we tracked with an out-of-scope tier is not "
+                "present in the current readable scope document. This is a "
+                "fact about the document; the reason is not established.")
+    if label == OCC_ABSENT_UNRESOLVED:
+        return ("A target record we tracked is not present in the current "
+                "readable scope document, and its previous tier had no "
+                "published meaning — scope effect unknown.")
+    if label == OCC_ENTERED_SCOPE:
+        return ("The provider moved this target from an out-of-scope tier to "
+                "an in-scope tier: this is entry into scope.")
+    if label == OCC_LEFT_SCOPE:
+        return ("The provider moved this target from an in-scope tier to an "
+                "out-of-scope tier: this is movement out of scope.")
+    old = transition["old_status"] or "(no tier)"
+    new = transition["new_status"] or "(no tier)"
+    return (f"Provider tier changed from {old} to {new}. This occurrence "
+            f"carries no in/out answer — scope effect unknown.")
+
+
+def render_occurrence(transition, *, program_name, program_handle,
+                      confidentiality_level, presence=None):
+    """Human-facing text for ONE occurrence: one fact about one target.
+
+    Everything it needs comes from the transition the occurrence was opened
+    from, so a record carrying several transitions cannot smear one message
+    across all of them.  The delta is deliberately not a parameter: taking it
+    would let the record's other facts back into a message that is about one.
+    """
+
+    label = occurrence_label(transition)
+    lines = [f"Intigriti — {program_name}"]
+    detail = [item for item in (program_handle, confidentiality_level, presence)
+              if item]
+    if detail:
+        lines.append(" · ".join(detail))
+    lines.append("")
+    lines.append(f"[{label}]")
+    kind = transition["asset_type"] or "unknown type"
+    lines.append(f"{transition['value']} [{kind}]")
+    lines.append(_occurrence_meaning(label, transition))
+    return "\n".join(lines)

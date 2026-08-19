@@ -442,15 +442,27 @@ class RenderingTests(WorkerFixture):
                           "/tmp/", str(self.dry), "subject"):
             self.assertNotIn(forbidden, text)
 
-    def test_a_large_delta_is_bounded_with_exact_totals(self):
+    def test_a_large_delta_becomes_one_preview_per_occurrence(self):
+        """The old contract listed a record; this one describes an occurrence.
+
+        Bounding a record-wide list was the right answer to the wrong unit: the
+        delivery layer opens one occurrence per target, so forty additions are
+        forty facts and each is entitled to its own message naming only itself.
+        """
+
+        values = [f"https://n{index}.example" for index in range(40)]
         many = [one()] + [
-            one(value=f"https://n{index}.example",
-                asset_id=f"{index:08d}-3434-5656-7878-909090909090")
-            for index in range(40)]
-        text = self.preview(self.scope([one()]), self.scope(many))
-        listed = [line for line in text.splitlines() if line.startswith("  +")]
-        self.assertEqual(len(listed), alert.MAX_LISTED_ASSETS)
-        self.assertIn("40 total", text)
+            one(value=value, asset_id=f"{index:08d}-3434-5656-7878-909090909090")
+            for index, value in enumerate(values)]
+        self.write_pair(self.scope([one()]), self.scope(many))
+        summary, previews = self.cycle()
+        self.assertEqual(summary[worker.DECISION_WOULD_SUBMIT], 40)
+        self.assertEqual(len(previews), 40)
+        for text in previews:
+            named = [value for value in values if value in text]
+            self.assertEqual(len(named), 1)
+        self.assertEqual({tuple(sorted(v for v in values if v in text))[0]
+                          for text in previews}, set(values))
 
     def test_presence_is_reported_unavailable_rather_than_guessed(self):
         self.preview(self.scope([one()]),
@@ -458,6 +470,192 @@ class RenderingTests(WorkerFixture):
                                             asset_id=ASSET_B)]))
         self.assertEqual(self.records()[0]["presence_context"],
                          worker.PRESENCE_UNAVAILABLE)
+
+
+class OccurrencePreviewTests(WorkerFixture):
+    """The preview unit is the occurrence, not the handoff record."""
+
+    def setUp(self):
+        super().setUp()
+        self.cycle()  # adopt an empty cutover
+
+    def two_removals(self):
+        """One handoff carrying two ASSET_REMOVED facts on two subjects.
+
+        This is the real corpus shape: the second committed production handoff
+        removed two Tier 2 URLs of one programme in one comparison.
+        """
+
+        self.write_pair(
+            self.scope([one(),
+                        one(value="https://b.example", asset_id=ASSET_B),
+                        one(value="https://c.example", asset_id=ASSET_C)]),
+            self.scope([one()]))
+        return self.cycle()
+
+    def test_two_removals_in_one_handoff_open_two_occurrences(self):
+        summary, previews = self.two_removals()
+        self.assertEqual(summary["handoff_consumed"], 1)
+        self.assertEqual(summary[worker.DECISION_WOULD_SUBMIT], 2)
+        self.assertEqual(len(previews), 2)
+        self.assertEqual(len(self.records()), 2)
+        self.assertEqual({r["fact_type"] for r in self.records()},
+                         {alert.FACT_ASSET_REMOVED})
+
+    def test_the_two_previews_are_not_the_same_record_wide_message(self):
+        _, previews = self.two_removals()
+        self.assertNotEqual(previews[0], previews[1])
+        self.assertEqual(len({r["rendered_preview"] for r in self.records()}), 2)
+
+    def test_each_preview_names_only_its_own_target(self):
+        self.two_removals()
+        by_value = {r["canonical_asset_value"]: r for r in self.records()}
+        self.assertEqual(set(by_value), {"https://b.example",
+                                         "https://c.example"})
+        for value, record in by_value.items():
+            other = ({"https://b.example", "https://c.example"} - {value}).pop()
+            self.assertIn(value, record["rendered_preview"])
+            self.assertNotIn(other, record["rendered_preview"])
+
+    def test_neither_preview_carries_the_other_subject(self):
+        self.two_removals()
+        for record in self.records():
+            for element in self.records():
+                if element["semantic_subject_id"] == record["semantic_subject_id"]:
+                    continue
+                self.assertNotIn(element["canonical_asset_value"],
+                                 record["rendered_preview"])
+
+    def test_the_preview_matches_a_standalone_render_of_that_transition(self):
+        """Nothing in the worker may add record context to the message."""
+
+        self.two_removals()
+        for record in self.records():
+            transition = {
+                "asset_type": record["asset_type"],
+                "fact_type": record["fact_type"],
+                "new_status": record["new_scope_status"],
+                "old_status": record["old_scope_status"],
+                "value": record["canonical_asset_value"],
+            }
+            self.assertEqual(
+                record["rendered_preview"],
+                alert.render_occurrence(
+                    transition,
+                    program_name="Acme Programme", program_handle="acme",
+                    confidentiality_level="Registered", presence=None))
+
+    def test_a_record_wide_summary_is_not_persisted_beside_the_preview(self):
+        self.two_removals()
+        for record in self.records():
+            self.assertNotIn("record_context_preview", record)
+            self.assertEqual(
+                len([key for key in record if "preview" in key]), 1)
+
+
+class RenderingIdentityInvarianceTests(WorkerFixture):
+    """Rendered text is not part of occurrence identity, and must stay out."""
+
+    def setUp(self):
+        super().setUp()
+        self.cycle()
+
+    def test_identity_is_derivable_from_the_transition_alone(self):
+        self.write_pair(
+            self.scope([one(), one(value="https://b.example",
+                                   asset_id=ASSET_B)]),
+            self.scope([one()]))
+        self.cycle()
+        record = self.records()[0]
+        self.assertEqual(
+            record["occurrence_id"],
+            alert.occurrence_id(record["semantic_subject_id"],
+                                record["occurrence_seq"],
+                                record["transition_signature"]))
+
+    def test_the_display_text_cannot_move_the_identity(self):
+        """Two programmes' worth of display strings, one identity."""
+
+        before = self.scope([one(), one(value="https://b.example",
+                                        asset_id=ASSET_B)])
+        after = self.scope([one()])
+        key = alert.canonical_program_key(UUID_A)
+        transition = alert.plan_occurrences(
+            alert.compute_delta(before, after), key)[0]
+        first = alert.render_occurrence(
+            transition, program_name="Acme Programme", program_handle="acme",
+            confidentiality_level="Registered", presence=None)
+        second = alert.render_occurrence(
+            transition, program_name="Renamed Programme", program_handle="other",
+            confidentiality_level="Public", presence="ACCOUNT_ONLY")
+        self.assertNotEqual(first, second)
+        self.assertEqual(
+            alert.semantic_subject_id(key, transition["asset_type"],
+                                      transition["value"]),
+            transition["semantic_subject_id"])
+        self.assertEqual(
+            alert.occurrence_id(transition["semantic_subject_id"], 1,
+                                transition["transition_signature"]),
+            alert.occurrence_id(transition["semantic_subject_id"], 1,
+                                transition["transition_signature"]))
+
+    def test_sequences_still_count_recurrence_per_subject(self):
+        """ADD -> REMOVE -> ADD stays three facts under the new renderer."""
+
+        pair = (self.scope([one()]),
+                self.scope([one(), one(value="https://b.example",
+                                       asset_id=ASSET_B)]))
+        self.write_pair(*pair)
+        self.cycle()
+        self.write_pair(pair[1], pair[0])
+        self.cycle()
+        self.write_pair(*pair)
+        self.cycle()
+        subject = alert.semantic_subject_id(
+            alert.canonical_program_key(UUID_A), "Url", "https://b.example")
+        sequences = sorted(int(path.stem) for path in
+                           (self.dry / "occurrences" / subject).glob("*.json"))
+        self.assertEqual(sequences, [1, 2, 3])
+
+
+class AcknowledgedEvidenceTests(WorkerFixture):
+    """A consumed record is finished business: later cycles must not rewrite it."""
+
+    def setUp(self):
+        super().setUp()
+        self.cycle()
+
+    def snapshot(self):
+        return {path: path.read_bytes() for path in self.occurrences()}
+
+    def test_an_acknowledged_occurrence_is_never_rewritten(self):
+        self.write_pair(
+            self.scope([one(), one(value="https://b.example",
+                                   asset_id=ASSET_B)]),
+            self.scope([one()]))
+        summary, _ = self.cycle()
+        self.assertEqual(summary["handoff_consumed"], 1)
+        before = self.snapshot()
+        self.assertEqual(len(before), 1)
+
+        later, previews = self.cycle()
+        self.assertEqual(later["handoff_already_acknowledged"], 1)
+        self.assertEqual(later["handoff_consumed"], 0)
+        self.assertEqual(previews, [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_acknowledgement_files_are_left_alone_too(self):
+        self.write_pair(
+            self.scope([one(), one(value="https://b.example",
+                                   asset_id=ASSET_B)]),
+            self.scope([one()]))
+        self.cycle()
+        acks = sorted((self.dry / "acknowledged").glob("*.json"))
+        before = {path: path.read_bytes() for path in acks}
+        self.cycle()
+        self.assertEqual({path: path.read_bytes() for path in
+                          sorted((self.dry / "acknowledged").glob("*.json"))},
+                         before)
 
 
 class IsolationTests(WorkerFixture):
