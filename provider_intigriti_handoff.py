@@ -47,7 +47,18 @@ from pathlib import Path
 import provider_intigriti_alert as alert
 
 
-HANDOFF_SCHEMA_VERSION = 1
+# Version 1 is the historical contract: its ``transitions`` carry identities
+# from the Intigriti-local algorithm.  Version 2 carries the provider-neutral
+# core's.  The field set is identical -- the version declares which algorithm
+# produced the identities inside, which is a contract and not a shape, and it
+# is load-bearing precisely because the shape cannot tell them apart.
+#
+# Both are read forever: ``read_all`` parses every committed record on every
+# consumer cycle, before it ever reaches the acknowledgement check, so losing
+# version 1 would stop the whole evidence path rather than degrade it.  Only
+# version 2 is ever written.
+HANDOFF_SCHEMA_VERSION = 2
+SUPPORTED_HANDOFF_SCHEMA_VERSIONS = (1, 2)
 
 HANDOFF_DIRECTORY = "handoff"
 # Two states, one atomic rename between them.  A record in ``prepared`` exists
@@ -188,10 +199,15 @@ def read_record(path):
         record = json.loads(payload.decode("utf-8"))
     except (UnicodeError, ValueError) as exc:
         raise HandoffError("handoff record is not strict JSON") from exc
-    if not isinstance(record, dict) or set(record) != set(RECORD_FIELDS):
+    if not isinstance(record, dict):
         raise HandoffError("handoff record schema mismatch")
-    if record["handoff_schema_version"] != HANDOFF_SCHEMA_VERSION:
+    # Version first: a record of an unknown contract must say so, rather than
+    # being reported as a field-set problem it does not have.
+    if record.get("handoff_schema_version") not in (
+            SUPPORTED_HANDOFF_SCHEMA_VERSIONS):
         raise HandoffError("handoff record version mismatch")
+    if set(record) != set(RECORD_FIELDS):
+        raise HandoffError("handoff record schema mismatch")
     return record
 
 

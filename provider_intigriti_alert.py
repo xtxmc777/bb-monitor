@@ -42,6 +42,8 @@ import hashlib
 import json
 import re
 
+import provider_delivery_gate as gate
+
 
 ALERT_SCHEMA_VERSION = 1
 
@@ -584,32 +586,74 @@ def is_actionable(delta):
 # ----------------------------------------------------------------- occurrence
 
 
+# The alert layer's fact names are its own; the gate's are shared.  One
+# mapping, used by identity here and by the submission adapter next door, so
+# the two can never drift into disagreeing about what an Intigriti fact is.
+GATE_FACT_TYPES = {
+    FACT_ASSET_ADDED: gate.FACT_ASSET_ADDED,
+    FACT_ASSET_REMOVED: gate.FACT_ASSET_REMOVED,
+    FACT_ASSET_STATUS_CHANGED: gate.FACT_ASSET_STATUS_CHANGED,
+    FACT_ASSET_TIER_CHANGED: gate.FACT_ASSET_TIER_CHANGED,
+}
+
+# A transition the shared vocabulary cannot express.  The only case the corpus
+# produces is a tier move where one side has no tier at all: ``_tier`` returns
+# None for a target carrying none, and the gate refuses a change whose two
+# states are not both present.  There is no honest sentinel for "no tier", so
+# the transition is kept as evidence and never becomes a deliverable fact.
+IDENTITY_TIER_STATE_UNREPRESENTABLE = "IDENTITY_TIER_STATE_UNREPRESENTABLE"
+UNREPRESENTABLE_REASONS = (IDENTITY_TIER_STATE_UNREPRESENTABLE,)
+
+
+def gate_fact(program_key, asset_type, value, fact_type, old_state, new_state):
+    """One Intigriti fact in the shared shape.  Raises if it cannot be said."""
+
+    mapped = GATE_FACT_TYPES.get(fact_type)
+    if mapped is None:
+        raise IntigritiAlertError("fact type is unsupported")
+    try:
+        return gate.fact(provider=gate.PROVIDER_INTIGRITI,
+                         canonical_program_key=program_key,
+                         asset_type=asset_type, canonical_value=value,
+                         fact_type=mapped, old_state=old_state,
+                         new_state=new_state)
+    except gate.GateError as exc:
+        raise IntigritiAlertError(str(exc)) from exc
+
+
 def semantic_subject_id(program_key, asset_type, value):
-    """One target of one programme.  Namespaced by provider, so an Intigriti
-    subject can never collide with a Bugcrowd one."""
+    """One target of one programme, in the provider-neutral core's terms.
+
+    Delegated rather than computed here, and deliberately **not** compared
+    against the algorithm below.  Bugcrowd's bridge asserts legacy == generic
+    because its live ledger was written under the legacy one; Intigriti's was
+    not, so here the two provably differ and equality would be the wrong test.
+    Which algorithm produced a durable record is declared by that record's
+    schema version, not inferred by matching hashes.
+    """
 
     if not program_key.startswith(f"{PROVIDER}:"):
         raise IntigritiAlertError("program key is not an Intigriti key")
-    return _digest({
+    return gate.semantic_subject_id({
         "asset_type": asset_type,
-        "program_key": program_key,
+        "canonical_asset_value": value,
+        "canonical_program_key": program_key,
         "provider": PROVIDER,
-        "value": value,
     })
 
 
-def transition_signature(subject_id, fact_type, old_state, new_state):
-    """``old_state``/``new_state`` carry in/out for status facts and the tier
-    for tier facts; ``fact_type`` keeps the two from ever colliding."""
+def transition_signature(program_key, asset_type, value, fact_type, old_state,
+                         new_state):
+    """The *kind* of transition, from the shared core.
 
-    if fact_type not in FACT_TYPES:
-        raise IntigritiAlertError("fact type is unsupported")
-    return _digest({
-        "fact_type": fact_type,
-        "new_state": new_state,
-        "old_state": old_state,
-        "subject_id": subject_id,
-    })
+    Takes the fact's own fields rather than a subject id: the generic
+    signature hashes the subject alongside the transition, so it needs what
+    the subject was built from.
+    """
+
+    return gate.transition_signature(
+        gate_fact(program_key, asset_type, value, fact_type, old_state,
+                  new_state))
 
 
 def occurrence_id(subject_id, occurrence_seq, signature):
@@ -621,6 +665,44 @@ def occurrence_id(subject_id, occurrence_seq, signature):
     same occurrence, so a crash costs a repeat rather than a duplicate.
     """
 
+    try:
+        return gate.occurrence_id(subject_id, occurrence_seq, signature)
+    except gate.GateError as exc:
+        raise IntigritiAlertError(str(exc)) from exc
+
+
+# --------------------------------------------------------- historical identity
+
+# The algorithm every occurrence written before the v2 cutover was keyed on.
+# Kept so those records stay verifiable by recomputation for as long as they
+# exist, and for nothing else: no write path may reach these, and a structural
+# test enforces that.  Dry-run schema version 1 means "these"; version 2 means
+# the generic core above.
+
+
+def _legacy_semantic_subject_id(program_key, asset_type, value):
+    if not program_key.startswith(f"{PROVIDER}:"):
+        raise IntigritiAlertError("program key is not an Intigriti key")
+    return _digest({
+        "asset_type": asset_type,
+        "program_key": program_key,
+        "provider": PROVIDER,
+        "value": value,
+    })
+
+
+def _legacy_transition_signature(subject_id, fact_type, old_state, new_state):
+    if fact_type not in FACT_TYPES:
+        raise IntigritiAlertError("fact type is unsupported")
+    return _digest({
+        "fact_type": fact_type,
+        "new_state": new_state,
+        "old_state": old_state,
+        "subject_id": subject_id,
+    })
+
+
+def _legacy_occurrence_id(subject_id, occurrence_seq, signature):
     if not isinstance(occurrence_seq, int) or occurrence_seq < 1:
         raise IntigritiAlertError("occurrence sequence must be a positive int")
     return _digest({
@@ -680,24 +762,46 @@ def plan_occurrences(delta, program_key):
                                        None, change["new_status"]))
     unique = {}
     for item in planned:
-        unique[(item["semantic_subject_id"], item["transition_signature"])] = item
+        # Deliverable transitions are identified by what they assert; the rest
+        # have no identity at all, so they are folded by what they describe.
+        # The leading tag keeps the two key shapes from ever being compared
+        # element-wise against each other.
+        if item["deliverable"]:
+            key = ("d", item["semantic_subject_id"],
+                   item["transition_signature"])
+        else:
+            key = ("u", item["reason"], item["fact_type"],
+                   item["asset_type"] or "", item["value"] or "")
+        unique[key] = item
     return [unique[key] for key in sorted(unique)]
 
 
 def _transition(program_key, asset_type, value, fact_type, old, new):
-    subject = semantic_subject_id(program_key, asset_type, value)
-    signature = transition_signature(subject, fact_type, old, new)
-    return {
+    """One durable fact, or one bounded admission that it cannot be said.
+
+    The gate is asked once and its answer decides which.  A refusal is caught
+    here, at the narrowest possible boundary, so one target the shared
+    vocabulary cannot express costs exactly itself: every other transition of
+    the same programme, and every other programme in the sweep, is unaffected.
+    """
+
+    common = {
         "asset_type": asset_type,
         "fact_type": fact_type,
         "new_status": new,
         "old_status": old,
         "program_key": program_key,
         "provider": PROVIDER,
-        "semantic_subject_id": subject,
-        "transition_signature": signature,
         "value": value,
     }
+    try:
+        fact = gate_fact(program_key, asset_type, value, fact_type, old, new)
+    except IntigritiAlertError:
+        return dict(common, deliverable=False,
+                    reason=IDENTITY_TIER_STATE_UNREPRESENTABLE)
+    return dict(common, deliverable=True,
+                semantic_subject_id=gate.semantic_subject_id(fact),
+                transition_signature=gate.transition_signature(fact))
 
 
 # Programme metadata is a different fact class from scope.  A programme going

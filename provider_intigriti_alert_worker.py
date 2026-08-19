@@ -42,7 +42,21 @@ import provider_intigriti_alert as alert
 import provider_intigriti_handoff as handoff
 
 
-DRY_RUN_SCHEMA_VERSION = 1
+# Version 1 records were keyed on the Intigriti-local occurrence identity;
+# version 2 on the provider-neutral core's.  The version is what says which,
+# so the three records written before the cutover stay verifiable by
+# recomputation and are never touched.
+DRY_RUN_SCHEMA_VERSION = 2
+LEGACY_HANDOFF_SCHEMA_VERSION = 1
+
+# A committed version 1 handoff that nobody has acknowledged should not exist
+# after the cutover: the deployment refuses to proceed while one does.  If one
+# turns up anyway, its transitions carry legacy identities that this worker can
+# no longer key an occurrence on, and processing it would mint a record whose
+# subject is legacy and whose occurrence id is generic.  Refusing is the only
+# answer that does not invent a half-generation record.
+REASON_V1_NOT_ACCOUNTED_FOR = "V1_HANDOFF_NOT_ACCOUNTED_FOR"
+REASON_MALFORMED_V2_IDENTITY = "MALFORMED_V2_HANDOFF_IDENTITY"
 
 # Never SENT/PENDING/DELIVERED.  This path does not deliver anything.
 DECISION_WOULD_SUBMIT = "WOULD_SUBMIT"
@@ -260,6 +274,29 @@ def _correlation_rows(measurement_root):
     return rows
 
 
+def verify_transition_identity(transition):
+    """A version 2 transition must reproduce its own identity.
+
+    Everything the generic core hashes is in the transition itself, so a stored
+    subject or signature that does not come back is evidence the record was
+    edited or corrupted -- not something to key an occurrence on.
+    """
+
+    try:
+        subject = alert.semantic_subject_id(transition["program_key"],
+                                            transition["asset_type"],
+                                            transition["value"])
+        signature = alert.transition_signature(
+            transition["program_key"], transition["asset_type"],
+            transition["value"], transition["fact_type"],
+            transition["old_status"], transition["new_status"])
+    except (KeyError, alert.IntigritiAlertError) as exc:
+        raise AlertWorkerError(REASON_MALFORMED_V2_IDENTITY) from exc
+    if (subject != transition.get("semantic_subject_id")
+            or signature != transition.get("transition_signature")):
+        raise AlertWorkerError(REASON_MALFORMED_V2_IDENTITY)
+
+
 def run_cycle(*, measurement_root, dry_run_root, now=None):
     """One dry-run pass over durable handoff records.  No network, no delivery."""
 
@@ -292,6 +329,7 @@ def run_cycle(*, measurement_root, dry_run_root, now=None):
     counters["handoff_pending"] = len(pending)
     counters["handoff_already_acknowledged"] = 0
     counters["handoff_consumed"] = 0
+    counters["unrepresentable_transitions_skipped"] = 0
     previews = []
 
     for record in pending:
@@ -301,7 +339,17 @@ def run_cycle(*, measurement_root, dry_run_root, now=None):
             counters["handoff_already_acknowledged"] += 1
             continue
 
+        if record["handoff_schema_version"] == LEGACY_HANDOFF_SCHEMA_VERSION:
+            raise AlertWorkerError(REASON_V1_NOT_ACCOUNTED_FOR)
+
         for transition in record["transitions"]:
+            if not transition.get("deliverable"):
+                # Kept in the record as evidence, never turned into a fact:
+                # the shared vocabulary cannot express it, and inventing an
+                # identity for it would be inventing the fact.
+                counters["unrepresentable_transitions_skipped"] += 1
+                continue
+            verify_transition_identity(transition)
             subject_id = transition["semantic_subject_id"]
             subject_path = subjects_dir / f"{subject_id}.json"
             subject = _read_json(subject_path) or initial_subject(subject_id)

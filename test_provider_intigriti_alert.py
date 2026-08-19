@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import provider_delivery_gate as gate  # noqa: E402
 import provider_intigriti_account as api  # noqa: E402
 import provider_intigriti_alert as alert  # noqa: E402
 
@@ -705,7 +706,8 @@ class OccurrenceTests(unittest.TestCase):
 
     def test_an_unsupported_fact_type_is_refused(self):
         with self.assertRaises(alert.IntigritiAlertError):
-            alert.transition_signature("subject", "ASSET_RENAMED", None, None)
+            alert.transition_signature(self.key(), "Url", "https://a.example",
+                                       "ASSET_RENAMED", None, api.SCOPE_IN)
 
 
 class AlertContentTests(unittest.TestCase):
@@ -778,6 +780,163 @@ class AlertContentTests(unittest.TestCase):
         text = self.render(alert.compute_delta(before, after))
         self.assertIn("in/out changed", text)
         self.assertIn(api.SCOPE_OUT, text)
+
+
+def untiered(value="https://a.example", asset_id=ASSET_A):
+    """A target the provider listed without any tier.
+
+    Not hypothetical: ``tier`` is optional in the provider document and the
+    collector carries its absence rather than guessing, so ``_tier`` answers
+    None and the canonical status is ``undetermined``.
+    """
+
+    return dict(one(value=value, asset_id=asset_id), tier=None)
+
+
+class GenericIdentityTests(unittest.TestCase):
+    """New facts are keyed by the provider-neutral core, and only by it."""
+
+    def key(self):
+        return alert.canonical_program_key(UUID_A)
+
+    def plan(self, before, after):
+        return alert.plan_occurrences(alert.compute_delta(before, after),
+                                      self.key())
+
+    def test_a_new_subject_matches_the_generic_core(self):
+        item = gate.fact(provider=gate.PROVIDER_INTIGRITI,
+                         canonical_program_key=self.key(), asset_type="Url",
+                         canonical_value="https://b.example",
+                         fact_type=gate.FACT_ASSET_ADDED,
+                         old_state=None, new_state=api.SCOPE_IN)
+        transition = self.plan(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))[0]
+        self.assertEqual(transition["semantic_subject_id"],
+                         gate.semantic_subject_id(item))
+        self.assertEqual(transition["transition_signature"],
+                         gate.transition_signature(item))
+
+    def test_generic_and_legacy_identity_differ_and_that_is_expected(self):
+        """Never assertEqual here.
+
+        Bugcrowd's bridge asserts legacy == generic because its live ledger was
+        written under the legacy algorithm.  Intigriti's was not, so equality
+        would be asserting the opposite of the cutover.
+        """
+
+        transition = self.plan(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))[0]
+        legacy_subject = alert._legacy_semantic_subject_id(
+            self.key(), transition["asset_type"], transition["value"])
+        self.assertNotEqual(transition["semantic_subject_id"], legacy_subject)
+        self.assertNotEqual(
+            transition["transition_signature"],
+            alert._legacy_transition_signature(
+                legacy_subject, transition["fact_type"],
+                transition["old_status"], transition["new_status"]))
+        self.assertNotEqual(
+            alert.occurrence_id(transition["semantic_subject_id"], 1,
+                                transition["transition_signature"]),
+            alert._legacy_occurrence_id(legacy_subject, 1, "signature"))
+
+    def test_occurrence_id_matches_the_generic_core(self):
+        transition = self.plan(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))[0]
+        subject = transition["semantic_subject_id"]
+        signature = transition["transition_signature"]
+        self.assertEqual(alert.occurrence_id(subject, 1, signature),
+                         gate.occurrence_id(subject, 1, signature))
+
+    def test_a_foreign_program_key_is_still_refused(self):
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert.semantic_subject_id("bugcrowd:x", "Url", "https://a.example")
+
+    def test_no_write_path_reaches_a_legacy_helper(self):
+        """Structural, and deliberately so.
+
+        The legacy algorithm has exactly one remaining job -- letting records
+        written before the cutover be verified by recomputation -- and a value
+        it produced must never reach a new record.  Names are cheap to grep and
+        impossible to reach by accident.
+        """
+
+        source = Path(alert.__file__).read_text(encoding="utf-8")
+        head, marker, _ = source.partition("def _legacy_semantic_subject_id")
+        self.assertTrue(marker, "the historical helpers must still exist")
+        # Everything above the helpers is the live module: definitions and
+        # every call the write path can make.
+        self.assertNotIn("_legacy_", head)
+        for name in ("provider_intigriti_alert_worker.py",
+                     "provider_intigriti_handoff.py",
+                     "provider_intigriti_gate_adapter.py",
+                     "provider_intigriti_account_worker.py"):
+            self.assertNotIn(
+                "_legacy_", (ROOT / name).read_text(encoding="utf-8"))
+
+
+class UnrepresentableTransitionTests(unittest.TestCase):
+    """A transition the shared vocabulary cannot say is kept, not invented."""
+
+    def key(self):
+        return alert.canonical_program_key(UUID_A)
+
+    def plan(self, before, after):
+        return alert.plan_occurrences(alert.compute_delta(before, after),
+                                      self.key())
+
+    def test_a_tier_move_from_no_tier_is_unrepresentable(self):
+        planned = self.plan(scope([untiered()]),
+                            scope([one(tier="Tier 1")], version_id=VERSION_B))
+        self.assertEqual(len(planned), 1)
+        transition = planned[0]
+        self.assertFalse(transition["deliverable"])
+        self.assertEqual(transition["reason"],
+                         alert.IDENTITY_TIER_STATE_UNREPRESENTABLE)
+        self.assertIn(transition["reason"], alert.UNREPRESENTABLE_REASONS)
+
+    def test_it_carries_no_identity_at_all(self):
+        transition = self.plan(
+            scope([untiered()]),
+            scope([one(tier="Tier 1")], version_id=VERSION_B))[0]
+        self.assertNotIn("semantic_subject_id", transition)
+        self.assertNotIn("transition_signature", transition)
+
+    def test_it_keeps_the_evidence_of_what_moved(self):
+        transition = self.plan(
+            scope([untiered()]),
+            scope([one(tier="Tier 1")], version_id=VERSION_B))[0]
+        self.assertEqual(transition["fact_type"], alert.FACT_ASSET_TIER_CHANGED)
+        self.assertIsNone(transition["old_status"])
+        self.assertEqual(transition["new_status"], "Tier 1")
+        self.assertEqual(transition["value"], "https://a.example")
+
+    def test_one_unrepresentable_target_does_not_cost_the_others(self):
+        """The refusal is caught per transition, not per delta."""
+
+        before = scope([untiered(), one(value="https://b.example",
+                                        asset_id=ASSET_B)])
+        after = scope([one(tier="Tier 1"),
+                       one(value="https://b.example", asset_id=ASSET_B),
+                       one(value="https://c.example", asset_id=ASSET_C)],
+                      version_id=VERSION_B)
+        planned = self.plan(before, after)
+        deliverable = [t for t in planned if t["deliverable"]]
+        refused = [t for t in planned if not t["deliverable"]]
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(len(deliverable), 1)
+        self.assertEqual(deliverable[0]["fact_type"], alert.FACT_ASSET_ADDED)
+
+    def test_representable_transitions_still_carry_identity(self):
+        planned = self.plan(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))
+        for transition in planned:
+            self.assertTrue(transition["deliverable"])
+            self.assertNotIn("reason", transition)
+            self.assertIn("semantic_subject_id", transition)
 
 
 class OccurrenceRenderingTests(unittest.TestCase):

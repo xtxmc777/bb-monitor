@@ -542,6 +542,134 @@ class CapacityTests(HandoffFixture):
         self.assertEqual(handoff.count(self.measurement), 3)
 
 
+class SchemaVersionTests(HandoffFixture):
+    """v1 is read forever; v2 is the only thing written.
+
+    The version is not a shape here -- both carry the same nineteen fields --
+    it declares which algorithm produced the identities inside ``transitions``.
+    That is exactly why it is load-bearing: nothing in the shape can tell a
+    legacy record from a generic one.
+    """
+
+    def legacy_record(self):
+        """A version 1 record as the pre-cutover producer wrote one.
+
+        Built by hand rather than copied from production so the fixture
+        carries no real programme or target, and rewritten to the legacy
+        identity algorithm the historical helpers still describe.
+        """
+
+        self.accept(self.a0())
+        record = self.accept(self.a1())
+        self.assertIsNotNone(record)
+        legacy = dict(record, handoff_schema_version=1)
+        transitions = []
+        for transition in record["transitions"]:
+            subject = alert._legacy_semantic_subject_id(
+                transition["program_key"], transition["asset_type"],
+                transition["value"])
+            transitions.append(dict(
+                transition, semantic_subject_id=subject,
+                transition_signature=alert._legacy_transition_signature(
+                    subject, transition["fact_type"],
+                    transition["old_status"], transition["new_status"])))
+        legacy["transitions"] = transitions
+        return legacy
+
+    def write(self, record):
+        path = (handoff.directory(self.measurement, create=True,
+                                  state=handoff.COMMITTED_DIRECTORY)
+                / f"{record['transition_id']}.json")
+        path.write_bytes(handoff._canonical(record))
+        return path
+
+    # ------------------------------------------------------------ v1 reading
+
+    def test_a_version_one_record_still_parses(self):
+        record = self.legacy_record()
+        path = self.write(record)
+        read = handoff.read_record(path)
+        self.assertEqual(read["handoff_schema_version"], 1)
+        self.assertEqual(set(read), set(handoff.RECORD_FIELDS))
+        self.assertEqual(read, record)
+
+    def test_reading_a_version_one_record_does_not_rewrite_it(self):
+        path = self.write(self.legacy_record())
+        before = path.read_bytes()
+        handoff.read_record(path)
+        handoff.read_all(self.measurement)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_legacy_helpers_reproduce_legacy_identity(self):
+        record = self.legacy_record()
+        for transition in record["transitions"]:
+            subject = alert._legacy_semantic_subject_id(
+                transition["program_key"], transition["asset_type"],
+                transition["value"])
+            self.assertEqual(subject, transition["semantic_subject_id"])
+            self.assertEqual(
+                alert._legacy_transition_signature(
+                    subject, transition["fact_type"],
+                    transition["old_status"], transition["new_status"]),
+                transition["transition_signature"])
+            # And the generic core disagrees, which is the whole point.
+            self.assertNotEqual(
+                subject,
+                alert.semantic_subject_id(transition["program_key"],
+                                          transition["asset_type"],
+                                          transition["value"]))
+
+    # ------------------------------------------------------------ v2 writing
+
+    def test_a_new_record_is_written_as_version_two(self):
+        self.accept(self.a0())
+        record = self.accept(self.a1())
+        self.assertEqual(record["handoff_schema_version"], 2)
+        self.assertEqual(set(record), set(handoff.RECORD_FIELDS))
+        self.assertEqual(len(handoff.RECORD_FIELDS), 19)
+        self.assertNotIn("identity_generation", record)
+
+    def test_a_new_record_carries_generic_identity(self):
+        self.accept(self.a0())
+        record = self.accept(self.a1())
+        for transition in record["transitions"]:
+            self.assertEqual(
+                transition["semantic_subject_id"],
+                alert.semantic_subject_id(transition["program_key"],
+                                          transition["asset_type"],
+                                          transition["value"]))
+            self.assertNotEqual(
+                transition["semantic_subject_id"],
+                alert._legacy_semantic_subject_id(transition["program_key"],
+                                                  transition["asset_type"],
+                                                  transition["value"]))
+
+    def test_an_unknown_schema_version_fails_closed(self):
+        self.accept(self.a0())
+        record = self.accept(self.a1())
+        for version in (0, 3, "2", None):
+            path = self.write(dict(record, handoff_schema_version=version))
+            with self.assertRaises(handoff.HandoffError) as raised:
+                handoff.read_record(path)
+            self.assertIn("version", str(raised.exception))
+
+    def test_a_field_set_mismatch_still_fails_closed(self):
+        self.accept(self.a0())
+        record = self.accept(self.a1())
+        broken = dict(record)
+        broken.pop("provenance")
+        path = self.write(broken)
+        with self.assertRaises(handoff.HandoffError):
+            handoff.read_record(path)
+
+    def test_both_versions_are_readable_side_by_side(self):
+        self.write(self.legacy_record())
+        self.accept(self.a2())
+        versions = sorted(row["handoff_schema_version"]
+                          for row in handoff.read_all(self.measurement))
+        self.assertEqual(versions, [1, 2])
+
+
 class CutoverTests(HandoffFixture):
     def test_existing_handoffs_are_adopted_without_emitting(self):
         self.accept(self.a0())

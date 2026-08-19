@@ -390,6 +390,113 @@ class AcknowledgementTests(AdapterFixture):
             adapter.read_ack(self.root, record["transition_id"])
 
 
+class UnrepresentableAcceptanceTests(AdapterFixture):
+    """A gap in the shared vocabulary is kept as evidence, never as delivery."""
+
+    def untiered(self, value="https://a.example", asset_id=ASSET_A):
+        return dict(self.one(value=value, asset_id=asset_id), tier=None)
+
+    def mixed(self):
+        """Two facts that can be said, one that cannot, in one handoff."""
+
+        return self.record(
+            self.scope([self.untiered(),
+                        self.one("https://b.example", ASSET_B)]),
+            self.scope([self.one(tier="Tier 1"),
+                        self.one("https://c.example",
+                                 "11111111-3434-5656-7878-909090909090")],
+                       version="aaaaaaaa-bbbb-cccc-dddd-000000000002"))
+
+    def all_refused(self):
+        return self.record(
+            self.scope([self.untiered()]),
+            self.scope([self.one(tier="Tier 1")],
+                       version="aaaaaaaa-bbbb-cccc-dddd-000000000002"))
+
+    # ------------------------------------------------------------ derivation
+
+    def test_a_refused_transition_gets_no_fact_and_no_key(self):
+        record = self.mixed()
+        refused = [t for t in record["transitions"] if not t["deliverable"]]
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(refused[0]["reason"],
+                         alert.IDENTITY_TIER_STATE_UNREPRESENTABLE)
+        derived = adapter.derive(record)
+        self.assertEqual(len(derived), 2)
+        self.assertEqual(len(adapter.expected_fact_keys(record)), 2)
+
+    def test_an_unreviewed_reason_is_refused_rather_than_ignored(self):
+        record = self.mixed()
+        record["transitions"] = [
+            dict(t, reason="SOMETHING_NEW") if not t["deliverable"] else t
+            for t in record["transitions"]]
+        with self.assertRaises(adapter.AdapterError):
+            adapter.derive(record)
+
+    def test_the_reason_tally_is_bounded_and_named(self):
+        self.assertEqual(adapter.unrepresentable(self.mixed()),
+                         {alert.IDENTITY_TIER_STATE_UNREPRESENTABLE: 1})
+
+    # ------------------------------------------------------------ acceptance
+
+    def test_a_mixed_handoff_completes_but_is_not_prunable(self):
+        record = self.mixed()
+        keys = adapter.expected_fact_keys(record)
+        document = adapter.record_acceptance(self.root, record, keys)
+        self.assertTrue(document["complete"])
+        self.assertEqual(document["deliverable_fact_count"], 2)
+        self.assertEqual(document["unrepresentable_count"], 1)
+        self.assertFalse(adapter.prunable(document))
+        self.assertEqual(adapter.acknowledged_transitions(self.root), set())
+
+    def test_a_retained_mixed_handoff_never_recreates_its_facts(self):
+        record = self.mixed()
+        keys = adapter.expected_fact_keys(record)
+        adapter.record_acceptance(self.root, record, keys)
+        for _ in range(3):
+            again = adapter.record_acceptance(self.root, record, keys)
+            self.assertEqual(sorted(again["accepted_fact_keys"]), sorted(keys))
+            self.assertEqual(adapter.expected_fact_keys(record), keys)
+        self.assertEqual(len(again["accepted_fact_keys"]), 2)
+
+    def test_a_mixed_handoff_survives_pruning(self):
+        record = self.mixed()
+        adapter.record_acceptance(self.root, record,
+                                  adapter.expected_fact_keys(record))
+        handoff.directory(self.root, create=True,
+                          state=handoff.COMMITTED_DIRECTORY)
+        path = (handoff.directory(self.root,
+                                  state=handoff.COMMITTED_DIRECTORY)
+                / f"{record['transition_id']}.json")
+        path.write_bytes(handoff._canonical(record))
+        removed = handoff.prune(
+            self.root, acknowledged=adapter.acknowledged_transitions(self.root))
+        self.assertEqual(removed, 0)
+        self.assertTrue(path.exists())
+
+    def test_an_all_refused_handoff_is_never_called_delivered(self):
+        record = self.all_refused()
+        self.assertEqual(adapter.expected_fact_keys(record), [])
+        document = adapter.record_acceptance(self.root, record, [])
+        # Vacuously acceptance-complete, and deliberately not enough.
+        self.assertTrue(document["complete"])
+        self.assertEqual(document["deliverable_fact_count"], 0)
+        self.assertEqual(document["unrepresentable_count"], 1)
+        self.assertFalse(adapter.prunable(document))
+        self.assertEqual(adapter.acknowledged_transitions(self.root), set())
+
+    def test_a_fully_representable_handoff_is_still_prunable(self):
+        record = self.record(
+            self.scope([self.one()]),
+            self.scope([self.one(), self.one("https://b.example", ASSET_B)],
+                       version="aaaaaaaa-bbbb-cccc-dddd-000000000002"))
+        document = adapter.record_acceptance(
+            self.root, record, adapter.expected_fact_keys(record))
+        self.assertTrue(adapter.prunable(document))
+        self.assertEqual(adapter.acknowledged_transitions(self.root),
+                         {record["transition_id"]})
+
+
 class IsolationTests(unittest.TestCase):
     def test_the_gate_core_sends_nothing_and_stores_nothing(self):
         text = Path(gate.__file__).read_text(encoding="utf-8")

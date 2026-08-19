@@ -42,23 +42,21 @@ DIR_MODE = 0o700
 FILE_MODE = 0o600
 MAX_STATE_BYTES = 256 * 1024
 
-# The alert layer's fact names are its own; the gate's are shared.  Mapping
-# them here keeps the translation in one place instead of letting either side
-# quietly adopt the other's vocabulary.
-FACT_MAPPING = {
-    alert.FACT_ASSET_ADDED: gate.FACT_ASSET_ADDED,
-    alert.FACT_ASSET_REMOVED: gate.FACT_ASSET_REMOVED,
-    alert.FACT_ASSET_STATUS_CHANGED: gate.FACT_ASSET_STATUS_CHANGED,
-    alert.FACT_ASSET_TIER_CHANGED: gate.FACT_ASSET_TIER_CHANGED,
-}
+# The alert layer's fact names are its own; the gate's are shared.  The single
+# mapping lives beside the identity that uses it, so translation and identity
+# can never disagree about what an Intigriti fact is.
+FACT_MAPPING = alert.GATE_FACT_TYPES
 
 ACK_FIELDS = (
     "accepted_fact_keys",
     "adapter_schema_version",
     "complete",
+    "deliverable_fact_count",
     "expected_fact_keys",
     "provider",
     "transition_id",
+    "unrepresentable_by_reason",
+    "unrepresentable_count",
 )
 
 
@@ -97,6 +95,13 @@ def derive(record):
     program_key = record["program_key"]
     submissions = []
     for transition in record["transitions"]:
+        if not transition.get("deliverable"):
+            # The producer already decided the shared vocabulary cannot say
+            # this.  It gets no fact and no key: a key would eventually become
+            # an occurrence, and an occurrence is a claim we cannot make.
+            if transition.get("reason") not in alert.UNREPRESENTABLE_REASONS:
+                raise AdapterError("transition carries an unreviewed reason")
+            continue
         mapped = FACT_MAPPING.get(transition["fact_type"])
         if mapped is None:
             raise AdapterError("transition fact type has no gate equivalent")
@@ -123,6 +128,18 @@ def derive(record):
 
 def expected_fact_keys(record):
     return sorted({item["fact_key"] for item in derive(record)})
+
+
+def unrepresentable(record):
+    """What this handoff carries that no fact can represent, by reason."""
+
+    counts = {}
+    for transition in record.get("transitions", []):
+        if transition.get("deliverable"):
+            continue
+        reason = transition.get("reason")
+        counts[reason] = counts.get(reason, 0) + 1
+    return {reason: counts[reason] for reason in sorted(counts)}
 
 
 # ---------------------------------------------------------------- ack state
@@ -183,13 +200,20 @@ def record_acceptance(state_root, record, accepted_fact_keys):
     known = read_ack(state_root, record["transition_id"])
     accepted = set(known["accepted_fact_keys"]) if known else set()
     accepted |= {key for key in accepted_fact_keys if key in set(expected)}
+    reasons = unrepresentable(record)
     document = {
         "accepted_fact_keys": sorted(accepted),
         "adapter_schema_version": ADAPTER_SCHEMA_VERSION,
+        # Acceptance-complete, which has never meant delivery-complete: it says
+        # every fact this handoff could express was taken, and says nothing
+        # about what it could not express.
         "complete": set(expected) <= accepted,
+        "deliverable_fact_count": len(expected),
         "expected_fact_keys": expected,
         "provider": gate.PROVIDER_INTIGRITI,
         "transition_id": record["transition_id"],
+        "unrepresentable_by_reason": reasons,
+        "unrepresentable_count": sum(reasons.values()),
     }
     path = _directory(state_root, create=True) / f"{record['transition_id']}.json"
     _write(path, document)
@@ -201,6 +225,23 @@ def gate_acknowledged(state_root, transition_id):
 
     document = read_ack(state_root, transition_id)
     return bool(document and document["complete"])
+
+
+def prunable(document):
+    """Whether the source handoff may be discarded.
+
+    Acceptance is not enough.  A handoff carrying something the shared
+    vocabulary cannot express is the only durable evidence that the gap
+    exists, so it is kept until the model can say it.  And a handoff that
+    produced no deliverable fact at all is acceptance-complete only vacuously
+    -- pruning it would be filing "nothing was owed" over "nothing could be
+    said", which is the one lie this whole layer exists to avoid.
+    """
+
+    return bool(document
+                and document["complete"]
+                and document["unrepresentable_count"] == 0
+                and document["deliverable_fact_count"] > 0)
 
 
 def acknowledged_transitions(state_root):
@@ -220,7 +261,7 @@ def acknowledged_transitions(state_root):
             document = json.loads(entry.read_bytes().decode("utf-8"))
         except (OSError, UnicodeError, ValueError):
             continue
-        if document.get("complete"):
+        if isinstance(document, dict) and prunable(document):
             complete.add(document.get("transition_id"))
     complete.discard(None)
     return complete

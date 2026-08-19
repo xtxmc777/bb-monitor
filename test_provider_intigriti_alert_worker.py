@@ -405,8 +405,11 @@ class RecurrenceTests(WorkerFixture):
             "program_key": alert.canonical_program_key(UUID_A),
             "provider": alert.PROVIDER, "semantic_subject_id": subject,
             "transition_signature": alert.transition_signature(
-                subject, alert.FACT_ASSET_ADDED, None, api.SCOPE_IN),
+                alert.canonical_program_key(UUID_A), "Url",
+                "https://a.example", alert.FACT_ASSET_ADDED, None,
+                api.SCOPE_IN),
             "value": "https://a.example",
+            "deliverable": True,
         }
         state = worker.initial_subject(subject)
         state, first = worker.admit(state, transition)
@@ -656,6 +659,194 @@ class AcknowledgedEvidenceTests(WorkerFixture):
         self.assertEqual({path: path.read_bytes() for path in
                           sorted((self.dry / "acknowledged").glob("*.json"))},
                          before)
+
+
+class SchemaAndIdentityTests(WorkerFixture):
+    """v1 stays readable, v2 stays strict, and nothing in between is minted."""
+
+    def setUp(self):
+        super().setUp()
+        self.cycle()  # adopt an empty cutover
+
+    def committed(self):
+        return sorted((self.measurement / "handoff" / "committed").glob("*.json"))
+
+    def make_record(self):
+        self.write_pair(
+            self.scope([one()]),
+            self.scope([one(), one(value="https://b.example",
+                                   asset_id=ASSET_B)]))
+        paths = self.committed()
+        self.assertEqual(len(paths), 1)
+        return paths[0]
+
+    def rewrite(self, path, record):
+        path.write_bytes(json.dumps(record, sort_keys=True,
+                                    separators=(",", ":"),
+                                    ensure_ascii=False).encode("utf-8"))
+
+    def to_legacy(self, path):
+        """Turn a fresh record into the v1 shape a pre-cutover producer wrote."""
+
+        record = json.loads(path.read_text())
+        transitions = []
+        for transition in record["transitions"]:
+            subject = alert._legacy_semantic_subject_id(
+                transition["program_key"], transition["asset_type"],
+                transition["value"])
+            transitions.append(dict(
+                transition, semantic_subject_id=subject,
+                transition_signature=alert._legacy_transition_signature(
+                    subject, transition["fact_type"],
+                    transition["old_status"], transition["new_status"])))
+        record["handoff_schema_version"] = 1
+        record["transitions"] = transitions
+        self.rewrite(path, record)
+        return record
+
+    # ------------------------------------------------- historical replay
+
+    def test_an_acknowledged_v1_handoff_is_skipped_and_changes_nothing(self):
+        path = self.make_record()
+        summary, _ = self.cycle()
+        self.assertEqual(summary["handoff_consumed"], 1)
+        before_occurrences = {p: p.read_bytes() for p in self.occurrences()}
+        before_subjects = {p: p.read_bytes()
+                           for p in sorted((self.dry / "subjects").glob("*.json"))}
+
+        # The same transition, now wearing the historical identity: exactly the
+        # shape the cutover leaves behind.
+        self.to_legacy(path)
+        later, previews = self.cycle()
+        self.assertEqual(later["handoff_already_acknowledged"], 1)
+        self.assertEqual(later[worker.DECISION_WOULD_SUBMIT], 0)
+        self.assertEqual(previews, [])
+        self.assertEqual({p: p.read_bytes() for p in self.occurrences()},
+                         before_occurrences)
+        self.assertEqual({p: p.read_bytes()
+                          for p in sorted((self.dry / "subjects").glob("*.json"))},
+                         before_subjects)
+
+    def test_an_unacknowledged_v1_handoff_fails_closed(self):
+        path = self.make_record()
+        self.to_legacy(path)
+        with self.assertRaises(worker.AlertWorkerError) as raised:
+            self.cycle()
+        self.assertEqual(str(raised.exception),
+                         worker.REASON_V1_NOT_ACCOUNTED_FOR)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(list((self.dry / "subjects").glob("*.json")), [])
+
+    # ------------------------------------------------------- v2 strictness
+
+    def test_a_malformed_v2_identity_fails_closed(self):
+        path = self.make_record()
+        record = json.loads(path.read_text())
+        broken = dict(record)
+        broken["transitions"] = [
+            dict(t, semantic_subject_id="0" * 64) for t in record["transitions"]]
+        self.rewrite(path, broken)
+        with self.assertRaises(worker.AlertWorkerError) as raised:
+            self.cycle()
+        self.assertEqual(str(raised.exception),
+                         worker.REASON_MALFORMED_V2_IDENTITY)
+        self.assertEqual(self.records(), [])
+
+    def test_a_tampered_signature_also_fails_closed(self):
+        path = self.make_record()
+        record = json.loads(path.read_text())
+        self.rewrite(path, dict(record, transitions=[
+            dict(t, transition_signature="f" * 64)
+            for t in record["transitions"]]))
+        with self.assertRaises(worker.AlertWorkerError):
+            self.cycle()
+        self.assertEqual(self.records(), [])
+
+    def test_an_unknown_handoff_schema_version_fails_closed(self):
+        path = self.make_record()
+        record = json.loads(path.read_text())
+        self.rewrite(path, dict(record, handoff_schema_version=3))
+        with self.assertRaises(handoff_module().HandoffError):
+            self.cycle()
+
+    # ----------------------------------------------------- occurrence shape
+
+    def test_a_new_occurrence_is_version_two_with_generic_identity(self):
+        self.make_record()
+        self.cycle()
+        record = self.records()[0]
+        self.assertEqual(record["dry_run_schema_version"], 2)
+        self.assertEqual(
+            record["occurrence_id"],
+            self.gate().occurrence_id(record["semantic_subject_id"],
+                                      record["occurrence_seq"],
+                                      record["transition_signature"]))
+        self.assertNotEqual(
+            record["occurrence_id"],
+            alert._legacy_occurrence_id(record["semantic_subject_id"],
+                                        record["occurrence_seq"],
+                                        record["transition_signature"]))
+
+    def test_add_remove_add_gives_one_subject_three_sequences(self):
+        pair = (self.scope([one()]),
+                self.scope([one(), one(value="https://b.example",
+                                       asset_id=ASSET_B)]))
+        self.write_pair(*pair)
+        self.cycle()
+        self.write_pair(pair[1], pair[0])
+        self.cycle()
+        self.write_pair(*pair)
+        self.cycle()
+        subject = alert.semantic_subject_id(
+            alert.canonical_program_key(UUID_A), "Url", "https://b.example")
+        sequences = sorted(int(path.stem) for path in
+                           (self.dry / "occurrences" / subject).glob("*.json"))
+        self.assertEqual(sequences, [1, 2, 3])
+
+    def gate(self):
+        import provider_delivery_gate
+        return provider_delivery_gate
+
+
+def handoff_module():
+    import provider_intigriti_handoff
+    return provider_intigriti_handoff
+
+
+class UnrepresentableConsumptionTests(WorkerFixture):
+    """Evidence the shared vocabulary cannot say opens nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.cycle()
+
+    def untiered(self):
+        return dict(one(), tier=None)
+
+    def test_an_unrepresentable_transition_opens_no_occurrence(self):
+        self.write_pair(self.scope([self.untiered()]),
+                        self.scope([one(tier="Tier 1")]))
+        summary, previews = self.cycle()
+        self.assertEqual(summary["handoff_consumed"], 1)
+        self.assertEqual(summary[worker.DECISION_WOULD_SUBMIT], 0)
+        self.assertEqual(summary["unrepresentable_transitions_skipped"], 1)
+        self.assertEqual(previews, [])
+        self.assertEqual(self.records(), [])
+
+    def test_a_mixed_handoff_delivers_only_what_it_can_say(self):
+        self.write_pair(
+            self.scope([self.untiered(), one(value="https://b.example",
+                                             asset_id=ASSET_B)]),
+            self.scope([one(tier="Tier 1"),
+                        one(value="https://b.example", asset_id=ASSET_B),
+                        one(value="https://c.example", asset_id=ASSET_C)]))
+        summary, previews = self.cycle()
+        self.assertEqual(summary[worker.DECISION_WOULD_SUBMIT], 1)
+        self.assertEqual(summary["unrepresentable_transitions_skipped"], 1)
+        self.assertEqual(len(previews), 1)
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.records()[0]["canonical_asset_value"],
+                         "https://c.example")
 
 
 class IsolationTests(WorkerFixture):
