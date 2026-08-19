@@ -849,6 +849,62 @@ class UnrepresentableConsumptionTests(WorkerFixture):
                          "https://c.example")
 
 
+class OccurrenceScopeEffectTests(WorkerFixture):
+    """The answer survives into the durable occurrence, identity untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self.cycle()  # adopt an empty cutover
+
+    def only(self, previous, current):
+        self.write_pair(previous, current)
+        self.cycle()
+        records = self.records()
+        self.assertEqual(len(records), 1)
+        return records[0]
+
+    def test_a_resolvable_tier_move_is_persisted_as_unchanged(self):
+        record = self.only(self.scope([one(tier="Tier 1")]),
+                           self.scope([one(tier="Tier 3")]))
+        self.assertEqual(record["fact_type"], alert.FACT_ASSET_TIER_CHANGED)
+        self.assertEqual(record["scope_effect"], alert.SCOPE_EFFECT_UNCHANGED)
+        self.assertIn(alert.OCC_TIER_SCOPE_UNCHANGED,
+                      record["rendered_preview"])
+
+    def test_an_uninterpretable_tier_move_is_persisted_as_unresolved(self):
+        record = self.only(self.scope([one(tier="Tier 4")]),
+                           self.scope([one(tier="Tier 5")]))
+        self.assertEqual(record["scope_effect"], alert.SCOPE_EFFECT_UNRESOLVED)
+        self.assertIn("scope effect unknown", record["rendered_preview"])
+
+    def test_a_status_move_is_persisted_as_entry(self):
+        record = self.only(self.scope([one(tier=api.OUT_OF_SCOPE_TIER)]),
+                           self.scope([one(tier="Tier 1")]))
+        self.assertEqual(record["scope_effect"], alert.SCOPE_EFFECT_ENTERED)
+
+    def test_the_occurrence_identity_is_the_generic_one_regardless(self):
+        record = self.only(self.scope([one(tier="Tier 1")]),
+                           self.scope([one(tier="Tier 3")]))
+        import provider_delivery_gate as gate
+        item = gate.fact(provider=gate.PROVIDER_INTIGRITI,
+                         canonical_program_key=alert.canonical_program_key(
+                             UUID_A),
+                         asset_type=record["asset_type"],
+                         canonical_value=record["canonical_asset_value"],
+                         fact_type=gate.FACT_ASSET_TIER_CHANGED,
+                         old_state=record["old_scope_status"],
+                         new_state=record["new_scope_status"])
+        self.assertEqual(record["semantic_subject_id"],
+                         gate.semantic_subject_id(item))
+        self.assertEqual(record["transition_signature"],
+                         gate.transition_signature(item))
+        self.assertEqual(
+            record["occurrence_id"],
+            gate.occurrence_id(record["semantic_subject_id"],
+                               record["occurrence_seq"],
+                               record["transition_signature"]))
+
+
 class IsolationTests(WorkerFixture):
     def test_the_worker_makes_no_provider_request(self):
         text = Path(worker.__file__).read_text(encoding="utf-8")

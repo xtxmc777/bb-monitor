@@ -213,6 +213,10 @@ def occurrence_record(transition, *, occurrence_seq, program, provenance,
         "program_key": transition["program_key"],
         "program_name": program.get("name"),
         "presence_context": PRESENCE_UNAVAILABLE,
+        # What the comparison found this change did to the in/out answer.
+        # Carried rather than re-derived: by the time anybody reads this, the
+        # two scope artifacts it came from may be gone.
+        "scope_effect": transition["scope_effect"],
         "provenance": provenance,
         "provider": alert.PROVIDER,
         "rendered_preview": rendered,

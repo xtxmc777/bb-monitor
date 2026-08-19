@@ -1098,18 +1098,23 @@ class OccurrenceRenderingTests(unittest.TestCase):
                                   "now out of scope", "entry into scope",
                                   "movement out of scope"))
 
-    def test_an_interpretable_tier_move_also_asserts_no_in_out_answer(self):
-        """Tier 1 -> Tier 3 keeps its in/out answer, and the occurrence does
-        not carry it: ``plan_occurrences`` passes tier strings and nothing
-        else, so claiming one here would be inference, not evidence."""
+    def test_a_resolvable_tier_move_says_the_answer_did_not_change(self):
+        """Tier 1 -> Tier 3 keeps a readable in/out answer, and now says so.
+
+        The comparison already knew this; the occurrence used to throw it away
+        and report "unknown" for a move it had positively resolved.
+        """
 
         transition = self.only(scope([one(tier="Tier 1")]),
                                scope([one(tier="Tier 3")]))
+        self.assertEqual(transition["scope_effect"],
+                         alert.SCOPE_EFFECT_UNCHANGED)
         self.assertEqual(alert.occurrence_label(transition),
-                         alert.OCC_TIER_UNRESOLVED)
+                         alert.OCC_TIER_SCOPE_UNCHANGED)
         text = self.render(transition)
-        self.assertIn("scope effect unknown", text)
-        self.assert_absent(text, ("entered scope", "left scope"))
+        self.assertIn("in/out answer for this target is unchanged", text)
+        self.assert_absent(text, ("scope effect unknown", "entered scope",
+                                  "left scope"))
 
     def test_an_addition_on_an_uninterpretable_tier_is_unresolved(self):
         transition = self.only(
@@ -1162,6 +1167,154 @@ class OccurrenceRenderingTests(unittest.TestCase):
         self.assertEqual(list(parameters)[0], "transition")
         for forbidden in ("delta", "record", "changes", "counts"):
             self.assertNotIn(forbidden, parameters)
+
+
+class TierScopeEffectTests(unittest.TestCase):
+    """What a change did to the in/out answer survives to the occurrence."""
+
+    OPTIONS = {
+        "program_name": "Acme Programme",
+        "program_handle": "acme",
+        "confidentiality_level": "Registered",
+    }
+
+    def key(self):
+        return alert.canonical_program_key(UUID_A)
+
+    def only(self, before, after):
+        planned = alert.plan_occurrences(alert.compute_delta(before, after),
+                                         self.key())
+        self.assertEqual(len(planned), 1)
+        return planned[0]
+
+    def render(self, transition):
+        return alert.render_occurrence(transition, **self.OPTIONS)
+
+    # ------------------------------------------------------ the distinction
+
+    def test_a_resolvable_tier_move_is_recorded_as_unchanged(self):
+        transition = self.only(scope([one(tier="Tier 1")]),
+                               scope([one(tier="Tier 3")]))
+        self.assertEqual(transition["fact_type"], alert.FACT_ASSET_TIER_CHANGED)
+        self.assertEqual(transition["scope_effect"],
+                         alert.SCOPE_EFFECT_UNCHANGED)
+
+    def test_an_uninterpretable_tier_move_is_recorded_as_unresolved(self):
+        transition = self.only(scope([one(tier="Tier 4")]),
+                               scope([one(tier="Tier 5")]))
+        self.assertEqual(transition["fact_type"], alert.FACT_ASSET_TIER_CHANGED)
+        self.assertEqual(transition["scope_effect"],
+                         alert.SCOPE_EFFECT_UNRESOLVED)
+
+    def test_the_two_tier_cases_are_no_longer_the_same_occurrence_meaning(self):
+        resolvable = self.only(scope([one(tier="Tier 1")]),
+                               scope([one(tier="Tier 3")]))
+        unresolved = self.only(scope([one(tier="Tier 4")]),
+                               scope([one(tier="Tier 5")]))
+        self.assertNotEqual(alert.occurrence_label(resolvable),
+                            alert.occurrence_label(unresolved))
+
+    def test_a_status_move_records_entry_and_exit(self):
+        entering = self.only(scope([one(tier=api.OUT_OF_SCOPE_TIER)]),
+                             scope([one(tier="Tier 1")]))
+        leaving = self.only(scope([one(tier="Tier 1")]),
+                            scope([one(tier=api.OUT_OF_SCOPE_TIER)]))
+        self.assertEqual(entering["scope_effect"], alert.SCOPE_EFFECT_ENTERED)
+        self.assertEqual(leaving["scope_effect"], alert.SCOPE_EFFECT_LEFT)
+
+    def test_an_appearing_or_vanishing_record_makes_no_scope_claim(self):
+        added = self.only(
+            scope([one()]),
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]))
+        removed = self.only(
+            scope([one(), one(value="https://b.example", asset_id=ASSET_B)]),
+            scope([one()]))
+        for transition in (added, removed):
+            self.assertEqual(transition["scope_effect"],
+                             alert.SCOPE_EFFECT_NOT_APPLICABLE)
+
+    def test_every_scope_effect_is_reviewed_vocabulary(self):
+        cases = (
+            (scope([one(tier="Tier 1")]), scope([one(tier="Tier 3")])),
+            (scope([one(tier="Tier 4")]), scope([one(tier="Tier 5")])),
+            (scope([one(tier=api.OUT_OF_SCOPE_TIER)]), scope([one(tier="Tier 1")])),
+            (scope([one()]), scope([one(), one(value="https://b.example",
+                                               asset_id=ASSET_B)])),
+        )
+        for before, after in cases:
+            for transition in alert.plan_occurrences(
+                    alert.compute_delta(before, after), self.key()):
+                self.assertIn(transition["scope_effect"], alert.SCOPE_EFFECTS)
+
+    def test_an_unreviewed_scope_effect_is_refused(self):
+        with self.assertRaises(alert.IntigritiAlertError):
+            alert._transition(self.key(), "Url", "https://a.example",
+                              alert.FACT_ASSET_ADDED, None, api.SCOPE_IN,
+                              "probably_fine")
+
+    # ------------------------------------- the renderer reads it, not the tiers
+
+    def test_the_renderer_reads_the_field_and_not_the_tier_names(self):
+        """Same tier strings, opposite answers, different meaning.
+
+        If the label came from the text, flipping only the recorded answer
+        would change nothing.
+        """
+
+        transition = self.only(scope([one(tier="Tier 1")]),
+                               scope([one(tier="Tier 3")]))
+        flipped = dict(transition,
+                       scope_effect=alert.SCOPE_EFFECT_UNRESOLVED)
+        self.assertEqual(transition["old_status"], flipped["old_status"])
+        self.assertEqual(transition["new_status"], flipped["new_status"])
+        self.assertEqual(alert.occurrence_label(transition),
+                         alert.OCC_TIER_SCOPE_UNCHANGED)
+        self.assertEqual(alert.occurrence_label(flipped),
+                         alert.OCC_TIER_UNRESOLVED)
+        self.assertIn("scope effect unknown", self.render(flipped))
+
+    def test_a_tier_transition_without_a_reviewed_answer_fails_closed(self):
+        transition = self.only(scope([one(tier="Tier 1")]),
+                               scope([one(tier="Tier 3")]))
+        for broken in (dict(transition, scope_effect="whatever"),
+                       {k: v for k, v in transition.items()
+                        if k != "scope_effect"}):
+            with self.assertRaises(alert.IntigritiAlertError):
+                alert.occurrence_label(broken)
+
+    def test_an_unresolved_move_still_claims_nothing_about_scope(self):
+        text = self.render(self.only(scope([one(tier="Tier 4")]),
+                                     scope([one(tier="Tier 5")])))
+        for forbidden in ("entered scope", "left scope", "in scope",
+                          "out of scope", "now in", "now out"):
+            self.assertNotIn(forbidden, text.lower())
+
+    # --------------------------------------------------- identity is untouched
+
+    def test_the_field_moves_no_identity(self):
+        """It is not hashed, and the proof is that the gate never sees it."""
+
+        transition = self.only(scope([one(tier="Tier 1")]),
+                               scope([one(tier="Tier 3")]))
+        item = gate.fact(provider=gate.PROVIDER_INTIGRITI,
+                         canonical_program_key=self.key(), asset_type="Url",
+                         canonical_value="https://a.example",
+                         fact_type=gate.FACT_ASSET_TIER_CHANGED,
+                         old_state="Tier 1", new_state="Tier 3")
+        self.assertNotIn("scope_effect", item)
+        self.assertEqual(transition["semantic_subject_id"],
+                         gate.semantic_subject_id(item))
+        self.assertEqual(transition["transition_signature"],
+                         gate.transition_signature(item))
+        for effect in alert.SCOPE_EFFECTS:
+            moved = dict(transition, scope_effect=effect)
+            self.assertEqual(moved["semantic_subject_id"],
+                             transition["semantic_subject_id"])
+            self.assertEqual(
+                alert.occurrence_id(moved["semantic_subject_id"], 1,
+                                    moved["transition_signature"]),
+                alert.occurrence_id(transition["semantic_subject_id"], 1,
+                                    transition["transition_signature"]))
 
 
 class ContractTests(unittest.TestCase):

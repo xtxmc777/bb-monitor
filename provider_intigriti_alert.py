@@ -106,6 +106,30 @@ SCOPE_IN = "in_scope"
 SCOPE_OUT = "out_of_scope"
 KNOWN_SCOPE_STATUSES = (SCOPE_IN, SCOPE_OUT)
 
+# What one transition did to the in/out answer for its target.  The delta
+# already decides this and used to throw it away at the occurrence boundary:
+# an interpretable tier move and an uninterpretable one both arrived as a tier
+# fact carrying two tier strings, so the only honest thing a reader could be
+# told was "unknown" -- including for moves the comparison had positively
+# resolved.  Carrying the answer is the whole point of this field, and it
+# exists so nothing downstream ever has to guess scope from a tier name.
+SCOPE_EFFECT_ENTERED = "entered_scope"
+SCOPE_EFFECT_LEFT = "left_scope"
+SCOPE_EFFECT_UNCHANGED = "unchanged"
+SCOPE_EFFECT_UNRESOLVED = "unresolved"
+# A record appearing or vanishing is not a movement of an answer: there was no
+# previous answer, or there is no current one.  Saying "unchanged" there would
+# be a claim; saying nothing at all would leave the field's absence to mean two
+# different things.
+SCOPE_EFFECT_NOT_APPLICABLE = "not_applicable"
+SCOPE_EFFECTS = (
+    SCOPE_EFFECT_ENTERED,
+    SCOPE_EFFECT_LEFT,
+    SCOPE_EFFECT_NOT_APPLICABLE,
+    SCOPE_EFFECT_UNCHANGED,
+    SCOPE_EFFECT_UNRESOLVED,
+)
+
 TARGETING_DELTAS = (
     DELTA_ADDED,
     DELTA_REMOVED,
@@ -727,25 +751,37 @@ def plan_occurrences(delta, program_key):
         if klass in DESCRIPTIVE_DELTAS:
             continue
         if klass in (DELTA_TIER_CHANGED, DELTA_TIER_UNRESOLVED):
-            planned.append(_transition(program_key, change["asset_type"],
-                                       change["value"],
-                                       FACT_ASSET_TIER_CHANGED,
-                                       change["old_tier"], change["new_tier"]))
+            # ``DELTA_TIER_CHANGED`` is only produced when both sides of the
+            # comparison carried an in/out answer we can read *and* those
+            # answers agreed; anything else already arrived as unresolved.  So
+            # the distinction is decided here, once, by the comparison that
+            # made it -- never later from the tier strings.
+            planned.append(_transition(
+                program_key, change["asset_type"], change["value"],
+                FACT_ASSET_TIER_CHANGED, change["old_tier"],
+                change["new_tier"],
+                SCOPE_EFFECT_UNCHANGED if klass == DELTA_TIER_CHANGED
+                else SCOPE_EFFECT_UNRESOLVED))
             continue
         if klass == DELTA_ADDED:
             planned.append(_transition(program_key, change["asset_type"],
                                        change["value"], FACT_ASSET_ADDED,
-                                       None, change["new_status"]))
+                                       None, change["new_status"],
+                                       SCOPE_EFFECT_NOT_APPLICABLE))
         elif klass == DELTA_REMOVED:
             planned.append(_transition(program_key, change["asset_type"],
                                        change["value"], FACT_ASSET_REMOVED,
-                                       change["old_status"], None))
+                                       change["old_status"], None,
+                                       SCOPE_EFFECT_NOT_APPLICABLE))
         elif klass == DELTA_STATUS_CHANGED:
             planned.append(_transition(program_key, change["asset_type"],
                                        change["value"],
                                        FACT_ASSET_STATUS_CHANGED,
                                        change["old_status"],
-                                       change["new_status"]))
+                                       change["new_status"],
+                                       _status_scope_effect(
+                                           change["old_status"],
+                                           change["new_status"])))
         elif klass in (DELTA_VALUE_CHANGED, DELTA_TYPE_CHANGED):
             # There is no stable single subject under a type or value change.
             # The subject *is* (type, value), so moving either half means one
@@ -756,10 +792,12 @@ def plan_occurrences(delta, program_key):
                                        change["previous_asset_type"],
                                        change["previous_value"],
                                        FACT_ASSET_REMOVED,
-                                       change["old_status"], None))
+                                       change["old_status"], None,
+                                       SCOPE_EFFECT_NOT_APPLICABLE))
             planned.append(_transition(program_key, change["asset_type"],
                                        change["value"], FACT_ASSET_ADDED,
-                                       None, change["new_status"]))
+                                       None, change["new_status"],
+                                       SCOPE_EFFECT_NOT_APPLICABLE))
     unique = {}
     for item in planned:
         # Deliverable transitions are identified by what they assert; the rest
@@ -776,15 +814,34 @@ def plan_occurrences(delta, program_key):
     return [unique[key] for key in sorted(unique)]
 
 
-def _transition(program_key, asset_type, value, fact_type, old, new):
+def _status_scope_effect(old, new):
+    """Only a comparison of two readable answers may name entry or exit."""
+
+    if old == SCOPE_OUT and new == SCOPE_IN:
+        return SCOPE_EFFECT_ENTERED
+    if old == SCOPE_IN and new == SCOPE_OUT:
+        return SCOPE_EFFECT_LEFT
+    raise IntigritiAlertError("status change is not an interpretable scope move")
+
+
+def _transition(program_key, asset_type, value, fact_type, old, new,
+                scope_effect):
     """One durable fact, or one bounded admission that it cannot be said.
 
     The gate is asked once and its answer decides which.  A refusal is caught
     here, at the narrowest possible boundary, so one target the shared
     vocabulary cannot express costs exactly itself: every other transition of
     the same programme, and every other programme in the sweep, is unaffected.
+
+    ``scope_effect`` is carried, never derived here: what a change did to the
+    in/out answer is the comparison's finding, and this layer only writes it
+    down.  It is outside every identity on purpose -- see ``_transition``'s
+    caller for how it is decided, and note that adding it moves no subject,
+    signature or occurrence id.
     """
 
+    if scope_effect not in SCOPE_EFFECTS:
+        raise IntigritiAlertError("scope effect is not a reviewed value")
     common = {
         "asset_type": asset_type,
         "fact_type": fact_type,
@@ -792,6 +849,7 @@ def _transition(program_key, asset_type, value, fact_type, old, new):
         "old_status": old,
         "program_key": program_key,
         "provider": PROVIDER,
+        "scope_effect": scope_effect,
         "value": value,
     }
     try:
@@ -964,6 +1022,7 @@ OCC_ABSENT_UNRESOLVED = "TARGET_RECORD_ABSENT_FROM_DOCUMENT_SCOPE_UNRESOLVED"
 OCC_ENTERED_SCOPE = "TARGET_ENTERED_SCOPE"
 OCC_LEFT_SCOPE = "TARGET_LEFT_SCOPE"
 OCC_TIER_UNRESOLVED = "TARGET_TIER_CHANGED_SCOPE_EFFECT_UNRESOLVED"
+OCC_TIER_SCOPE_UNCHANGED = "TARGET_TIER_CHANGED_SCOPE_UNCHANGED"
 
 OCCURRENCE_LABELS = (
     OCC_ABSENT_UNRESOLVED,
@@ -974,6 +1033,7 @@ OCCURRENCE_LABELS = (
     OCC_ADDED_UNRESOLVED,
     OCC_ENTERED_SCOPE,
     OCC_LEFT_SCOPE,
+    OCC_TIER_SCOPE_UNCHANGED,
     OCC_TIER_UNRESOLVED,
 )
 
@@ -990,12 +1050,19 @@ def occurrence_label(transition):
         raise IntigritiAlertError("fact type is unsupported")
     old, new = transition["old_status"], transition["new_status"]
     if fact == FACT_ASSET_TIER_CHANGED:
-        # ``plan_occurrences`` carries tier strings here and no in/out answer,
-        # so this layer has none to give.  Both the interpretable tier move and
-        # the uninterpretable one arrive identically, and guessing which is
-        # which from the strings would be exactly the inference this whole
-        # module refuses to make.
-        return OCC_TIER_UNRESOLVED
+        # Read, not inferred.  The comparison decided whether this tier move
+        # left the in/out answer readable and unchanged, and that decision
+        # travels on the transition; reading the tier names to guess it is
+        # exactly what this layer refuses to do.  An unreviewed or missing
+        # answer is refused rather than defaulted, because defaulting either
+        # way is a claim.
+        effect = transition.get("scope_effect")
+        if effect == SCOPE_EFFECT_UNCHANGED:
+            return OCC_TIER_SCOPE_UNCHANGED
+        if effect == SCOPE_EFFECT_UNRESOLVED:
+            return OCC_TIER_UNRESOLVED
+        raise IntigritiAlertError("tier transition carries no reviewed scope "
+                                  "effect")
     if fact == FACT_ASSET_ADDED:
         return {SCOPE_IN: OCC_ADDED_IN_SCOPE,
                 SCOPE_OUT: OCC_ADDED_OUT_OF_SCOPE}.get(new, OCC_ADDED_UNRESOLVED)
@@ -1046,6 +1113,10 @@ def _occurrence_meaning(label, transition):
                 "out-of-scope tier: this is movement out of scope.")
     old = transition["old_status"] or "(no tier)"
     new = transition["new_status"] or "(no tier)"
+    if label == OCC_TIER_SCOPE_UNCHANGED:
+        return (f"Provider tier changed from {old} to {new}. The provider's "
+                f"in/out answer for this target is unchanged; only the tier "
+                f"moved.")
     return (f"Provider tier changed from {old} to {new}. This occurrence "
             f"carries no in/out answer — scope effect unknown.")
 
