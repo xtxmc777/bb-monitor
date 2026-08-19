@@ -708,6 +708,10 @@ def _fetch_bounded(url, *, jar_path, body_path, spool, max_bytes, label,
         )
         if observed is not None:
             transport.update(observed)
+        # Recorded whether or not it parsed, and after the update so a report
+        # can never set it: "no metadata" and "metadata saying nothing" are
+        # different answers, and only this flag separates them downstream.
+        transport["report_parsed"] = observed is not None
 
     if byte_count > max_bytes or outcome.returncode == 63:
         return "body_too_large", http_code, byte_count

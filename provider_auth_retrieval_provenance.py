@@ -91,6 +91,73 @@ CLASS_UNKNOWN = "UNKNOWN-NEEDS-REVIEW"
 # container the normalizer has a reviewed contract for, and it is the only
 # entry any registry has earned so far.
 REVIEWED_CONTRACT_PATHS = ("data.scope",)
+
+# The name recorded in place of an unreviewed mapping key.  Not a redaction
+# marker: it is the whole name that is kept, because at these locations the
+# key *is* provider data rather than schema.
+DYNAMIC_KEY_NAME = "<dynamic>"
+
+# The (container, key) pairs whose key name is a reviewed structural fact and
+# may therefore be recorded literally.  Everything else collapses to
+# `DYNAMIC_KEY_NAME`.
+#
+# Container membership alone is not enough, and that was a real defect: with a
+# container-level allowlist a hostile key sitting *directly* in a reviewed
+# container -- `data["alice@example.com"]` -- would be recorded verbatim, and
+# so would every unreviewed sibling of a reviewed field.  Being in a reviewed
+# neighbourhood says nothing about a key.  Only the pair does.
+#
+# Nor is this a rule about how a name looks.  A lexical test -- "an identifier
+# or a small number is structure" -- is exactly what the observed document
+# defeats: `data.scope[].rewardRangeData` is keyed "1".."5".
+#
+# Every name below is a string literal the *pinned* adapter (toolkit 26400ba)
+# reads at that exact location.  The pin is the boundary on purpose: a later,
+# uncommitted toolkit revision carries wider observed-field sets, and a
+# contract may only lean on the code the running system is pinned to.
+#
+#   ""                 require_field(document, "data", (dict,))
+#   "data"             require_field(data, "scope", (list,))
+#   "data.scope[]"     require_field(group, "inScope"/"id"/"name"/"targets")
+#   ".targets[]"       TARGET_FIELDS, "verified against a real brief"
+#   the nested object  NESTED_IGNORED_FIELDS names "sortOrder"; the adapter's
+#                      reviewed note names "id" as the field kept deliberately
+#
+# Everything else in the brief -- including group fields such as
+# `rewardRangeData`, and every top-level field but `data` -- is unreviewed at
+# the pin and is therefore not named here.  Promotion is a reviewed decision
+# and one line; it is deliberately not something this module infers.
+REVIEWED_STRUCTURAL_KEYS = {
+    "": frozenset({"data"}),
+    "data": frozenset({"scope"}),
+    "data.scope[]": frozenset({"id", "inScope", "name", "targets"}),
+    "data.scope[].targets[]": frozenset({
+        "category",
+        "description",
+        "engagementBriefTargetGroupTarget",
+        "id",
+        "ipAddress",
+        "name",
+        "sortOrder",
+        "uri",
+    }),
+    "data.scope[].targets[].engagementBriefTargetGroupTarget": frozenset(
+        {"id", "sortOrder"}
+    ),
+}
+
+# What the shape block's key names mean.  Declared positively inside the
+# artifact so that an artifact written before this containment existed -- every
+# Phase B artifact -- is distinguishable from one written after it by reading
+# the artifact alone, rather than by noticing which fields are missing.
+#
+#   absent  ->  document-shape-v1: every object key recorded literally, at
+#               every depth, and `same_request_observed` carries no
+#               `transport_report_parsed` (so a null content type there is
+#               ambiguous between "no header" and "no readable report").
+#   this    ->  reviewed-key containment, and that ambiguity resolved.
+DOCUMENT_SHAPE_CONTRACT = "bugcrowd-document-shape-v2"
+
 # Deliberately empty.  ``isLoggedIn`` looked like the obvious first entry --
 # this repository already reads it -- but reading a field is not reviewing it,
 # and it is read as *authentication evidence* by the auth probe rather than as
@@ -205,6 +272,17 @@ def _name_matches(path, name):
     )
 
 
+def _recorded_keys(container, mapping):
+    """The key names of one object, as this artifact is allowed to record them."""
+
+    allowed = REVIEWED_STRUCTURAL_KEYS.get(container, frozenset())
+    names = set()
+    for key in mapping:
+        text = str(key)
+        names.add(_bounded_name(text) if text in allowed else DYNAMIC_KEY_NAME)
+    return sorted(names)
+
+
 def document_shape(document):
     """Every location in the document, as names, types and counts.
 
@@ -232,16 +310,34 @@ def document_shape(document):
             if len(keys) > MAX_KEYS_PER_OBJECT:
                 truncated["keys"] = True
                 keys = keys[:MAX_KEYS_PER_OBJECT]
+            # Looked up per container, then decided per key.  Membership is
+            # the whole test; nothing about how a key is *spelled* takes part,
+            # and being a sibling of a reviewed field earns a key nothing.
+            allowed = REVIEWED_STRUCTURAL_KEYS.get(path, frozenset())
             for key in keys:
-                child_path = f"{path}.{_bounded_name(key)}" if path else _bounded_name(key)
+                literal = key in allowed
+                name = _bounded_name(key) if literal else DYNAMIC_KEY_NAME
+                child_path = f"{path}.{name}" if path else name
                 record = fields.setdefault(child_path, {
                     "classification": classify(child_path),
+                    # In memory only, and never serialised: the artifact
+                    # carries the count these produce, never the keys.
+                    "dynamic_keys": set(),
                     "kinds": set(),
-                    "name": _bounded_name(key),
-                    "name_matches": _name_matches(child_path, str(key)),
+                    "name": name,
+                    # A suppressed name is not matched either.  Reporting that
+                    # a collapsed key matched the "personal_data" group would
+                    # leak the one bit the collapse exists to withhold.
+                    "name_matches": (_name_matches(child_path, key) if literal
+                                     else []),
                     "occurrences": 0,
                     "path": child_path,
                 })
+                if not literal:
+                    if len(record["dynamic_keys"]) < MAX_KEYS_PER_OBJECT:
+                        record["dynamic_keys"].add(key)
+                    else:
+                        truncated["keys"] = True
                 record["kinds"].add(structural_kind(value[key]))
                 record["occurrences"] += 1
                 walk(value[key], child_path, depth + 1)
@@ -249,6 +345,7 @@ def document_shape(document):
             child_path = f"{path}[]"
             record = fields.setdefault(child_path, {
                 "classification": classify(child_path),
+                "dynamic_keys": set(),
                 "kinds": set(),
                 "name": "[]",
                 "name_matches": [],
@@ -267,6 +364,10 @@ def document_shape(document):
         record = fields[path]
         ordered.append({
             "classification": record["classification"],
+            # Zero everywhere a name was kept.  Non-zero is the bounded
+            # structural residue of the names that were not: how many distinct
+            # provider-controlled keys mapped through this location.
+            "dynamic_key_count": len(record["dynamic_keys"]),
             "name": record["name"],
             "name_matches": record["name_matches"],
             "occurrences": record["occurrences"],
@@ -281,8 +382,23 @@ def document_shape(document):
 
     return {
         "classification_counts": counts,
-        "data_keys": sorted(str(key) for key in data) if isinstance(data, dict) else [],
+        # Containment applies here too. These two lists are the same key names
+        # by another route, and a route that skipped the rule would be the
+        # whole leak again with a different field name on it.
+        "data_keys": (_recorded_keys("data", data) if isinstance(data, dict)
+                      else []),
+        "contract": DOCUMENT_SHAPE_CONTRACT,
         "data_present": "data" in document,
+        # Self-describing on purpose: a reader must be able to tell which
+        # levels kept literal key names without consulting this source file.
+        "dynamic_key_containment": {
+            "placeholder": DYNAMIC_KEY_NAME,
+            "reviewed_keys": {
+                container: sorted(names)
+                for container, names in sorted(REVIEWED_STRUCTURAL_KEYS.items())
+            },
+            "rule": "literal_iff_container_and_key_are_both_reviewed",
+        },
         "data_scope_present": isinstance(data, dict) and "scope" in data,
         "fields": ordered,
         "name_match_basis": {
@@ -290,7 +406,7 @@ def document_shape(document):
             "is_semantic_claim": False,
             "method": "name_match_only",
         },
-        "top_level_keys": sorted(str(key) for key in document),
+        "top_level_keys": _recorded_keys("", document),
         "truncated": dict(truncated),
         "values_persisted": False,
     }
@@ -314,6 +430,29 @@ def build(*, source_key, run_id, raw_response_sha256, body_bytes, transport,
     ``body_bytes`` must be the exact bytes validation ran on: the digest is
     recomputed here and refused on mismatch, so a race that swapped the spool
     file under us produces no artifact rather than a plausible wrong one.
+
+    THE BYTE BOUNDARY.  ``raw_response_sha256`` is ``SHA256(B)``, where:
+
+        B = the exact bytes present in the current-brief ``body_path`` after
+            the existing curl invocation has completed, and before validation
+            or normalization has run.
+
+    That is the whole definition, and it is deliberately about a file rather
+    than about a protocol.  What B is *not*:
+
+      * not the bytes on the wire -- curl has already undone chunked framing;
+      * not ``Content-Length`` -- that is a claim, this is a measurement;
+      * not a decompressed body.  The fetch sends no ``Accept-Encoding`` and
+        passes no ``--compressed``, so no content coding is negotiated and
+        none is claimed to have been reversed.  A test pins that argv.
+
+    The same B is hashed three times by three independent pieces of code --
+    here, in the collector's ``validate_body``, and in the toolkit normalizer
+    whose digest lands in the Observation Store receipt as ``raw_sha256`` --
+    and all three agree because the toolkit reads the same file with
+    ``read_bytes()`` and a strict UTF-8 decode, which round-trips byte for
+    byte.  One definition, three computations; the equality is what lets this
+    artifact be joined to a receipt, and a test pins it.
     """
 
     if not isinstance(body_bytes, (bytes, bytearray)):
@@ -331,6 +470,8 @@ def build(*, source_key, run_id, raw_response_sha256, body_bytes, transport,
 
     status = transport.get("http_status")
     redirects = transport.get("redirect_count")
+    # Fail-closed: absent means "we cannot say it parsed", never "it did".
+    report_parsed = transport.get("report_parsed") is True
 
     return {
         # Existence of this file says a document was retrieved and locally
@@ -369,6 +510,15 @@ def build(*, source_key, run_id, raw_response_sha256, body_bytes, transport,
             "raw_response_sha256": raw_response_sha256,
             "redirect_count": (redirects if isinstance(redirects, int)
                                and not isinstance(redirects, bool) else None),
+            # Which question a null answers.  False means curl's own transfer
+            # report did not parse, so every measured field below is absent
+            # because we could not read it; true means the fields are what the
+            # transport actually reported -- and a null `content_type` beside
+            # a true here is the response genuinely carrying no such header.
+            # Without this the two are indistinguishable, and a section
+            # labelled MEASURED-SAME-REQUEST must not be ambiguous about
+            # whether it measured anything.
+            "transport_report_parsed": report_parsed,
         },
     }
 
@@ -410,6 +560,37 @@ def artifact_path(provenance_root, *, source_key, run_id):
             / f"{run_id}.json")
 
 
+def _published_payload(path):
+    """The bytes already published at ``path``, or None if nothing is.
+
+    Refuses anything that is not a regular file, so a symlink planted at the
+    artifact path is an error rather than a redirection.
+    """
+
+    try:
+        status = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise ProvenanceError("provenance artifact path is not a regular file")
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ProvenanceError("existing artifact is unreadable") from exc
+
+
+def _settle(path, payload):
+    """What an already-occupied artifact path means.  Never overwrites."""
+
+    existing = _published_payload(path)
+    if existing == payload:
+        # Nothing to do, deliberately. Rewriting identical bytes would still
+        # move the file, and there is no reason to move evidence.
+        return WRITE_IDEMPOTENT, path
+    raise ProvenanceCollision(
+        "a different artifact already exists for this source and run")
+
+
 def write(provenance_root, document, *, source_key, run_id):
     """Atomic, bounded, private, and immutable once written.
 
@@ -427,6 +608,15 @@ def write(provenance_root, document, *, source_key, run_id):
     A byte-identical rewrite is the ordinary case for a retried run and is
     treated as success without touching the file at all, so a retry cannot
     change an inode, a timestamp, or the bytes a reader already trusted.
+
+    Publication is ``os.link``, never ``os.replace``.  ``replace`` overwrites
+    unconditionally, which makes "never overwrite" a property of the check
+    that runs before it rather than of the operation itself -- and a check
+    followed by an overwriting syscall is a race with a silent loser.
+    ``link`` fails with ``EEXIST`` in the kernel, so no interleaving of any
+    number of writers can replace a published artifact.  The pre-check that
+    remains is only an optimisation: it lets the ordinary repeated run answer
+    IDEMPOTENT without serialising a temporary file first.
     """
 
     path = artifact_path(provenance_root, source_key=source_key, run_id=run_id)
@@ -439,42 +629,46 @@ def write(provenance_root, document, *, source_key, run_id):
     if len(payload) > MAX_ARTIFACT_BYTES:
         raise ProvenanceError("provenance artifact exceeds its bound")
 
-    try:
-        status = path.lstat()
-    except FileNotFoundError:
-        status = None
-    else:
-        if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
-            raise ProvenanceError("provenance artifact path is not a regular file")
+    if _published_payload(path) is not None:
+        return _settle(path, payload)
 
-    if status is not None:
-        try:
-            existing = path.read_bytes()
-        except OSError as exc:
-            raise ProvenanceError("existing artifact is unreadable") from exc
-        if existing == payload:
-            # Nothing to do, deliberately. Rewriting identical bytes would
-            # still move the file, and there is no reason to move evidence.
-            return WRITE_IDEMPOTENT, path
-        raise ProvenanceCollision(
-            "a different artifact already exists for this source and run")
-
-    temporary = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    descriptor = os.open(
-        temporary,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
-        FILE_MODE,
+    # Random rather than only the pid: a stale temporary left by a killed
+    # process whose pid was later reused would otherwise make every future
+    # attempt fail on O_EXCL until something collected it.
+    temporary = path.with_name(
+        f".{path.name}.tmp.{os.getpid()}.{os.urandom(8).hex()}"
     )
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, FILE_MODE)
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            FILE_MODE,
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                # Durable *before* it is reachable under its real name, so a
+                # crash can leave an unnamed temporary but never a published
+                # artifact with unwritten bytes.
+                os.fsync(handle.fileno())
+            os.chmod(temporary, FILE_MODE)
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                # Someone published between the pre-check and here. Their
+                # artifact stands; ours is discarded.
+                return _settle(path, payload)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    except (ProvenanceError, ProvenanceCollision):
         raise
+    except OSError as exc:
+        # Includes a filesystem that cannot hard-link. There is deliberately
+        # no fallback: an unconditional rename would restore exactly the
+        # overwrite this function exists to make impossible, so the write
+        # fails and the caller reports provenance FAILED.
+        raise ProvenanceError("provenance artifact could not be published") from exc
 
     directory = os.open(path.parent, os.O_RDONLY)
     try:

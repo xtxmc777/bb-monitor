@@ -529,9 +529,21 @@ def _outcome_counts(outcomes):
             if key is not None:
                 rejections[key] = rejections.get(key, 0) + 1
 
+    # A separate axis from the reason histogram, and deliberately so: these
+    # count what happened to the *shadow* artifact, which cannot fail an
+    # observation. Without it a run in which every provenance write failed
+    # would report exactly like one in which every write succeeded, and the
+    # only way to tell them apart would be counting files on the host.
+    provenance = {}
+    for row in outcomes:
+        state = row["provenance"]
+        provenance[state] = provenance.get(state, 0) + 1
+
     return {
         "normalizer_rejection_reason_counts": rejections,
         "observed_count": observed,
+        # Closed set, counts only. No slug, no path, no artifact identity.
+        "provenance_state_counts": provenance,
         "source_failed_count": len(outcomes) - observed,
         "source_failed_reason_counts": reasons,
     }
@@ -619,6 +631,14 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                     # Authentication demonstrably still works, so this
                     # failure belongs to the program. It stays an ordinary
                     # per-program outcome and the batch carries on.
+            provenance_state = result.get(
+                "provenance", _collector.PROVENANCE_NOT_REQUESTED
+            )
+            if provenance_state not in _collector.PROVENANCE_STATES:
+                # Same rule the status and the reason code already follow: a
+                # value outside the reviewed set is a contract change, not a
+                # new string to pass through into a bounded report.
+                raise CycleError("collector returned an unreviewed provenance state")
             outcomes.append(
                 {
                     "canonical_slug": record["canonical_slug"],
@@ -629,6 +649,10 @@ def _collect_batch(batch, outcomes, progress, *, account_alias, paths,
                     "reason_code": reason_code,
                     "normalizer_reason": normalizer_reason,
                     "normalizer_subreason": normalizer_subreason,
+                    # Never read by rotation, by retry selection, or by any
+                    # decision to make a request. It is reported and nothing
+                    # else, which is what keeps a provenance failure fail-open.
+                    "provenance": provenance_state,
                 }
             )
 

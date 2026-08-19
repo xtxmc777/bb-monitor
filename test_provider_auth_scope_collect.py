@@ -158,6 +158,15 @@ def main():
         # learn these values from this request. A scenario that says nothing
         # gets curl's own behaviour: an empty content type is what curl emits
         # when the response carried no Content-Type header.
+        override = spec.get('write_out_override')
+
+        if override is not None:
+            # A transfer report the collector cannot parse. Used to separate
+            # "no Content-Type header" from "no readable report at all".
+            sys.stdout.write(override.replace(chr(92) + 'n', chr(10)))
+
+            return
+
         fmt = argv[argv.index('--write-out') + 1]
         values = {
             'http_code': '%03d' % status,
