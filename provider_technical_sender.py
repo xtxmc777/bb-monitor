@@ -113,7 +113,9 @@ def drain(root, send):
         except Exception as exc:
             summary["failed"] += 1
             summary["pending"] += 1
-            failures.append({"event_id": record["event_id"],
+            # Reported by occurrence: two deliveries can share a transition
+            # signature, and only one of them is the one that failed.
+            failures.append({"occurrence_id": record["occurrence_id"],
                              "reason": type(exc).__name__})
             continue
         # The gap between the line above and the line below is the whole of the
