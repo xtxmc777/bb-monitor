@@ -87,6 +87,26 @@ MAX_HANDOFF_CHANGES = 2000
 # anything durable happened downstream.
 MAX_HANDOFF_RECORDS = 1000
 
+# Pruning is the one thing that can make an already-used per-programme sequence
+# look unused.  The sequence is derived by scanning surviving records, and
+# pruning is what stops them surviving: ADD -> REMOVE -> ADD then returns a
+# programme to a state it held before, the third comparison is byte-identical
+# to the first, and with the first gone the third inherits its number and its
+# ``transition_id``.  That is exactly the recurrence collapse the sequence
+# exists to prevent, and an integration run reproduced it -- a re-added target
+# delivered nothing and had its evidence released.
+#
+# So the number that was used is remembered where pruning cannot reach it.  One
+# small file per programme, named by the programme's own uuid and carrying its
+# full key to be checked on read: the same one-file-per-record shape as
+# everything else here, and no shared file two writers could lose an update on.
+# It answers exactly one question -- what has this programme already used --
+# and is never consulted for anything else.
+HIGH_WATER_DIRECTORY = "high-water"
+HIGH_WATER_SCHEMA_VERSION = 1
+HIGH_WATER_FIELDS = ("high_water_schema_version", "program_key",
+                     "program_transition_seq")
+
 RECORD_FIELDS = (
     "account_alias",
     "changes",
@@ -186,6 +206,83 @@ def count(state_root):
         if path.is_dir():
             total += sum(1 for _ in path.glob("*.json"))
     return total
+
+
+def _high_water_path(state_root, program_key, *, create=False):
+    provider, _, identity = str(program_key).partition(":")
+    if provider != alert.PROVIDER or not alert.UUID_RE.match(identity):
+        raise HandoffError("program key is not an Intigriti key")
+    path = Path(state_root) / HANDOFF_DIRECTORY / HIGH_WATER_DIRECTORY
+    if create:
+        path.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+        for element in (path, path.parent):
+            if stat.S_IMODE(element.stat().st_mode) != DIR_MODE:
+                element.chmod(DIR_MODE)
+    return path / f"{identity}.json"
+
+
+def read_high_water(state_root, program_key):
+    """The highest sequence this programme has ever used.  Zero if none."""
+
+    path = _high_water_path(state_root, program_key)
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        raise HandoffError("sequence high water is unreadable") from exc
+    try:
+        document = json.loads(payload.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise HandoffError("sequence high water is not strict JSON") from exc
+    if not isinstance(document, dict) or set(document) != set(HIGH_WATER_FIELDS):
+        raise HandoffError("sequence high water schema mismatch")
+    if document["high_water_schema_version"] != HIGH_WATER_SCHEMA_VERSION:
+        raise HandoffError("sequence high water version mismatch")
+    if document["program_key"] != program_key:
+        raise HandoffError("sequence high water is of another programme")
+    sequence = document["program_transition_seq"]
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+        raise HandoffError("sequence high water is not a sequence")
+    return sequence
+
+
+def advance_high_water(state_root, program_key, sequence):
+    """Remember a used sequence.  Monotonic, idempotent, never decreasing.
+
+    Running it again with the same number, or with a smaller one, leaves the
+    file exactly as it was -- which is what makes a repeated prune free and a
+    partially completed one safe to finish.
+    """
+
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+        raise HandoffError("sequence high water is not a sequence")
+    current = read_high_water(state_root, program_key)
+    if sequence <= current:
+        return current
+    path = _high_water_path(state_root, program_key, create=True)
+    document = {
+        "high_water_schema_version": HIGH_WATER_SCHEMA_VERSION,
+        "program_key": program_key,
+        "program_transition_seq": sequence,
+    }
+    temporary = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(_canonical(document))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    os.replace(temporary, path)
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return sequence
 
 
 def read_record(path):
@@ -438,7 +535,11 @@ def record_transition(state_root, *, program_id, program_key, account_alias,
         # making room means deleting evidence that may never have been
         # delivered.  Hold instead, loudly.
         raise HandoffCapacityExhausted(CAPACITY_EXHAUSTED)
-    program_sequence = (latest or {}).get("program_transition_seq", 0) + 1
+    # The scan answers "what is still here"; the high water answers "what has
+    # been here".  A recurrence must be numbered after both, or pruning would
+    # hand it an identity that already belongs to something else.
+    program_sequence = max((latest or {}).get("program_transition_seq", 0),
+                           read_high_water(state_root, program_key)) + 1
     record = build_record(
         program_id=program_id, program_key=program_key,
         account_alias=account_alias, previous_scope=previous_scope,
@@ -467,12 +568,35 @@ def prune(state_root, *, acknowledged):
         raise HandoffError("acknowledged transitions must be a set")
     if not acknowledged:
         return 0
-    removed = 0
-    for path in _both(state_root):
-        if not path.is_dir():
+
+    # Decide first, remember second, delete third.  The order is the whole
+    # correctness argument: once a record is gone, the sequence it used is only
+    # knowable from the high water, so the high water has to be durable before
+    # the record stops being.
+    eligible = []
+    highest = {}
+    for directory in _both(state_root):
+        if not directory.is_dir():
             continue
-        for entry in path.glob("*.json"):
-            if entry.stem in acknowledged:
-                entry.unlink(missing_ok=True)
-                removed += 1
+        for entry in sorted(directory.glob("*.json")):
+            if entry.stem not in acknowledged:
+                continue
+            record = read_record(entry)
+            if record is None:
+                continue
+            eligible.append(entry)
+            key = record["program_key"]
+            highest[key] = max(highest.get(key, 0),
+                               record["program_transition_seq"])
+    if not eligible:
+        return 0
+    for key in sorted(highest):
+        # Raises rather than returning short: a high water that could not be
+        # written means nothing may be deleted, because deleting it would make
+        # a used sequence look free.
+        advance_high_water(state_root, key, highest[key])
+    removed = 0
+    for entry in eligible:
+        entry.unlink(missing_ok=True)
+        removed += 1
     return removed

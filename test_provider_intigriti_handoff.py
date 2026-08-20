@@ -542,6 +542,132 @@ class CapacityTests(HandoffFixture):
         self.assertEqual(handoff.count(self.measurement), 3)
 
 
+class SequenceHighWaterTests(HandoffFixture):
+    """Pruning must not make a used sequence look free.
+
+    The per-programme sequence is what separates a recurrence from a replay,
+    and it was derived only from records that still existed -- so the one
+    operation whose job is to remove them could hand a returning target the
+    identity of the transition that first brought it.
+    """
+
+    def key(self):
+        return alert.canonical_program_key(UUID_A)
+
+    def released(self, record):
+        return handoff.prune(self.measurement,
+                             acknowledged={record["transition_id"]})
+
+    def test_a_recurrence_after_pruning_takes_the_next_sequence(self):
+        self.accept(self.a0())
+        first = self.accept(self.a1())          # b arrives
+        self.assertEqual(self.released(first), 1)
+        second = self.accept(self.a0())         # b leaves
+        self.assertEqual(self.released(second), 1)
+        third = self.accept(self.a1())          # b returns
+
+        self.assertEqual([first["program_transition_seq"],
+                          second["program_transition_seq"],
+                          third["program_transition_seq"]], [1, 2, 3])
+        self.assertNotEqual(third["transition_id"], first["transition_id"])
+        self.assertEqual(len({first["transition_id"], second["transition_id"],
+                              third["transition_id"]}), 3)
+
+    def test_the_comparison_really_is_the_same_one_that_collided(self):
+        """Without this, the test above could pass for the wrong reason."""
+
+        self.accept(self.a0())
+        first = self.accept(self.a1())
+        self.released(first)
+        self.released(self.accept(self.a0()))
+        third = self.accept(self.a1())
+        for field in ("previous_artifact_digest", "current_artifact_digest",
+                      "previous_targeting_digest", "current_targeting_digest"):
+            self.assertEqual(third[field], first[field])
+
+    def test_two_programmes_count_independently(self):
+        other = "99999999-1111-2222-3333-444444444444"
+        self.assertEqual(handoff.read_high_water(self.measurement, self.key()), 0)
+        self.assertEqual(
+            handoff.read_high_water(self.measurement,
+                                    alert.canonical_program_key(other)), 0)
+        handoff.advance_high_water(self.measurement, self.key(), 4)
+        self.assertEqual(handoff.read_high_water(self.measurement, self.key()), 4)
+        self.assertEqual(
+            handoff.read_high_water(self.measurement,
+                                    alert.canonical_program_key(other)), 0)
+
+    def test_advancing_is_monotonic_and_idempotent(self):
+        handoff.advance_high_water(self.measurement, self.key(), 3)
+        path = handoff._high_water_path(self.measurement, self.key())
+        before = path.read_bytes()
+        for sequence in (1, 2, 3):
+            self.assertEqual(
+                handoff.advance_high_water(self.measurement, self.key(),
+                                           sequence), 3)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(
+            handoff.advance_high_water(self.measurement, self.key(), 4), 4)
+        self.assertEqual(handoff.read_high_water(self.measurement, self.key()), 4)
+
+    def test_repeating_a_prune_costs_nothing(self):
+        self.accept(self.a0())
+        record = self.accept(self.a1())
+        self.assertEqual(self.released(record), 1)
+        for _ in range(3):
+            self.assertEqual(self.released(record), 0)
+        self.assertEqual(handoff.read_high_water(self.measurement, self.key()),
+                         record["program_transition_seq"])
+
+    def test_a_failed_high_water_write_deletes_nothing(self):
+        """Fail closed: the record outlives a high water that did not land."""
+
+        self.accept(self.a0())
+        record = self.accept(self.a1())
+        committed = (handoff.directory(self.measurement,
+                                       state=handoff.COMMITTED_DIRECTORY)
+                     / f"{record['transition_id']}.json")
+        self.assertTrue(committed.exists())
+
+        original = handoff.advance_high_water
+
+        def refuse(*args, **kwargs):
+            raise handoff.HandoffError("high water is unwritable")
+
+        handoff.advance_high_water = refuse
+        try:
+            with self.assertRaises(handoff.HandoffError):
+                self.released(record)
+        finally:
+            handoff.advance_high_water = original
+
+        self.assertTrue(committed.exists())
+        self.assertEqual(handoff.read_high_water(self.measurement, self.key()), 0)
+        # And finishing it later works, exactly once.
+        self.assertEqual(self.released(record), 1)
+        self.assertFalse(committed.exists())
+
+    def test_a_corrupt_high_water_fails_closed(self):
+        handoff.advance_high_water(self.measurement, self.key(), 2)
+        path = handoff._high_water_path(self.measurement, self.key())
+        for payload in (b"{not json",
+                        b'{"program_transition_seq": 0,'
+                        b'"program_key": "intigriti:x",'
+                        b'"high_water_schema_version": 1}',
+                        b'{"high_water_schema_version": 9,'
+                        b'"program_key": "%s",'
+                        b'"program_transition_seq": 2}' % self.key().encode()):
+            path.write_bytes(payload)
+            with self.assertRaises(handoff.HandoffError):
+                handoff.read_high_water(self.measurement, self.key())
+
+    def test_a_foreign_program_key_is_refused(self):
+        with self.assertRaises(handoff.HandoffError):
+            handoff.read_high_water(self.measurement, "bugcrowd:acme")
+        with self.assertRaises(handoff.HandoffError):
+            handoff.advance_high_water(self.measurement, "not-a-key", 1)
+
+
 class SchemaVersionTests(HandoffFixture):
     """v1 is read forever; v2 is the only thing written.
 
