@@ -7,6 +7,7 @@ told us nothing, bytes moving is not a finding, and one page named by three
 programmes is still one page.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -369,6 +370,106 @@ class ProvenanceTests(DeltaFixture):
                           "provider_bugcrowd", "bbprogram", "toolkit",
                           "telegram"):
             self.assertNotIn(forbidden, source)
+
+
+class ContentEvidenceTests(DeltaFixture):
+    """The bytes that produced the hashes, kept so a later phase reads them.
+
+    Refetching later would read a different document: between noticing a change
+    and reading it, the source is free to move again.
+    """
+
+    def blobs(self):
+        directory = self.root / delta.CONTENT_DIRECTORY
+        return sorted(directory.glob("*.blob")) if directory.is_dir() else []
+
+    def snapshot(self):
+        return json.loads(self.snapshots()[0].read_text())
+
+    def test_an_accepted_fetch_retains_the_exact_body(self):
+        body = b"<html><title>A</title>one</html>"
+        self.cycle(Fetcher(body=body))
+        self.assertEqual(len(self.blobs()), 1)
+        self.assertEqual(self.blobs()[0].read_bytes(), body)
+
+    def test_the_blob_hashes_to_the_snapshot_raw_hash(self):
+        self.cycle(Fetcher(body=b"one"))
+        stored = self.snapshot()
+        payload = delta.read_content(self.root, stored["raw_sha256"])
+        self.assertEqual(
+            hashlib.sha256(payload).hexdigest(), stored["raw_sha256"])
+        self.assertEqual(stored["content_ref"],
+                         f"{delta.CONTENT_DIRECTORY}/{stored['raw_sha256']}.blob")
+
+    def test_identical_content_is_stored_once(self):
+        manifests = [manifest(program=f"bugcrowd:p{index}",
+                              url=f"https://docs.example/c{index}",
+                              source_id=f"src-{index}")
+                     for index in range(3)]
+        self.cycle(Fetcher(body=b"same"), manifests)
+        self.assertEqual(len(self.blobs()), 1)
+        self.assertEqual(len(self.snapshots()), 3)
+
+    def test_a_fetch_failure_creates_no_blob_and_moves_no_snapshot(self):
+        self.cycle(Fetcher(body=b"one"))
+        before_blobs = {p: p.read_bytes() for p in self.blobs()}
+        before_snaps = {p: p.read_bytes() for p in self.snapshots()}
+        self.cycle(Fetcher(fail=True))
+        self.assertEqual({p: p.read_bytes() for p in self.blobs()},
+                         before_blobs)
+        self.assertEqual({p: p.read_bytes() for p in self.snapshots()},
+                         before_snaps)
+
+    def test_a_corrupt_blob_fails_closed(self):
+        self.cycle(Fetcher(body=b"one"))
+        stored = self.snapshot()
+        self.blobs()[0].write_bytes(b"tampered")
+        with self.assertRaises(delta.SourceDeltaError):
+            delta.read_content(self.root, stored["raw_sha256"])
+
+    def test_a_missing_blob_reads_as_absent_not_as_wrong(self):
+        self.cycle(Fetcher(body=b"one"))
+        stored = self.snapshot()
+        self.blobs()[0].unlink()
+        self.assertIsNone(delta.read_content(self.root, stored["raw_sha256"]))
+
+    def test_a_to_b_to_a_keeps_exact_evidence_for_every_version(self):
+        seen = []
+        for body in (b"version-a", b"version-b", b"version-a"):
+            self.cycle(Fetcher(body=body))
+            seen.append(self.snapshot()["raw_sha256"])
+        # Two distinct documents, three observations, and both are readable.
+        self.assertEqual(len(set(seen)), 2)
+        self.assertEqual(len(self.blobs()), 2)
+        for digest, expected in ((seen[0], b"version-a"), (seen[1], b"version-b")):
+            self.assertEqual(delta.read_content(self.root, digest), expected)
+
+    def test_a_later_phase_reads_b_after_the_source_moved_to_c(self):
+        """The whole point of K.1, asserted end to end and without a network.
+
+        The delta says B is what changed; by the time anybody looks, the source
+        already serves C.  Reading the retained blob still yields B.
+        """
+
+        self.cycle(Fetcher(body=b"version-a"))
+        deltas, _ = self.cycle(Fetcher(body=b"version-b"))
+        self.assertEqual(len(deltas), 1)
+        changed = deltas[0]["current"]["raw_sha256"]
+
+        # The source moves on before anybody reads the evidence.
+        self.cycle(Fetcher(body=b"version-c"))
+
+        self.assertEqual(delta.read_content(self.root, changed), b"version-b")
+
+    def test_an_oversized_body_is_refused_rather_than_truncated(self):
+        with self.assertRaises(delta.SourceDeltaError):
+            delta.write_content(self.root,
+                                b"x" * (delta.MAX_RESPONSE_BYTES + 1))
+
+    def test_a_malformed_content_address_is_refused(self):
+        for bad in ("", "zz", "g" * 64, "A" * 64):
+            with self.assertRaises(delta.SourceDeltaError):
+                delta.content_path(self.root, bad)
 
 
 class DurabilityTests(DeltaFixture):

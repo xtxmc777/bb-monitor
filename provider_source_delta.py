@@ -52,6 +52,13 @@ DELTA_SCHEMA_VERSION = 1
 
 STATE_DIRECTORY = "source-snapshots"
 
+# The bytes that produced the hashes, kept because a later phase that refetched
+# instead would be reading a different document: between noticing a change and
+# reading it, the source is free to move again, and the thing it moved away
+# from is exactly the thing worth reading.  Content-addressed, so one page
+# named by three programmes -- the real corpus shape -- is stored once.
+CONTENT_DIRECTORY = "source-content"
+
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 MAX_STATE_BYTES = 16 * 1024
@@ -90,6 +97,7 @@ CHANGE_CLASSES = (CHANGE_CONTENT, CHANGE_REDIRECT, CHANGE_STATUS, CHANGE_TITLE)
 SNAPSHOT_FIELDS = (
     "byte_count",
     "canonical_url",
+    "content_ref",
     "content_type",
     "final_url",
     "normalized_sha256",
@@ -289,6 +297,9 @@ def build_snapshot(url, *, status, final_url, content_type, body):
     document = {
         "byte_count": len(raw),
         "canonical_url": canonical_url(url),
+        # Where the exact bytes live.  The address is the raw hash, so the
+        # reference cannot drift from what it points at.
+        "content_ref": f"{CONTENT_DIRECTORY}/{hashlib.sha256(raw).hexdigest()}.blob",
         "content_type": _text(content_type, MAX_CONTENT_TYPE_CHARS),
         "final_url": _text(final_url, MAX_URL_CHARS) or canonical_url(url),
         "normalized_sha256": hashlib.sha256(
@@ -327,6 +338,76 @@ def _secure_directory(path):
     return path
 
 
+def content_path(root, raw_sha256, *, create=False):
+    if not isinstance(raw_sha256, str) or len(raw_sha256) != 64:
+        raise SourceDeltaError("content address is malformed")
+    if any(character not in "0123456789abcdef" for character in raw_sha256):
+        raise SourceDeltaError("content address is malformed")
+    path = Path(root) / CONTENT_DIRECTORY
+    if create:
+        path = _secure_directory(path)
+    return path / f"{raw_sha256}.blob"
+
+
+def write_content(root, body):
+    """Store the exact bytes once, addressed by their own hash.
+
+    No-clobber by construction: identical content is the same file, and the
+    link that publishes it fails in the kernel rather than overwriting an
+    existing blob.  A blob without a snapshot is harmless -- it is evidence
+    nobody has referenced yet -- so this runs before the snapshot that points
+    at it, never after.
+    """
+
+    raw = bytes(body)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise SourceDeltaError("content exceeds its bound")
+    digest = hashlib.sha256(raw).hexdigest()
+    path = content_path(root, digest, create=True)
+    if path.exists():
+        return digest
+    temporary = path.with_name(f".{digest}.tmp.{os.getpid()}")
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            # Another writer got there first with the same bytes.
+            pass
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return digest
+
+
+def read_content(root, raw_sha256):
+    """The exact bytes, or nothing.  A blob that does not hash to its own
+    address is not evidence and is refused rather than returned."""
+
+    path = content_path(root, raw_sha256)
+    if path.is_symlink():
+        raise SourceDeltaError("content blob is a symlink")
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SourceDeltaError("content blob is unreadable") from exc
+    if len(payload) > MAX_RESPONSE_BYTES:
+        raise SourceDeltaError("content blob exceeds its bound")
+    if hashlib.sha256(payload).hexdigest() != raw_sha256:
+        raise SourceDeltaError("content blob does not match its address")
+    return payload
+
+
 def snapshot_path(root, key, *, create=False):
     if not isinstance(key, str) or len(key) != 64:
         raise SourceDeltaError("source key is malformed")
@@ -360,6 +441,9 @@ def read_snapshot(root, key):
         raise SourceDeltaError("snapshot is of another source")
     if document["source_key"] != source_key(document["canonical_url"]):
         raise SourceDeltaError("snapshot identity is not derivable")
+    if document["content_ref"] != (
+            f"{CONTENT_DIRECTORY}/{document['raw_sha256']}.blob"):
+        raise SourceDeltaError("snapshot content reference is not derivable")
     return document
 
 
@@ -473,9 +557,13 @@ def evaluate(root, manifests, *, fetcher=None, timeout=TIMEOUT_SECONDS):
         try:
             status, final_url, content_type, body = call(source["url"],
                                                          timeout=timeout)
-            observed[key] = build_snapshot(
+            snapshot = build_snapshot(
                 source["url"], status=status, final_url=final_url,
                 content_type=content_type, body=body)
+            # Evidence first: the bytes are retained before anything references
+            # them, so a snapshot can never point at a blob that is not there.
+            write_content(root, body)
+            observed[key] = snapshot
             summary["sources_fetched"] += 1
         except SourceDeltaError:
             raise
