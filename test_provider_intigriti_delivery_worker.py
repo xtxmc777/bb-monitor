@@ -343,6 +343,98 @@ class CorruptionTests(WorkerFixture):
                              delivery_root=self.delivery)
 
 
+class HistoricalHandoffTests(WorkerFixture):
+    """Version 1 is pre-live evidence.  It is stepped over, never handled."""
+
+    def to_legacy(self, prepared):
+        """Rewrite a committed record as the pre-cutover producer wrote one."""
+
+        path = (handoff.directory(self.measurement,
+                                  state=handoff.COMMITTED_DIRECTORY)
+                / f"{prepared['transition_id']}.json")
+        record = json.loads(path.read_text())
+        record["handoff_schema_version"] = 1
+        transitions = []
+        for transition in record["transitions"]:
+            subject = alert._legacy_semantic_subject_id(
+                transition["program_key"], transition["asset_type"],
+                transition["value"])
+            transitions.append({
+                "asset_type": transition["asset_type"],
+                "fact_type": transition["fact_type"],
+                "new_status": transition["new_status"],
+                "old_status": transition["old_status"],
+                "program_key": transition["program_key"],
+                "provider": transition["provider"],
+                "semantic_subject_id": subject,
+                "transition_signature": alert._legacy_transition_signature(
+                    subject, transition["fact_type"],
+                    transition["old_status"], transition["new_status"]),
+                "value": transition["value"]})
+        record["transitions"] = transitions
+        path.write_bytes(handoff._canonical(record))
+        return path
+
+    def test_a_historical_record_produces_nothing_and_is_left_alone(self):
+        prepared = self.commit(self.a0(), self.a1())
+        path = self.to_legacy(prepared)
+        before = path.read_bytes()
+
+        summary = self.cycle()
+        self.assertEqual(summary["historical_v1_skipped"], 1)
+        self.assertEqual(summary["facts_derived"], 0)
+        self.assertEqual(summary["deliveries_opened"], 0)
+        self.assertEqual(summary["handoffs_pruned"], 0)
+        self.assertEqual(self.deliveries(), [])
+        self.assertIsNone(self.ack(prepared["transition_id"]))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_a_historical_record_does_not_hide_the_ones_behind_it(self):
+        """The whole point: one v1 used to fail the pass and bury every v2."""
+
+        first = self.commit(self.a0(), self.a1())
+        self.to_legacy(first)
+        second = self.commit(self.a1(), self.a2())
+
+        summary = self.cycle()
+        self.assertEqual(summary["handoffs_seen"], 2)
+        self.assertEqual(summary["historical_v1_skipped"], 1)
+        self.assertEqual(summary["facts_derived"], 1)
+        self.assertEqual(summary["deliveries_opened"], 1)
+        self.assertEqual(len(self.deliveries()), 1)
+        self.assertEqual(self.records()[0]["canonical_asset_value"],
+                         "https://c.example")
+
+        # The v2 record finished and was released; the v1 one was not touched.
+        self.assertTrue(self.ack(second["transition_id"])["complete"])
+        self.assertIsNone(self.ack(first["transition_id"]))
+        self.assertEqual(summary["handoffs_pruned"], 1)
+        self.assertEqual([path.name for path in self.committed()],
+                         [f"{first['transition_id']}.json"])
+
+    def test_repeating_the_pass_keeps_stepping_over_it(self):
+        prepared = self.commit(self.a0(), self.a1())
+        path = self.to_legacy(prepared)
+        before = path.read_bytes()
+        for _ in range(3):
+            summary = self.cycle()
+            self.assertEqual(summary["historical_v1_skipped"], 1)
+        self.assertEqual(self.deliveries(), [])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_an_unknown_schema_version_still_fails_closed(self):
+        prepared = self.commit(self.a0(), self.a1())
+        path = (handoff.directory(self.measurement,
+                                  state=handoff.COMMITTED_DIRECTORY)
+                / f"{prepared['transition_id']}.json")
+        record = json.loads(path.read_text())
+        path.write_bytes(handoff._canonical(
+            dict(record, handoff_schema_version=3)))
+        with self.assertRaises(handoff.HandoffError):
+            self.cycle()
+        self.assertEqual(self.deliveries(), [])
+
+
 class RecurrenceTests(WorkerFixture):
     def test_two_handoffs_on_one_subject_keep_their_own_sequences(self):
         self.commit(self.a0(), self.a1())     # b added

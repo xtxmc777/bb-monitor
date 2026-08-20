@@ -44,6 +44,21 @@ WORKER_SCHEMA_VERSION = 1
 # this state as a delivery that happened.
 LIVE_DELIVERY = "BLOCKED_NO_SENDER"
 
+# Schema version 1 predates every part of this path: those records were derived
+# under the Intigriti-local identity, consumed by the dry-run path, and were
+# never candidates for delivery.  Nothing here can turn one into a fact -- the
+# adapter refuses a transition carrying neither a deliverable flag nor a
+# reviewed reason, which is correct and fails closed, but it fails the whole
+# pass and so a single historical record would hide every later one behind it.
+#
+# So they are recognised for what they are and stepped over.  Stepped over, not
+# handled: no fact, no acceptance, no prune, and the record is left exactly as
+# it is.  That is safe for one reason only -- version 1 is provably pre-live
+# state and the producer writes nothing but version 2 -- and it is deliberately
+# not a migration, a generation, or a second opinion about the old dry run's
+# acknowledgements, which live in another root this worker never reads.
+HISTORICAL_HANDOFF_SCHEMA_VERSION = 1
+
 DIR_MODE = 0o700
 
 
@@ -88,6 +103,10 @@ def deliverable_transitions(record):
 
 def _consume(record, *, measurement, delivery, counters):
     """One handoff, from derivation to acceptance.  Releases nothing itself."""
+
+    if record["handoff_schema_version"] == HISTORICAL_HANDOFF_SCHEMA_VERSION:
+        counters["historical_v1_skipped"] += 1
+        return None
 
     known = adapter.read_ack(measurement, record["transition_id"])
     accepted = set(known["accepted_fact_keys"]) if known else set()
@@ -144,6 +163,7 @@ def run_cycle(*, measurement_root, delivery_root):
         "facts_derived": 0,
         "handoffs_prunable": 0,
         "handoffs_retained": 0,
+        "historical_v1_skipped": 0,
         "unrepresentable_transitions": 0,
     }
     records = handoff.read_all(measurement)

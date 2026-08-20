@@ -383,9 +383,10 @@ class HistoricalHandoffTests(SenderFixture):
         path, record = self.legacy_handoff()
         self.assertEqual(handoff.read_record(path)["handoff_schema_version"], 1)
 
-        with self.assertRaises(adapter.AdapterError):
-            integration.run_cycle(measurement_root=self.measurement,
-                                  delivery_root=self.delivery)
+        summary = integration.run_cycle(measurement_root=self.measurement,
+                                        delivery_root=self.delivery)
+        self.assertEqual(summary["historical_v1_skipped"], 1)
+        self.assertEqual(summary["deliveries_opened"], 0)
 
         self.assertEqual(ledger.pending(self.delivery), [])
         recorder = Recorder()
