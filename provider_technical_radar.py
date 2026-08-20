@@ -39,6 +39,7 @@ from pathlib import Path
 
 import provider_source_delta as technical
 import provider_surface_extract as surface
+import provider_technical_outbox as outbox
 
 
 RADAR_SCHEMA_VERSION = 1
@@ -52,6 +53,7 @@ EVENT_TYPES = (EVENT_SOURCE_CHANGED,)
 BINDING_UNKNOWN = "PROVIDER_BINDING_UNKNOWN"
 
 MAX_SURFACES_SHOWN = 12
+EVIDENCE_PREFIX_CHARS = 12
 MAX_VALUE_CHARS = 160
 MAX_MESSAGE_CHARS = 3500
 
@@ -217,6 +219,10 @@ def _surfaces(extraction):
     return sorted(added, key=order), sorted(removed, key=order)
 
 
+def _prefix(digest):
+    return digest[:EVIDENCE_PREFIX_CHARS] if isinstance(digest, str) else "?"
+
+
 def render_event(event):
     """One bounded message.  Observed change, never consequence."""
 
@@ -242,6 +248,15 @@ def render_event(event):
             lines.append(f"  - {row['value']} [{row['surface_type']}]")
     if event["surfaces_truncated"]:
         lines.append("  … more, bounded for this message")
+    lines.append("")
+    if event["previous_content_sha256"] != event["current_content_sha256"]:
+        lines.append(
+            f"Evidence: {_prefix(event['previous_content_sha256'])}"
+            f" → {_prefix(event['current_content_sha256'])}")
+    else:
+        lines.append(f"Evidence: {_prefix(event['current_content_sha256'])}"
+                     " (document unchanged)")
+    lines.append(f"Provider binding: {event['provider_binding']}")
     observed = "\n".join(line for line in lines if line is not None)
     room = MAX_MESSAGE_CHARS - len(DISCLAIMER) - 2
     if len(observed) > room:
@@ -251,7 +266,7 @@ def render_event(event):
 
 
 def run_cycle(*, manifests, state_root, fetcher=None,
-              timeout=technical.TIMEOUT_SECONDS, sink=None):
+              timeout=technical.TIMEOUT_SECONDS, sink=None, outbox_root=None):
     """One radar pass.  Observe, report, remember -- in that order.
 
     Returns the events a reader would be shown and a summary of everything
@@ -303,6 +318,16 @@ def run_cycle(*, manifests, state_root, fetcher=None,
                                        extractions.get(delta["source_key"]))
     ordered = sorted(events.values(), key=lambda item: item["event_id"])
 
+    # Step four, and it has to be here.  Admission is what makes the change
+    # somebody else's problem; K and L may only move afterwards, because they
+    # are what makes it re-derivable if admission never happened.
+    admitted = {"admitted": 0, "repeated": 0}
+    if outbox_root is not None:
+        for event in ordered:
+            result = outbox.admit(outbox_root, event)
+            admitted["repeated" if result["outcome"] == outbox.OUTCOME_REPEATED
+                     else "admitted"] += 1
+
     if sink is not None:
         for event in ordered:
             sink(event)
@@ -318,7 +343,9 @@ def run_cycle(*, manifests, state_root, fetcher=None,
     technical.commit(state_root, observations)
 
     summary = {
+        "admitted": admitted["admitted"],
         "events": len(ordered),
+        "repeated": admitted["repeated"],
         "manifest_rows": len(rows),
         "radar_schema_version": RADAR_SCHEMA_VERSION,
         "surface": surface_summary,
@@ -336,6 +363,7 @@ def build_parser():
     parser = SafeArgumentParser(add_help=False)
     parser.add_argument("--manifest-root", required=True)
     parser.add_argument("--state-root", required=True)
+    parser.add_argument("--outbox-root")
     return parser
 
 
@@ -344,9 +372,10 @@ def main(argv=None):
         args = build_parser().parse_args(argv)
         events, summary = run_cycle(
             manifests=read_manifests(args.manifest_root),
-            state_root=args.state_root)
+            state_root=args.state_root,
+            outbox_root=args.outbox_root or args.state_root)
     except (TechnicalRadarError, technical.SourceDeltaError,
-            surface.SurfaceExtractError) as exc:
+            surface.SurfaceExtractError, outbox.TechnicalOutboxError) as exc:
         print(f"TECHNICAL_RADAR: FAILED ({exc})", file=sys.stderr)
         return 3
     summary["event_ids"] = [event["event_id"] for event in events]
