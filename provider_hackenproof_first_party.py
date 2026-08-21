@@ -63,6 +63,7 @@ import re
 import stat
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PROVIDER = "hackenproof"
@@ -116,10 +117,15 @@ REPOSITORY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 # any other host as a repository would claim a canonicalization that does not
 # exist for it.
 REPOSITORY_HOSTS = ("bitbucket.org", "github.com", "gitlab.com")
-STORE_URL_PREFIXES = (
-    "https://apps.apple.com/",
-    "https://play.google.com/",
-)
+APPLE_STORE_HOST = "apps.apple.com"
+PLAY_STORE_HOST = "play.google.com"
+# The toolkit's mobile_app canonical form is `<platform>:<identifier>`, where the
+# identifier is either a 4-12 digit store id or a reverse-DNS package name whose
+# labels are alphanumerics and underscores.  These match it exactly.
+MOBILE_PLATFORM_IOS = "ios"
+MOBILE_PLATFORM_ANDROID = "android"
+IOS_STORE_ID_RE = re.compile(r"/id([0-9]{4,12})(?:[/?#]|$)")
+MOBILE_LABEL_RE = re.compile(r"^[A-Za-z0-9_]+$")
 # A block explorer address page.  Matched on the path shape rather than a host
 # allowlist, because a new chain brings a new explorer host every few months and
 # the shape is what carries the meaning.
@@ -190,6 +196,38 @@ REJECT_DESCRIPTION_UNUSABLE = "target_description_unusable"
 REJECT_DESCRIPTION_CONTROL = "target_description_control_characters"
 REJECT_TITLE_UNUSABLE = "target_title_unusable"
 REJECT_CRITICALITY_UNUSABLE = "target_criticality_unusable"
+# Every structural rejection inside build_program names one field, from this
+# closed set.  The provider's own text never travels with it: a document we
+# refused is exactly the document we should be most careful about quoting.
+STRUCTURAL_DOCUMENT_INVALID = "document_invalid"
+STRUCTURAL_PROGRAM_INVALID = "program_invalid"
+STRUCTURAL_TITLE_INVALID = "title_invalid"
+STRUCTURAL_SCOPES_INVALID = "scopes_invalid"
+STRUCTURAL_STATUS_INVALID = "status_invalid"
+STRUCTURAL_STATUS_NAME_INVALID = "status_name_invalid"
+STRUCTURAL_DOWNTIME_INVALID = "downtime_invalid"
+STRUCTURAL_UNENDING_INVALID = "unending_program_invalid"
+STRUCTURAL_LIFECYCLE_STATE_INVALID = "lifecycle_state_invalid"
+STRUCTURAL_START_DATE_INVALID = "start_date_invalid"
+STRUCTURAL_END_DATE_INVALID = "end_date_invalid"
+STRUCTURAL_PUBLISHED_DATE_INVALID = "published_date_invalid"
+STRUCTURAL_SCHEMA_INVALID = "artifact_schema_invalid"
+STRUCTURAL_REASONS = (
+    STRUCTURAL_DOCUMENT_INVALID,
+    STRUCTURAL_DOWNTIME_INVALID,
+    STRUCTURAL_END_DATE_INVALID,
+    STRUCTURAL_LIFECYCLE_STATE_INVALID,
+    STRUCTURAL_PROGRAM_INVALID,
+    STRUCTURAL_PUBLISHED_DATE_INVALID,
+    STRUCTURAL_SCHEMA_INVALID,
+    STRUCTURAL_SCOPES_INVALID,
+    STRUCTURAL_START_DATE_INVALID,
+    STRUCTURAL_STATUS_INVALID,
+    STRUCTURAL_STATUS_NAME_INVALID,
+    STRUCTURAL_TITLE_INVALID,
+    STRUCTURAL_UNENDING_INVALID,
+)
+
 REJECT_REASONS = (
     REJECT_CRITICALITY_UNUSABLE,
     REJECT_DESCRIPTION_CONTROL,
@@ -273,6 +311,22 @@ class HackenProofAuthError(HackenProofSourceError):
     programme can fail and the sweep goes on, but a refused credential means
     every remaining request would be refused too, and retrying it is hammering.
     """
+
+
+class HackenProofDocumentError(HackenProofSourceError):
+    """The document was read but does not have the shape we can normalize.
+
+    Carries one code from :data:`STRUCTURAL_REASONS` and nothing else.  Sixteen
+    programmes sat in a single "we could not read it" bucket for two sweeps
+    because the reason lived only in a human sentence; the code is what makes
+    the next answer to "why" cost nothing.
+    """
+
+    def __init__(self, structural_reason, message=None):
+        if structural_reason not in STRUCTURAL_REASONS:
+            raise HackenProofSourceError("structural reason is unsupported")
+        super().__init__(message or structural_reason)
+        self.structural_reason = structural_reason
 
 
 class HackenProofStatusError(HackenProofSourceError):
@@ -538,6 +592,13 @@ def _tool_document(result, *, label):
         ) from exc
     if not isinstance(document, dict):
         raise HackenProofProtocolError(f"{label} tool text is not an object")
+    if "error" in document and "scopes" not in document:
+        # The tool answers ``{"program": ..., "error": ...}`` with isError unset
+        # when its own upstream refuses the programme.  That is the provider
+        # declining the call, not a document we failed to parse and not evidence
+        # the programme is gone -- and the error string carries an upstream URL,
+        # so it is recognised here and never travels any further.
+        raise HackenProofToolError(f"{label} tool answered with an error payload")
     return document
 
 
@@ -570,20 +631,22 @@ def fetch_program_document(slug, *, api_key, session, transport=None):
 # ---------------------------------------------------------------- normalizing
 
 
-def _bounded_text(value, *, label, maximum=MAX_LABEL_CHARS):
+def _bounded_text(value, *, label, reason, maximum=MAX_LABEL_CHARS):
     if not isinstance(value, str) or not value:
-        raise HackenProofSourceError(f"{label} is missing")
+        raise HackenProofDocumentError(reason, f"{label} is missing")
     if len(value) > maximum:
-        raise HackenProofSourceError(f"{label} exceeds its bound")
+        raise HackenProofDocumentError(reason, f"{label} exceeds its bound")
     if CONTROL_RE.search(value):
-        raise HackenProofSourceError(f"{label} contains control characters")
+        raise HackenProofDocumentError(
+            reason, f"{label} contains control characters"
+        )
     return value
 
 
-def _optional_text(value, *, label, maximum=MAX_LABEL_CHARS):
+def _optional_text(value, *, label, reason, maximum=MAX_LABEL_CHARS):
     if value is None:
         return None
-    return _bounded_text(value, label=label, maximum=maximum)
+    return _bounded_text(value, label=label, reason=reason, maximum=maximum)
 
 
 def _is_url(value):
@@ -593,8 +656,67 @@ def _is_url(value):
     return len(head) == 2 and bool(HOSTNAME_RE.match(head[0]))
 
 
-def _is_store_locator(value):
-    return any(value.startswith(prefix) for prefix in STORE_URL_PREFIXES)
+def store_identifier(value):
+    """The toolkit's ``<platform>:<identifier>`` form, or None.
+
+    Derived from the store URL the provider actually gave -- the numeric id in
+    an App Store path, the ``id`` query parameter of a Play Store listing.  A
+    URL we cannot read an identifier out of returns None, and the target stays
+    unknown rather than being called a mobile app we could not name.
+    """
+
+    if not isinstance(value, str) or not SCHEME_RE.match(value):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    if host == APPLE_STORE_HOST:
+        found = IOS_STORE_ID_RE.search(parts.path)
+        if found is None:
+            return None
+        return f"{MOBILE_PLATFORM_IOS}:{found.group(1)}"
+    if host == PLAY_STORE_HOST:
+        values = urllib.parse.parse_qs(parts.query).get("id") or []
+        if len(values) != 1:
+            return None
+        identifier = values[0].strip()
+        labels = identifier.split(".")
+        if len(labels) < 2:
+            return None
+        if not all(MOBILE_LABEL_RE.match(label) for label in labels):
+            return None
+        return f"{MOBILE_PLATFORM_ANDROID}:{identifier}"
+    return None
+
+
+def _canonicalizable_url(value):
+    """True when the toolkit's reviewed URL canonicalization would accept this.
+
+    Two refusals matter here and both are honoured rather than worked around.
+    A missing scheme is not repaired: prepending https because it is likely
+    would invent a fact the provider did not state.  A fragment is not stripped:
+    the toolkit refuses it precisely so that two different raw values cannot
+    collapse without a trace, and doing the stripping one layer earlier would
+    defeat the same rule from the outside.
+    """
+
+    if not SCHEME_RE.match(value):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        if parts.scheme.lower() not in ("http", "https"):
+            return False
+        if parts.fragment:
+            return False
+        if parts.username is not None or parts.password is not None:
+            return False
+        if not parts.hostname:
+            return False
+    except ValueError:
+        return False
+    return True
 
 
 def _is_repository(value):
@@ -648,7 +770,7 @@ def classify_target(title, target):
         # The locator must be the target itself.  target_description often holds
         # a store URL for a prose target, but nothing proves the description is
         # the target rather than a note about it, so it is not promoted here.
-        if _is_store_locator(value):
+        if store_identifier(value) is not None:
             return ASSET_MOBILE_APP
         return ASSET_UNKNOWN
     if title not in LOCATOR_TITLES:
@@ -668,15 +790,12 @@ def classify_target(title, target):
         return ASSET_WILDCARD
     if HOSTNAME_RE.match(value):
         return ASSET_HOST
-    if SCHEME_RE.match(value):
+    if _canonicalizable_url(value):
         return ASSET_URL
-    if ANY_SCHEME_RE.match(value):
-        # ws://, wss:// and friends: the toolkit's URL canonicalization accepts
-        # http(s) only, so calling these URLs would name a type that cannot
-        # hold them.
-        return ASSET_UNKNOWN
-    if _is_url(value):
-        return ASSET_URL
+    # Everything left is URL-shaped but not something the reviewed URL type can
+    # hold: ws:// and wss:// endpoints, values with no scheme at all, values
+    # carrying a fragment.  Naming them url would claim a canonical form that
+    # does not exist for them, so they keep their raw text and stay unknown.
     return ASSET_UNKNOWN
 
 
@@ -746,29 +865,49 @@ def build_program(document):
     """
 
     if not isinstance(document, dict):
-        raise HackenProofSourceError("program response is not an object")
-    slug = _bounded_text(document.get("program"), label="program slug")
+        raise HackenProofDocumentError(
+            STRUCTURAL_DOCUMENT_INVALID, "program response is not an object"
+        )
+    slug = _bounded_text(
+        document.get("program"), label="program slug",
+        reason=STRUCTURAL_PROGRAM_INVALID,
+    )
     if not SLUG_RE.match(slug):
-        raise HackenProofSourceError("program slug is invalid")
-    title = _bounded_text(document.get("title"), label="program title")
+        raise HackenProofDocumentError(
+            STRUCTURAL_PROGRAM_INVALID, "program slug is invalid"
+        )
+    title = _bounded_text(
+        document.get("title"), label="program title",
+        reason=STRUCTURAL_TITLE_INVALID,
+    )
     scopes = document.get("scopes")
     if not isinstance(scopes, list):
-        raise HackenProofSourceError("program has no scopes list")
+        raise HackenProofDocumentError(
+            STRUCTURAL_SCOPES_INVALID, "program has no scopes list"
+        )
     if len(scopes) > MAX_SCOPES_PER_PROGRAM:
-        raise HackenProofSourceError("program exceeds its scope bound")
+        raise HackenProofDocumentError(
+            STRUCTURAL_SCOPES_INVALID, "program exceeds its scope bound"
+        )
     status = document.get("status")
     if status is None:
         status = {}
     if not isinstance(status, dict):
-        raise HackenProofSourceError("program status is not an object")
+        raise HackenProofDocumentError(
+            STRUCTURAL_STATUS_INVALID, "program status is not an object"
+        )
     downtime = status.get("downtime")
     if downtime is not None and (
         isinstance(downtime, bool) or not isinstance(downtime, (int, float))
     ):
-        raise HackenProofSourceError("program downtime is malformed")
+        raise HackenProofDocumentError(
+            STRUCTURAL_DOWNTIME_INVALID, "program downtime is malformed"
+        )
     unending = document.get("unending_program")
     if unending is not None and not isinstance(unending, bool):
-        raise HackenProofSourceError("program recurrence flag is malformed")
+        raise HackenProofDocumentError(
+            STRUCTURAL_UNENDING_INVALID, "program recurrence flag is malformed"
+        )
 
     records = []
     rejected = {}
@@ -776,7 +915,9 @@ def build_program(document):
     claimed = {}
     for entry in scopes:
         if not isinstance(entry, dict):
-            raise HackenProofSourceError("scope entry is not an object")
+            raise HackenProofDocumentError(
+                STRUCTURAL_SCOPES_INVALID, "scope entry is not an object"
+            )
         # Scope first: a target we would have dropped for a bad label must not
         # hide a document whose scope semantics are already broken.
         scope_status = _scope_status(entry)
@@ -813,20 +954,27 @@ def build_program(document):
             "scope_status": scope_status,
         }
         if set(record) != set(RECORD_FIELDS):
-            raise HackenProofSourceError("scope record schema mismatch")
+            raise HackenProofDocumentError(
+                STRUCTURAL_SCHEMA_INVALID, "scope record schema mismatch"
+            )
         records.append(record)
 
     records.sort(key=lambda row: row["record_id"])
     artifact = {
-        "end_date": _optional_text(document.get("end_date"), label="end date"),
+        "end_date": _optional_text(
+            document.get("end_date"), label="end date",
+            reason=STRUCTURAL_END_DATE_INVALID,
+        ),
         "lifecycle_state": _optional_text(
-            document.get("state"), label="lifecycle state"
+            document.get("state"), label="lifecycle state",
+            reason=STRUCTURAL_LIFECYCLE_STATE_INVALID,
         ),
         "program_schema_version": PROGRAM_SCHEMA_VERSION,
         "provider": PROVIDER,
         "provider_program_key": slug,
         "published_date": _optional_text(
-            document.get("published_date"), label="published date"
+            document.get("published_date"), label="published date",
+            reason=STRUCTURAL_PUBLISHED_DATE_INVALID,
         ),
         # The complete raw scope array travels with the artifact: review has to
         # be able to see what the provider said, not only what we made of it.
@@ -838,9 +986,15 @@ def build_program(document):
         },
         "semantic_sha256": None,
         "source": SOURCE,
-        "start_date": _optional_text(document.get("start_date"), label="start date"),
+        "start_date": _optional_text(
+            document.get("start_date"), label="start date",
+            reason=STRUCTURAL_START_DATE_INVALID,
+        ),
         "status_downtime": downtime,
-        "status_name": _optional_text(status.get("name"), label="status name"),
+        "status_name": _optional_text(
+            status.get("name"), label="status name",
+            reason=STRUCTURAL_STATUS_NAME_INVALID,
+        ),
         "title": title,
         "unending_program": unending,
     }
@@ -849,7 +1003,9 @@ def build_program(document):
     }
     artifact["semantic_sha256"] = _digest(body)
     if set(artifact) != set(PROGRAM_FIELDS):
-        raise HackenProofSourceError("program artifact schema mismatch")
+        raise HackenProofDocumentError(
+            STRUCTURAL_SCHEMA_INVALID, "program artifact schema mismatch"
+        )
     return artifact
 
 

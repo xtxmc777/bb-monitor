@@ -302,7 +302,7 @@
       "title": "Smart Contract"
     },
     {
-      "expected_asset_type": "url",
+      "expected_asset_type": "unknown",
       "program": "civic-smart-contracts",
       "target": "https://github.com/identity-com/on-chain-identity-gateway/blob/main/ethereum/gatekeeper-cli/src/utils/oclif/flags.ts#L10",
       "target_description": "Baked-in private keys for testing the CLIs are to be excluded.",
@@ -456,6 +456,6 @@
       "title": "iOS"
     }
   ],
-  "note": "Real (title, target) pairs observed in the 62-programme authenticated shadow sweep, with the asset type the reviewed rules assign. Evidence, not invention: every row was returned by the provider.",
+  "note": "Real (title, target) pairs observed in the 62-programme authenticated shadow sweep, with the asset type the reviewed rules assign. Evidence, not invention: every row was returned by the provider. The rows are fixed; only our verdict on them changes when a rule is corrected.",
   "taxonomy_fixture_version": 1
 }

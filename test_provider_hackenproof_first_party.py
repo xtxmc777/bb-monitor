@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import stat
 import tempfile
 import unittest
@@ -64,15 +65,21 @@ class CapturedScope(unittest.TestCase):
     def test_url_shapes_do_not_become_hosts(self):
         records = by_target(source.build_program(load("myetherwallet")))
         self.assertEqual(
-            records["www.myetherwallet.com/wallet/access"]["asset_type"], "url"
-        )
-        self.assertEqual(
             records["https://github.com/MyEtherWallet/MyEtherWallet/tree/feat/v7"][
                 "asset_type"
             ],
             "url",
         )
         self.assertEqual(records["app.myetherwallet.com"]["asset_type"], "host")
+        # Scheme-less: URL-shaped, but the reviewed URL canonicalization refuses
+        # it and prepending https would invent a fact the provider never stated.
+        self.assertEqual(
+            records["www.myetherwallet.com/wallet/access"]["asset_type"], "unknown"
+        )
+        self.assertEqual(
+            records["www.myetherwallet.com/wallet/access"]["raw_target"],
+            "www.myetherwallet.com/wallet/access",
+        )
 
     def test_store_locators_become_mobile_apps(self):
         records = by_target(source.build_program(load("coin98")))
@@ -343,6 +350,246 @@ class TargetTaxonomy(unittest.TestCase):
         self.assertEqual(record["asset_type"], "wildcard")
         # The raw value is kept exactly as the provider wrote it.
         self.assertEqual(record["raw_target"], " *.coin98.com ")
+
+
+class StructuralReasons(unittest.TestCase):
+    """Every structural rejection names its field, from a closed set."""
+
+    def _reason(self, mutate):
+        document = load("coin98")
+        mutate(document)
+        with self.assertRaises(source.HackenProofDocumentError) as caught:
+            source.build_program(document)
+        reason = caught.exception.structural_reason
+        self.assertIn(reason, source.STRUCTURAL_REASONS)
+        return reason
+
+    def test_each_field_has_its_own_code(self):
+        cases = (
+            (lambda d: d.update(program=None), "program_invalid"),
+            (lambda d: d.update(program="Not A Slug"), "program_invalid"),
+            (lambda d: d.update(program="a" * 300), "program_invalid"),
+            (lambda d: d.update(title=None), "title_invalid"),
+            (lambda d: d.update(title=""), "title_invalid"),
+            (lambda d: d.update(title="t" * 300), "title_invalid"),
+            (lambda d: d.pop("scopes"), "scopes_invalid"),
+            (lambda d: d.update(scopes={}), "scopes_invalid"),
+            (lambda d: d.update(scopes=[["not", "an", "object"]]), "scopes_invalid"),
+            (lambda d: d.update(status=[]), "status_invalid"),
+            (lambda d: d.__setitem__("status", {"name": "", "downtime": None}),
+             "status_name_invalid"),
+            (lambda d: d.__setitem__("status", {"name": "Active", "downtime": "x"}),
+             "downtime_invalid"),
+            (lambda d: d.update(unending_program="yes"),
+             "unending_program_invalid"),
+            (lambda d: d.update(state=""), "lifecycle_state_invalid"),
+            (lambda d: d.update(start_date=""), "start_date_invalid"),
+            (lambda d: d.update(end_date=""), "end_date_invalid"),
+            (lambda d: d.update(published_date=""), "published_date_invalid"),
+        )
+        seen = set()
+        for mutate, expected in cases:
+            reason = self._reason(mutate)
+            self.assertEqual(reason, expected)
+            seen.add(reason)
+        self.assertEqual(len(seen), 11)
+
+    def test_an_empty_optional_string_still_rejects(self):
+        # Pinned to evidence, not to a hunch.  The sixteen refused documents
+        # turned out to be in-band provider errors, so nothing in them shows
+        # what "" means for an optional field -- and a rule is not relaxed on a
+        # guess.  If this ever fires in production the structural code names the
+        # field on the first sweep, at no extra request.
+        for field, reason in (
+            ("state", "lifecycle_state_invalid"),
+            ("start_date", "start_date_invalid"),
+            ("end_date", "end_date_invalid"),
+            ("published_date", "published_date_invalid"),
+        ):
+            document = load("coin98")
+            document[field] = ""
+            with self.assertRaises(source.HackenProofDocumentError) as caught:
+                source.build_program(document)
+            self.assertEqual(caught.exception.structural_reason, reason)
+            # null is absent and always was.
+            document[field] = None
+            source.build_program(document)
+
+    def test_a_structural_failure_is_still_a_source_failure(self):
+        self.assertTrue(
+            issubclass(
+                source.HackenProofDocumentError, source.HackenProofSourceError
+            )
+        )
+        with self.assertRaises(source.HackenProofSourceError):
+            source.build_program({"program": "coin98"})
+
+    def test_an_unreviewed_structural_code_is_refused(self):
+        with self.assertRaises(source.HackenProofSourceError):
+            source.HackenProofDocumentError("something_new")
+
+    def test_no_provider_prose_travels_with_the_code(self):
+        # The reason is a fixed token; whatever the provider wrote stays out.
+        document = load("coin98")
+        document["title"] = "\u0001secret-looking-provider-text"
+        with self.assertRaises(source.HackenProofDocumentError) as caught:
+            source.build_program(document)
+        self.assertEqual(caught.exception.structural_reason, "title_invalid")
+        self.assertNotIn("secret-looking", caught.exception.structural_reason)
+
+    def test_an_in_band_error_payload_is_a_tool_error_not_a_document(self):
+        # What the sixteen refused programmes actually are: the tool answers
+        # 200 with isError unset and an error string in the body.  It is the
+        # provider declining, not a document we failed to parse -- and the
+        # string carries an upstream URL, so it must never travel.
+        payload = {
+            "program": "okcoin",
+            "error": "404, message='Not Found', url='https://example.invalid/x'",
+        }
+        envelope = json.dumps(
+            {"jsonrpc": "2.0", "id": 2,
+             "result": {"content": [{"type": "text", "text": json.dumps(payload)}],
+                        "isError": False}}
+        ).encode("utf-8")
+
+        def transport(body, *, api_key, session=None):
+            return 200, {}, envelope
+
+        with self.assertRaises(source.HackenProofToolError) as caught:
+            source.fetch_program_document(
+                "okcoin", api_key="k" * 64, session="session-x",
+                transport=transport,
+            )
+        message = str(caught.exception)
+        self.assertNotIn("404", message)
+        self.assertNotIn("example.invalid", message)
+        self.assertNotIn("Not Found", message)
+
+    def test_a_real_document_named_error_is_not_hijacked(self):
+        document = load("coin98")
+        document["error"] = "a programme field that happens to be called error"
+        program = source.build_program(document)
+        self.assertEqual(len(program["records"]), 7)
+
+
+class MobileAppContract(unittest.TestCase):
+    """mobile_app is claimed only when the toolkit's form can be produced."""
+
+    def test_store_urls_convert_to_platform_and_identifier(self):
+        self.assertEqual(
+            source.store_identifier(
+                "https://apps.apple.com/us/app/coin98-wallet/id1561969966"
+            ),
+            "ios:1561969966",
+        )
+        self.assertEqual(
+            source.store_identifier(
+                "https://apps.apple.com/us/app/bingbon-global/id1500217666?ls=1"
+            ),
+            "ios:1500217666",
+        )
+        self.assertEqual(
+            source.store_identifier(
+                "https://play.google.com/store/apps/details"
+                "?id=coin98.crypto.finance.media&pli=1"
+            ),
+            "android:coin98.crypto.finance.media",
+        )
+        self.assertEqual(
+            source.store_identifier(
+                "https://play.google.com/store/apps/details?id=one.big"
+            ),
+            "android:one.big",
+        )
+
+    def test_every_captured_store_target_is_derivable(self):
+        cases = [
+            case for case in json.loads(
+                (FIXTURES / "target-taxonomy.json").read_text(encoding="utf-8")
+            )["cases"]
+            if case["expected_asset_type"] == "mobile_app"
+        ]
+        self.assertTrue(cases)
+        for case in cases:
+            identifier = source.store_identifier(case["target"].strip())
+            self.assertIsNotNone(identifier, case["target"])
+            platform, _, value = identifier.partition(":")
+            self.assertIn(platform, ("android", "ios"))
+            # Exactly the toolkit's two accepted identifier forms.
+            self.assertTrue(
+                re.fullmatch(r"[0-9]{4,12}", value)
+                or (
+                    len(value.split(".")) >= 2
+                    and all(
+                        re.fullmatch(r"[A-Za-z0-9_]+", label)
+                        for label in value.split(".")
+                    )
+                ),
+                identifier,
+            )
+
+    def test_an_underivable_locator_stays_unknown(self):
+        for value in (
+            "https://apps.apple.com/th/app/bitkub-buy-sell-bitcoin",
+            "https://play.google.com/store/apps/details",
+            "https://play.google.com/store/apps/details?id=single",
+            "https://example.com/app/id1234567890",
+            "iOS App",
+            "https://m.bitforex.com/en/download",
+        ):
+            self.assertIsNone(source.store_identifier(value), value)
+            self.assertEqual(source.classify_target("iOS", value), "unknown", value)
+            self.assertEqual(
+                source.classify_target("Android", value), "unknown", value
+            )
+
+
+class UrlEdgeCases(unittest.TestCase):
+    """A url is claimed only where the reviewed canonicalization accepts it."""
+
+    def test_scheme_less_values_never_get_an_invented_scheme(self):
+        for value in (
+            "www.myetherwallet.com/wallet/access",
+            "github.com/MystenLabs/sui/tree/bella-ciao",
+            "tickets.kz/my",
+        ):
+            self.assertFalse(source._canonicalizable_url(value), value)
+            self.assertEqual(source.classify_target("Web", value), "unknown", value)
+            self.assertEqual(source.classify_target("API", value), "unknown", value)
+
+    def test_a_fragment_is_never_silently_stripped(self):
+        for value in (
+            "https://coinstore-openapi.github.io/en/#45fa4e00db",
+            "https://github.com/identity-com/on-chain-identity-gateway/blob/main/"
+            "ethereum/gatekeeper-cli/src/utils/oclif/flags.ts#L10",
+        ):
+            self.assertFalse(source._canonicalizable_url(value), value)
+            self.assertEqual(source.classify_target("API", value), "unknown", value)
+            self.assertEqual(
+                source.classify_target("Smart Contract", value), "unknown", value
+            )
+        # The same URL without the fragment is a perfectly good url.
+        self.assertEqual(
+            source.classify_target("API", "https://coinstore-openapi.github.io/en/"),
+            "url",
+        )
+
+    def test_credentials_and_hostless_urls_are_refused(self):
+        for value in (
+            "https://user:pass@example.com/x",
+            "https:///nohost",
+            "http://",
+        ):
+            self.assertFalse(source._canonicalizable_url(value), value)
+
+    def test_ordinary_urls_are_still_urls(self):
+        for value in (
+            "https://api.big.one/",
+            "http://pro-api.coingecko.com/api/v3/x402/*",
+            "https://github.com/MystenLabs/sui/tree/main/crates/sui-bridge",
+        ):
+            self.assertTrue(source._canonicalizable_url(value), value)
+            self.assertEqual(source.classify_target("API", value), "url", value)
 
 
 class ScopeContract(unittest.TestCase):

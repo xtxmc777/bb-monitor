@@ -411,6 +411,38 @@ class FailureTaxonomy(unittest.TestCase):
         broken["status"] = []
         self.assertEqual(self._reason(ok(broken)), "malformed_document")
 
+    def test_an_in_band_provider_error_is_a_tool_error(self):
+        # The real shape of all sixteen unread programmes.
+        payload = {
+            "program": "coin98",
+            "error": "404, message='Not Found', url='https://example.invalid/x'",
+        }
+        self.assertEqual(self._reason(ok(payload)), "tool_error")
+
+    def test_an_in_band_error_is_never_read_as_absence(self):
+        payload = {"program": "coin98", "error": "404, message='Not Found'"}
+        recorder = Recorder({"coin98": ok(payload)})
+        artifact = sweep.run_sweep(
+            self._discovery("coin98"), api_key=KEY, transport=recorder.transport
+        )
+        row = artifact["programs"][0]
+        self.assertEqual(row["outcome"], "FETCH_FAILED")
+        self.assertEqual(row["failure_reason"], "tool_error")
+        self.assertIsNone(row["program"])
+        self.assertEqual(row["targets_observed"], 0)
+        # Still present in the sweep, and nothing says the programme is gone.
+        self.assertEqual(len(artifact["programs"]), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            sweep.write_sweep(tmp, artifact)
+            text = sweep.artifact_path(tmp).read_text(encoding="utf-8")
+        for leak in ("404", "Not Found", "example.invalid", "url="):
+            self.assertNotIn(leak, text, leak)
+
+    def test_structural_rejections_still_read_as_malformed_document(self):
+        broken = load("coin98")
+        broken["status"] = []
+        self.assertEqual(self._reason(ok(broken)), "malformed_document")
+
     def test_an_unreviewed_failure_fails_closed_into_the_generic_class(self):
         class Novel(adapter.HackenProofSourceError):
             """A future adapter failure nobody has classified yet."""
