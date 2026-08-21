@@ -42,7 +42,7 @@ guessing on a timer, so there isn't one.
 """
 
 import argparse
-import importlib
+import importlib.util
 import json
 import os
 import stat

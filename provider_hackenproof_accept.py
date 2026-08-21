@@ -36,7 +36,7 @@ needs a reviewed reason code that does not exist yet -- see the module note in
 """
 
 import argparse
-import importlib
+import importlib.util
 import json
 import os
 import sys
