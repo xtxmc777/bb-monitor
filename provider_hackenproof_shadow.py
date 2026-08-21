@@ -74,6 +74,7 @@ FAILURE_PROGRAM_MISMATCH = "program_mismatch"
 FAILURE_PROTOCOL = "protocol_error"
 FAILURE_RATE_LIMITED = "rate_limited"
 FAILURE_READ_FAILED = "read_failed"
+FAILURE_SESSION_MISSING = "session_missing"
 FAILURE_TOOL = "tool_error"
 FAILURE_TRANSPORT = "transport_error"
 FAILURE_REASONS = (
@@ -83,6 +84,7 @@ FAILURE_REASONS = (
     FAILURE_PROTOCOL,
     FAILURE_RATE_LIMITED,
     FAILURE_READ_FAILED,
+    FAILURE_SESSION_MISSING,
     FAILURE_TOOL,
     FAILURE_TRANSPORT,
 )
@@ -92,6 +94,7 @@ FAILURE_REASONS = (
 # as this programme having a problem.
 FAILURE_BY_EXCEPTION = (
     (adapter.HackenProofRateLimitError, FAILURE_RATE_LIMITED),
+    (adapter.HackenProofSessionError, FAILURE_SESSION_MISSING),
     (adapter.HackenProofToolError, FAILURE_TOOL),
     (adapter.HackenProofStatusError, FAILURE_HTTP_STATUS),
     (adapter.HackenProofProtocolError, FAILURE_PROTOCOL),
@@ -110,6 +113,40 @@ def failure_reason_for(error):
         if isinstance(error, kind):
             return reason
     return FAILURE_READ_FAILED
+
+
+# Startup stages, closed.  Exit 3 alone could not tell an operator whether the
+# credential, the catalogue or the provider was the problem; these can, and they
+# carry no exception text, no provider body, no URL and no session id.
+STAGE_SECRET = "secret_unreadable"
+STAGE_DISCOVERY = "discovery_unavailable"
+STAGE_SESSION = "session"
+STAGE_SWEEP = "sweep"
+STAGE_PERSIST = "artifact_not_persisted"
+STAGE_PROVEN = "provider_proven_not_persisted"
+STAGE_ARGUMENTS = "arguments_invalid"
+STAGES = (
+    STAGE_ARGUMENTS,
+    STAGE_DISCOVERY,
+    STAGE_PERSIST,
+    STAGE_PROVEN,
+    STAGE_SECRET,
+    STAGE_SESSION,
+    STAGE_SWEEP,
+)
+
+
+class StageError(Exception):
+    """One startup stage failed.  Carries the stage code and nothing else."""
+
+    def __init__(self, stage, detail=None):
+        if stage not in STAGES:
+            raise HackenProofSweepError("stage is unsupported")
+        if detail is not None and detail not in FAILURE_REASONS:
+            raise HackenProofSweepError("stage detail is unsupported")
+        super().__init__(stage if detail is None else f"{stage}:{detail}")
+        self.stage = stage
+        self.detail = detail
 
 
 MAX_RETRIES = 2
@@ -398,6 +435,16 @@ def run_sweep(discovery, *, api_key, transport=None, sleep=time.sleep,
     """
 
     session = adapter.open_session(api_key=api_key, transport=transport)
+    return sweep_with_session(
+        discovery, api_key=api_key, session=session, transport=transport,
+        sleep=sleep, retries=retries,
+    )
+
+
+def sweep_with_session(discovery, *, api_key, session, transport=None,
+                       sleep=time.sleep, retries=MAX_RETRIES):
+    """The reads, given a session somebody else opened."""
+
     summaries = []
     for slug in discovery["inputs"]:
         summaries.append(
@@ -512,6 +559,7 @@ def build_parser():
     parser.add_argument("--store-root")
     parser.add_argument("--proven-root")
     parser.add_argument("--partition")
+    parser.add_argument("--api-key-file")
     parser.add_argument("--state-root")
     parser.add_argument("--discovery-only", action="store_true")
     return parser
@@ -520,16 +568,22 @@ def build_parser():
 def main(argv=None):
     try:
         args = build_parser().parse_args(argv)
-        if args.store_root:
-            # A discovery source that will not answer stops the sweep here,
-            # before a session is opened.  It is never an empty programme set.
-            found = discovery.discover(
-                args.store_root, proven_root=args.proven_root
-            )
-        elif args.partition:
-            found = discover(load_rows(args.partition))
-        else:
-            raise HackenProofSweepError("a sweep needs a discovery source")
+        try:
+            if args.store_root:
+                # A discovery source that will not answer stops the sweep here,
+                # before a session is opened.  Never an empty programme set.
+                found = discovery.discover(
+                    args.store_root, proven_root=args.proven_root
+                )
+            elif args.partition:
+                found = discover(load_rows(args.partition))
+            else:
+                raise StageError(STAGE_ARGUMENTS)
+        except StageError:
+            raise
+        except (discovery.HackenProofDiscoveryError, HackenProofSweepError,
+                OSError, ValueError):
+            raise StageError(STAGE_DISCOVERY) from None
         if args.discovery_only:
             print(
                 json.dumps(
@@ -544,12 +598,36 @@ def main(argv=None):
             )
             return 0
         if not args.state_root:
-            raise HackenProofSweepError("a sweep needs a state root")
-        artifact = run_sweep(found, api_key=adapter.load_api_key())
-        write_sweep(args.state_root, artifact)
+            raise StageError(STAGE_ARGUMENTS)
+        try:
+            # Named explicitly in production: the home-relative default is not
+            # visible to a unit that protects home, and a credential the service
+            # cannot see is a startup failure, not a sweep failure.
+            api_key = adapter.load_api_key(args.api_key_file)
+        except adapter.HackenProofSourceError:
+            raise StageError(STAGE_SECRET) from None
+        try:
+            session = adapter.open_session(api_key=api_key)
+        except adapter.HackenProofSourceError as error:
+            raise StageError(STAGE_SESSION, failure_reason_for(error)) from None
+        try:
+            artifact = sweep_with_session(found, api_key=api_key, session=session)
+        except adapter.HackenProofSourceError as error:
+            raise StageError(STAGE_SWEEP, failure_reason_for(error)) from None
+        try:
+            write_sweep(args.state_root, artifact)
+        except (HackenProofSweepError, OSError, ValueError):
+            raise StageError(STAGE_PERSIST) from None
         if args.proven_root:
-            # Remember every slug the provider just answered for by name.
-            discovery.record_from_sweep(args.proven_root, artifact)
+            # Remember every slug the provider just answered for by name.  A
+            # sweep whose memory did not reach the disk is not a success.
+            try:
+                discovery.record_from_sweep(args.proven_root, artifact)
+            except (discovery.HackenProofDiscoveryError, OSError, ValueError):
+                raise StageError(STAGE_PROVEN) from None
+    except StageError as stage:
+        print(f"HACKENPROOF_SWEEP: FAILED ({stage})", file=sys.stderr)
+        return 3
     except (HackenProofSweepError, discovery.HackenProofDiscoveryError,
             adapter.HackenProofSourceError, OSError, ValueError) as exc:
         print(f"HACKENPROOF_SWEEP: FAILED ({type(exc).__name__})", file=sys.stderr)

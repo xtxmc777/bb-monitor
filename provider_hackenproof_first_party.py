@@ -346,6 +346,15 @@ class HackenProofToolError(HackenProofSourceError):
     """
 
 
+class HackenProofSessionError(HackenProofProtocolError):
+    """The handshake produced no usable session.
+
+    A subclass of the protocol error because that is what it is, and its own
+    type because "the server answered but named no session" is the one startup
+    failure an operator most needs told apart from the rest.
+    """
+
+
 class HackenProofTransportError(HackenProofSourceError):
     """The request never produced an answer."""
 
@@ -549,7 +558,7 @@ def open_session(*, api_key, transport=None):
     _decode_body(payload, label="initialize")
     session = (headers or {}).get(SESSION_HEADER)
     if not isinstance(session, str) or not SESSION_RE.match(session or ""):
-        raise HackenProofSourceError("initialize returned no usable session")
+        raise HackenProofSessionError("initialize returned no usable session")
     status, headers, _payload = _post(
         {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
         api_key=api_key,

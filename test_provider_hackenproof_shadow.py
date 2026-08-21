@@ -7,10 +7,13 @@ and refused, not read -- and to make sure none of them can be mistaken for a
 programme losing its targets.
 """
 
+import contextlib
 import copy
+import io
 import json
 import os
 import pathlib
+import shutil
 import stat
 import tempfile
 import unittest
@@ -556,6 +559,86 @@ class RateLimit(unittest.TestCase):
         )
         self.assertEqual(artifact["candidate"], 1)
         self.assertEqual(artifact["fetch_failed"], 1)
+
+
+class StartupStages(unittest.TestCase):
+    """Exit 3 now says which stage failed, and only that."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="hp-stage-", dir=os.path.expanduser("~"))
+        os.chmod(self.base, 0o700)
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def _run(self, argv):
+        stream = io.StringIO()
+        with contextlib.redirect_stderr(stream):
+            code = sweep.main(argv)
+        return code, stream.getvalue().strip()
+
+    def test_every_stage_code_is_closed(self):
+        self.assertEqual(
+            sweep.STAGES,
+            ("arguments_invalid", "discovery_unavailable", "artifact_not_persisted",
+             "provider_proven_not_persisted", "secret_unreadable", "session", "sweep"),
+        )
+        for bad in ("something_new", "", None):
+            with self.assertRaises(sweep.HackenProofSweepError):
+                sweep.StageError(bad)
+        with self.assertRaises(sweep.HackenProofSweepError):
+            sweep.StageError("session", "not_a_reviewed_reason")
+
+    def test_no_discovery_source_names_the_argument_stage(self):
+        code, text = self._run([])
+        self.assertEqual(code, 3)
+        self.assertIn("arguments_invalid", text)
+
+    def test_an_unreadable_discovery_source_names_its_stage(self):
+        code, text = self._run(
+            ["--store-root", os.path.join(self.base, "absent"), "--discovery-only"]
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("discovery_unavailable", text)
+
+    def test_a_missing_secret_names_the_secret_stage(self):
+        partition = os.path.join(self.base, "rows.json")
+        with open(partition, "w", encoding="utf-8") as handle:
+            json.dump({"programs": [
+                {"url": "https://hackenproof.com/coin98/coin98"}]}, handle)
+        code, text = self._run([
+            "--partition", partition,
+            "--state-root", self.base,
+            "--api-key-file", os.path.join(self.base, "absent-key"),
+        ])
+        self.assertEqual(code, 3)
+        self.assertIn("secret_unreadable", text)
+
+    def test_a_stage_code_carries_no_provider_or_credential_text(self):
+        # The detail half is drawn from the closed failure vocabulary and the
+        # stage half from the closed stage tuple; nothing else can appear.
+        for detail in sweep.FAILURE_REASONS:
+            error = sweep.StageError(sweep.STAGE_SESSION, detail)
+            rendered = str(error)
+            # Structural rather than a word blacklist: "http_status_error" is a
+            # reviewed code and contains "http", so the honest guarantee is that
+            # both halves come from closed tuples and nothing else is rendered.
+            stage, _, carried = rendered.partition(":")
+            self.assertIn(stage, sweep.STAGES)
+            self.assertIn(carried, sweep.FAILURE_REASONS)
+            self.assertEqual(rendered, f"{stage}:{carried}")
+
+    def test_the_session_stage_distinguishes_a_missing_session(self):
+        self.assertIn("session_missing", sweep.FAILURE_REASONS)
+        self.assertEqual(
+            sweep.failure_reason_for(
+                adapter.HackenProofSessionError("no session")
+            ),
+            "session_missing",
+        )
+        # Still a protocol error to anything that catches the parent type.
+        self.assertTrue(
+            issubclass(adapter.HackenProofSessionError,
+                       adapter.HackenProofProtocolError)
+        )
 
 
 class FailClosed(unittest.TestCase):
