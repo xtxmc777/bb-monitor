@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+
+"""Proofs for the HackenProof authenticated first-party adapter (slice 1).
+
+The load-bearing distinction is between an unknown asset and an unknown scope.
+The first must cost one target's classification; the second must cost the whole
+programme.  Most of what follows exists to pin that line down.
+"""
+
+import copy
+import json
+import os
+import pathlib
+import stat
+import tempfile
+import unittest
+
+import provider_hackenproof_first_party as source
+
+FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "hackenproof"
+
+# Written as an escape, never as a literal, so this file stays readable text.
+CONTROL = "\x01"
+
+
+def load(slug):
+    with open(FIXTURES / f"{slug}.json", "rb") as handle:
+        return json.loads(handle.read().decode("utf-8"))
+
+
+def by_target(program):
+    return {record["raw_target"]: record for record in program["records"]}
+
+
+class CapturedScope(unittest.TestCase):
+    """The three authenticated responses captured in the bounded proof."""
+
+    def test_coin98_in_and_out_of_scope_are_explicit(self):
+        program = source.build_program(load("coin98"))
+        records = by_target(program)
+        self.assertEqual(program["provider"], "hackenproof")
+        self.assertEqual(program["provider_program_key"], "coin98")
+        self.assertEqual(len(records), 7)
+        for target in (
+            "https://apps.apple.com/us/app/coin98-wallet/id1561969966",
+            "https://play.google.com/store/apps/details"
+            "?id=coin98.crypto.finance.media&pli=1",
+            "https://chrome.coin98.com",
+        ):
+            self.assertEqual(records[target]["scope_status"], "in_scope", target)
+        for target in (
+            "*.coin98.com",
+            "search.coin98.com",
+            "blog.coin98.com",
+            "campaign.coin98.com",
+        ):
+            self.assertEqual(records[target]["scope_status"], "out_of_scope", target)
+
+    def test_wildcard_keeps_its_own_type(self):
+        records = by_target(source.build_program(load("coin98")))
+        self.assertEqual(records["*.coin98.com"]["asset_type"], "wildcard")
+        self.assertEqual(records["search.coin98.com"]["asset_type"], "host")
+
+    def test_url_shapes_do_not_become_hosts(self):
+        records = by_target(source.build_program(load("myetherwallet")))
+        self.assertEqual(
+            records["www.myetherwallet.com/wallet/access"]["asset_type"], "url"
+        )
+        self.assertEqual(
+            records["https://github.com/MyEtherWallet/MyEtherWallet/tree/feat/v7"][
+                "asset_type"
+            ],
+            "url",
+        )
+        self.assertEqual(records["app.myetherwallet.com"]["asset_type"], "host")
+
+    def test_store_locators_become_mobile_apps(self):
+        records = by_target(source.build_program(load("coin98")))
+        self.assertEqual(
+            records["https://apps.apple.com/us/app/coin98-wallet/id1561969966"][
+                "asset_type"
+            ],
+            "mobile_app",
+        )
+        self.assertEqual(
+            records[
+                "https://play.google.com/store/apps/details"
+                "?id=coin98.crypto.finance.media&pli=1"
+            ]["asset_type"],
+            "mobile_app",
+        )
+
+    def test_smart_contract_repository_is_not_a_blockchain_address(self):
+        program = source.build_program(load("impermax-finance-smart-contracts"))
+        records = by_target(program)
+        self.assertEqual(len(records), 2)
+        for record in records.values():
+            self.assertEqual(record["asset_type"], "repository")
+        self.assertNotIn(
+            "smart_contract", {r["asset_type"] for r in program["records"]}
+        )
+        self.assertEqual(
+            records["https://github.com/Impermax-Finance/lending-vault/tree/main"][
+                "scope_status"
+            ],
+            "in_scope",
+        )
+        self.assertEqual(
+            records[
+                "https://github.com/Impermax-Finance/lending-vault/tree/main/"
+                "contracts/test"
+            ]["scope_status"],
+            "out_of_scope",
+        )
+
+    def test_free_prose_target_is_unknown_and_never_a_host(self):
+        records = by_target(source.build_program(load("myetherwallet")))
+        for target in ("IOS App MEW wallet", "Android App MEW wallet"):
+            self.assertEqual(records[target]["asset_type"], "unknown", target)
+            self.assertNotEqual(records[target]["asset_type"], "host")
+            self.assertEqual(records[target]["raw_target"], target)
+
+    def test_description_is_preserved_but_never_promoted(self):
+        records = by_target(source.build_program(load("myetherwallet")))
+        prose = records["IOS App MEW wallet"]
+        # The description holds a real store URL.  It is kept, and it does not
+        # turn the prose target into a mobile app.
+        self.assertEqual(
+            prose["raw_target_description"],
+            "https://apps.apple.com/app/id1464614025",
+        )
+        self.assertEqual(prose["asset_type"], "unknown")
+        self.assertEqual(
+            records["app.myetherwallet.com"]["raw_target_description"],
+            "https://app.myetherwallet.com/",
+        )
+        self.assertEqual(
+            records["https://github.com/MyEtherWallet/MyEtherWallet/tree/feat/v7"][
+                "raw_target_description"
+            ],
+            "",
+        )
+
+    def test_lifecycle_metadata_is_preserved(self):
+        program = source.build_program(load("impermax-finance-smart-contracts"))
+        self.assertEqual(program["lifecycle_state"], "published")
+        self.assertEqual(program["status_name"], "Completed")
+        self.assertEqual(program["start_date"], "19 Jan 2024")
+        self.assertEqual(program["end_date"], "09 Mar 2026")
+        self.assertEqual(program["published_date"], "19 Jan 2024")
+        self.assertIs(program["unending_program"], False)
+        self.assertIsNotNone(program["status_downtime"])
+        active = source.build_program(load("coin98"))
+        self.assertEqual(active["status_name"], "Active")
+        self.assertIsNone(active["end_date"])
+        self.assertIsNone(active["status_downtime"])
+        self.assertIs(active["unending_program"], True)
+
+    def test_raw_scopes_travel_with_the_artifact(self):
+        document = load("coin98")
+        program = source.build_program(document)
+        self.assertEqual(program["raw_scopes"], document["scopes"])
+        self.assertEqual(program["raw_document_sha256"], source._digest(document))
+
+
+class OpenTitleTaxonomy(unittest.TestCase):
+    """A label we have not reviewed must not cost us the programme."""
+
+    def test_unknown_future_title_yields_unknown_and_no_hold(self):
+        document = load("coin98")
+        document["scopes"].append(
+            {
+                "criticality": "Critical",
+                "out_of_scope": False,
+                "target": "0xAbCdEf0123456789",
+                "target_description": "",
+                "title": "Blockchain Network",
+            }
+        )
+        outcome = source.normalize_program(document)
+        self.assertEqual(outcome["decision"], "CANDIDATE")
+        self.assertIsNone(outcome["hold_reason"])
+        records = by_target(outcome["program"])
+        self.assertEqual(len(records), 8)
+        self.assertEqual(records["0xAbCdEf0123456789"]["asset_type"], "unknown")
+        self.assertEqual(records["0xAbCdEf0123456789"]["scope_status"], "in_scope")
+        # The programme's other seven targets are untouched.
+        self.assertEqual(records["*.coin98.com"]["asset_type"], "wildcard")
+
+    def test_unmappable_locator_under_a_reviewed_title_is_unknown(self):
+        self.assertEqual(
+            source.classify_target("Web", "not a hostname at all"), "unknown"
+        )
+        self.assertEqual(source.classify_target("iOS", "MEW wallet"), "unknown")
+        self.assertEqual(
+            source.classify_target("Smart Contract", "0x1234567890abcdef"),
+            "unknown",
+        )
+        self.assertEqual(
+            source.classify_target("Other", "https://chrome.example.com"), "unknown"
+        )
+
+    def test_reviewed_titles_are_the_only_claimed_mappings(self):
+        self.assertEqual(
+            source.REVIEWED_TITLES, ("Android", "iOS", "Smart Contract", "Web")
+        )
+        self.assertNotIn("smart_contract", source.ASSET_TYPES)
+        self.assertNotIn("blockchain", source.ASSET_TYPES)
+
+
+class ScopeContract(unittest.TestCase):
+    """An unreadable scope is not an empty scope and not a dropped target."""
+
+    def test_missing_out_of_scope_holds_the_program(self):
+        document = load("coin98")
+        del document["scopes"][0]["out_of_scope"]
+        outcome = source.normalize_program(document)
+        self.assertEqual(outcome["decision"], "HOLD")
+        self.assertEqual(outcome["hold_reason"], "scope_out_of_scope_missing")
+        self.assertIsNone(outcome["program"])
+        with self.assertRaises(source.HackenProofScopeContractError):
+            source.build_program(document)
+
+    def test_null_out_of_scope_holds_the_program(self):
+        document = load("coin98")
+        document["scopes"][0]["out_of_scope"] = None
+        outcome = source.normalize_program(document)
+        self.assertEqual(outcome["decision"], "HOLD")
+        self.assertEqual(outcome["hold_reason"], "scope_out_of_scope_not_boolean")
+
+    def test_non_boolean_out_of_scope_holds_the_program(self):
+        for bad in ("false", "true", 0, 1, [], {}, 1.0):
+            document = load("coin98")
+            document["scopes"][2]["out_of_scope"] = bad
+            outcome = source.normalize_program(document)
+            self.assertEqual(outcome["decision"], "HOLD", repr(bad))
+            self.assertEqual(
+                outcome["hold_reason"], "scope_out_of_scope_not_boolean", repr(bad)
+            )
+
+    def test_scope_contract_is_checked_before_a_target_is_dropped(self):
+        # A target bad enough to be dropped must not be able to hide a scope
+        # field that is already broken.
+        document = load("coin98")
+        document["scopes"][0]["out_of_scope"] = "no"
+        document["scopes"][0]["target"] = None
+        outcome = source.normalize_program(document)
+        self.assertEqual(outcome["decision"], "HOLD")
+        self.assertEqual(outcome["hold_reason"], "scope_out_of_scope_not_boolean")
+
+    def test_contradictory_scope_status_holds_the_program(self):
+        document = load("coin98")
+        clone = copy.deepcopy(document["scopes"][2])
+        clone["out_of_scope"] = not clone["out_of_scope"]
+        document["scopes"].append(clone)
+        outcome = source.normalize_program(document)
+        self.assertEqual(outcome["decision"], "HOLD")
+        self.assertEqual(outcome["hold_reason"], "scope_status_conflict")
+
+    def test_conflicting_scope_survives_a_differing_description(self):
+        document = load("coin98")
+        clone = copy.deepcopy(document["scopes"][2])
+        clone["out_of_scope"] = not clone["out_of_scope"]
+        clone["target_description"] = "a note that does not change the target"
+        clone["title"] = "Other"
+        document["scopes"].append(clone)
+        outcome = source.normalize_program(document)
+        self.assertEqual(outcome["decision"], "HOLD")
+        self.assertEqual(outcome["hold_reason"], "scope_status_conflict")
+
+    def test_identical_repeated_target_is_collapsed_not_held(self):
+        document = load("coin98")
+        document["scopes"].append(copy.deepcopy(document["scopes"][2]))
+        outcome = source.normalize_program(document)
+        self.assertEqual(outcome["decision"], "CANDIDATE")
+        self.assertEqual(len(outcome["program"]["records"]), 7)
+
+    def test_a_hold_is_not_a_source_failure(self):
+        self.assertFalse(
+            issubclass(
+                source.HackenProofScopeContractError, source.HackenProofSourceError
+            )
+        )
+
+
+class FailClosed(unittest.TestCase):
+    """Malformed targets are dropped and counted, never repaired."""
+
+    def test_control_characters_reject_the_target(self):
+        document = load("coin98")
+        document["scopes"][2]["target"] = "*" + CONTROL + ".coin98.com"
+        program = source.build_program(document)
+        self.assertEqual(len(program["records"]), 6)
+        self.assertEqual(
+            program["rejected_target_counts"],
+            {"target_value_control_characters": 1},
+        )
+        # Never repaired into the value the provider did not say.
+        self.assertNotIn(
+            "*.coin98.com", {r["raw_target"] for r in program["records"]}
+        )
+
+    def test_control_characters_in_the_description_reject_the_target(self):
+        document = load("myetherwallet")
+        document["scopes"][0]["target_description"] = (
+            "https://app.myetherwallet.com/" + CONTROL
+        )
+        program = source.build_program(document)
+        self.assertEqual(
+            program["rejected_target_counts"],
+            {"target_description_control_characters": 1},
+        )
+
+    def test_oversize_values_reject_the_target(self):
+        document = load("coin98")
+        document["scopes"][2]["target"] = "a" * (source.MAX_VALUE_CHARS + 1)
+        document["scopes"][3]["target_description"] = "b" * (
+            source.MAX_VALUE_CHARS + 1
+        )
+        program = source.build_program(document)
+        self.assertEqual(
+            program["rejected_target_counts"],
+            {
+                "target_description_exceeds_bound": 1,
+                "target_value_exceeds_bound": 1,
+            },
+        )
+        self.assertEqual(len(program["records"]), 5)
+
+    def test_missing_or_unusable_labels_reject_the_target(self):
+        document = load("coin98")
+        document["scopes"][0]["target"] = None
+        document["scopes"][1]["title"] = ""
+        document["scopes"][2]["criticality"] = None
+        program = source.build_program(document)
+        self.assertEqual(
+            program["rejected_target_counts"],
+            {
+                "target_criticality_unusable": 1,
+                "target_title_unusable": 1,
+                "target_value_missing": 1,
+            },
+        )
+
+    def test_non_text_description_is_named_for_what_it_is(self):
+        document = load("coin98")
+        document["scopes"][2]["target_description"] = 17
+        program = source.build_program(document)
+        self.assertEqual(
+            program["rejected_target_counts"],
+            {"target_description_unusable": 1},
+        )
+
+    def test_unreadable_documents_fail_rather_than_hold(self):
+        for mutate in (
+            lambda d: d.pop("scopes"),
+            lambda d: d.update(scopes={}),
+            lambda d: d.update(program="Not A Slug"),
+            lambda d: d.update(program=None),
+            lambda d: d.update(title=""),
+            lambda d: d.update(status=[]),
+            lambda d: d.update(unending_program="yes"),
+            lambda d: d.update(scopes=[["not", "an", "object"]]),
+        ):
+            document = load("coin98")
+            mutate(document)
+            with self.assertRaises(source.HackenProofSourceError):
+                source.normalize_program(document)
+
+    def test_scope_bound_is_enforced(self):
+        document = load("coin98")
+        document["scopes"] = [
+            copy.deepcopy(document["scopes"][0])
+            for _ in range(source.MAX_SCOPES_PER_PROGRAM + 1)
+        ]
+        with self.assertRaises(source.HackenProofSourceError):
+            source.build_program(document)
+
+
+class Identity(unittest.TestCase):
+    """Deterministic identity and byte-stable replay."""
+
+    def test_record_id_is_deterministic_and_target_specific(self):
+        first = by_target(source.build_program(load("coin98")))
+        second = by_target(source.build_program(load("coin98")))
+        self.assertEqual(
+            {t: r["record_id"] for t, r in first.items()},
+            {t: r["record_id"] for t, r in second.items()},
+        )
+        self.assertEqual(len({r["record_id"] for r in first.values()}), len(first))
+        self.assertEqual(
+            first["*.coin98.com"]["record_id"],
+            source.record_id_for(
+                "coin98", "wildcard", "out_of_scope", "*.coin98.com", ""
+            ),
+        )
+
+    def test_record_id_ignores_reward_tier_but_follows_scope(self):
+        document = load("coin98")
+        before = by_target(source.build_program(document))["*.coin98.com"]
+        document["scopes"][2]["criticality"] = "Medium"
+        after = by_target(source.build_program(document))["*.coin98.com"]
+        self.assertEqual(before["record_id"], after["record_id"])
+        self.assertEqual(after["criticality"], "Medium")
+        document["scopes"][2]["out_of_scope"] = False
+        moved = by_target(source.build_program(document))["*.coin98.com"]
+        self.assertNotEqual(before["record_id"], moved["record_id"])
+
+    def test_replay_is_byte_and_digest_stable(self):
+        for slug in ("coin98", "impermax-finance-smart-contracts", "myetherwallet"):
+            first = source.build_program(load(slug))
+            second = source.build_program(load(slug))
+            self.assertEqual(
+                source._canonical_bytes(first),
+                source._canonical_bytes(second),
+                slug,
+            )
+            self.assertEqual(first["semantic_sha256"], second["semantic_sha256"], slug)
+            body = {
+                k: v
+                for k, v in first.items()
+                if k not in source.SEMANTIC_EXCLUDED_FIELDS
+            }
+            self.assertEqual(first["semantic_sha256"], source._digest(body), slug)
+
+    def test_the_clock_is_not_a_change_signal(self):
+        # status.downtime was observed moving between two reads of the same
+        # completed programme.  It is evidence, not meaning.
+        document = load("impermax-finance-smart-contracts")
+        before = source.build_program(document)
+        document["status"]["downtime"] = document["status"]["downtime"] + 41964.8
+        after = source.build_program(document)
+        self.assertNotEqual(before["status_downtime"], after["status_downtime"])
+        self.assertEqual(before["semantic_sha256"], after["semantic_sha256"])
+        self.assertNotEqual(
+            before["raw_document_sha256"], after["raw_document_sha256"]
+        )
+
+    def test_scope_order_does_not_change_the_digest(self):
+        document = load("coin98")
+        shuffled = copy.deepcopy(document)
+        shuffled["scopes"] = list(reversed(shuffled["scopes"]))
+        self.assertEqual(
+            [r["record_id"] for r in source.build_program(document)["records"]],
+            [r["record_id"] for r in source.build_program(shuffled)["records"]],
+        )
+
+    def test_a_scope_change_changes_the_digest(self):
+        document = load("coin98")
+        before = source.build_program(document)["semantic_sha256"]
+        document["scopes"][2]["out_of_scope"] = False
+        self.assertNotEqual(before, source.build_program(document)["semantic_sha256"])
+
+    def test_artifact_schema_is_closed(self):
+        program = source.build_program(load("coin98"))
+        self.assertEqual(set(program), set(source.PROGRAM_FIELDS))
+        for record in program["records"]:
+            self.assertEqual(set(record), set(source.RECORD_FIELDS))
+            self.assertIn(record["asset_type"], source.ASSET_TYPES)
+            self.assertIn(record["scope_status"], source.SCOPE_STATUSES)
+
+
+class Transport(unittest.TestCase):
+    """Read-only, session-aware, and silent about credentials."""
+
+    KEY = "k" * 64
+    SESSION = "session-abcdef0123456789"
+
+    def _envelope(self, document):
+        return json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(document)}],
+                    "isError": False,
+                },
+            }
+        ).encode("utf-8")
+
+    def test_session_setup_then_one_read_only_call(self):
+        seen = []
+
+        def transport(body, *, api_key, session=None):
+            seen.append((body.get("method"), session, body.get("params")))
+            if body.get("method") == "initialize":
+                return (
+                    200,
+                    self.SESSION,
+                    json.dumps(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {}}}
+                    ).encode("utf-8"),
+                )
+            if body.get("method") == "notifications/initialized":
+                return 202, None, b""
+            return 200, None, self._envelope(load("coin98"))
+
+        session = source.open_session(api_key=self.KEY, transport=transport)
+        self.assertEqual(session, self.SESSION)
+        document = source.fetch_program_document(
+            "coin98", api_key=self.KEY, session=session, transport=transport
+        )
+        self.assertEqual(document["program"], "coin98")
+        self.assertEqual(
+            [method for method, _, _ in seen],
+            ["initialize", "notifications/initialized", "tools/call"],
+        )
+        self.assertEqual(seen[1][1], self.SESSION)
+        self.assertEqual(seen[2][1], self.SESSION)
+        self.assertEqual(seen[2][2]["name"], "get_program_info")
+        self.assertEqual(seen[2][2]["arguments"], {"program": "coin98"})
+
+    def test_a_failed_handshake_is_not_a_session(self):
+        def transport(body, *, api_key, session=None):
+            if body.get("method") == "initialize":
+                return (
+                    200,
+                    self.SESSION,
+                    json.dumps(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {}}}
+                    ).encode("utf-8"),
+                )
+            return 400, None, b""
+
+        with self.assertRaises(source.HackenProofSourceError):
+            source.open_session(api_key=self.KEY, transport=transport)
+
+    def test_initialize_without_a_session_header_fails(self):
+        def transport(body, *, api_key, session=None):
+            return (
+                200,
+                None,
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {}}}
+                ).encode("utf-8"),
+            )
+
+        with self.assertRaises(source.HackenProofSourceError):
+            source.open_session(api_key=self.KEY, transport=transport)
+
+    def test_only_read_only_tools_are_reachable(self):
+        self.assertEqual(source.READ_ONLY_TOOLS, frozenset({"get_program_info"}))
+        for forbidden in (
+            "change_state",
+            "add_comment",
+            "change_severity",
+            "add_labels",
+            "triage_report",
+            "delete_comment",
+        ):
+            self.assertNotIn(forbidden, source.READ_ONLY_TOOLS)
+
+    def test_sse_framing_is_read(self):
+        def transport(body, *, api_key, session=None):
+            payload = self._envelope(load("myetherwallet")).decode("utf-8")
+            return 200, None, f"event: message\ndata: {payload}\n\n".encode("utf-8")
+
+        document = source.fetch_program_document(
+            "myetherwallet",
+            api_key=self.KEY,
+            session=self.SESSION,
+            transport=transport,
+        )
+        self.assertEqual(document["program"], "myetherwallet")
+
+    def test_tool_errors_and_bad_shapes_fail_closed(self):
+        cases = (
+            (
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {"content": [], "isError": True},
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                200,
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": 2, "error": {"code": -32602}}
+                ).encode("utf-8"),
+            ),
+            (403, self._envelope(load("coin98"))),
+            (200, b"not json"),
+            (200, json.dumps({"jsonrpc": "2.0", "id": 2}).encode("utf-8")),
+        )
+        for status, payload in cases:
+
+            def transport(body, *, api_key, session=None, _s=status, _p=payload):
+                return _s, None, _p
+
+            with self.assertRaises(source.HackenProofSourceError):
+                source.fetch_program_document(
+                    "coin98",
+                    api_key=self.KEY,
+                    session=self.SESSION,
+                    transport=transport,
+                )
+
+    def test_bad_slug_never_reaches_the_transport(self):
+        def transport(body, *, api_key, session=None):
+            raise AssertionError("transport must not be reached")
+
+        for slug in ("Coin98", "../coin98", "coin 98", "", None, "a" * 200):
+            with self.assertRaises(source.HackenProofSourceError):
+                source.fetch_program_document(
+                    slug,
+                    api_key=self.KEY,
+                    session=self.SESSION,
+                    transport=transport,
+                )
+
+    def test_transport_failures_never_quote_the_credential(self):
+        def transport(body, *, api_key, session=None):
+            raise RuntimeError(
+                f"upstream said {api_key} with session {session} was rejected"
+            )
+
+        with self.assertRaises(source.HackenProofSourceError) as caught:
+            source.fetch_program_document(
+                "coin98",
+                api_key=self.KEY,
+                session=self.SESSION,
+                transport=transport,
+            )
+        message = str(caught.exception)
+        self.assertNotIn(self.KEY, message)
+        self.assertNotIn(self.SESSION, message)
+        self.assertIn("RuntimeError", message)
+
+
+class Secret(unittest.TestCase):
+    """The key is read late, bounded, and never lands in an artifact."""
+
+    def _write(self, tmp, value, mode=0o600):
+        path = os.path.join(tmp, "key")
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write(value)
+        os.chmod(path, mode)
+        return path
+
+    def test_key_is_read_from_its_private_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, "k" * 64 + "\n")
+            self.assertEqual(source.load_api_key(path), "k" * 64)
+
+    def test_group_or_world_readable_key_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, "k" * 64, mode=0o640)
+            with self.assertRaises(source.HackenProofSourceError):
+                source.load_api_key(path)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+
+    def test_implausible_keys_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for value in ("short", "k" * 20, "k" * 40 + " space", "k" * 40 + CONTROL):
+                path = self._write(tmp, value)
+                with self.assertRaises(source.HackenProofSourceError):
+                    source.load_api_key(path)
+
+    def test_default_path_is_the_approved_secret_location(self):
+        self.assertTrue(
+            source.DEFAULT_API_KEY_PATH.endswith(
+                ".config/bb-monitor/secrets/hackenproof-researcher-api-key"
+            )
+        )
+
+    def test_artifacts_carry_no_credential_or_session_material(self):
+        for slug in ("coin98", "impermax-finance-smart-contracts", "myetherwallet"):
+            serialized = source._canonical_bytes(
+                source.build_program(load(slug))
+            ).decode("utf-8")
+            lowered = serialized.lower()
+            for marker in ("x-api-key", "authorization", "mcp-session", "bearer "):
+                self.assertNotIn(marker, lowered, f"{slug}:{marker}")
+
+    def test_fixtures_carry_no_credential_or_session_material(self):
+        for path in sorted(FIXTURES.glob("*.json")):
+            document = json.loads(path.read_text(encoding="utf-8"))
+            # Scope evidence only: the credential and the session id live in
+            # request headers and never in a programme document.
+            for key in ("scopes", "program", "title", "state", "status"):
+                self.assertIn(key, document, path.name)
+            serialized = json.dumps(document)
+            for marker in ("X-Api-Key", "Mcp-Session-Id", "Authorization: "):
+                self.assertNotIn(marker, serialized, f"{path.name}:{marker}")
+
+
+class PublicDiscovery(unittest.TestCase):
+    """Which public catalogue rows are evidence of a programme slug."""
+
+    def test_two_segment_url_is_an_exact_slug(self):
+        state, slug = source.classify_public_url(
+            "https://hackenproof.com/coin98/coin98"
+        )
+        self.assertEqual(state, "EXACT_PROGRAM_SLUG")
+        self.assertEqual(slug, "coin98")
+        state, slug = source.classify_public_url(
+            "https://hackenproof.com/impermax-finance/"
+            "impermax-finance-smart-contracts"
+        )
+        self.assertEqual(state, "EXACT_PROGRAM_SLUG")
+        self.assertEqual(slug, "impermax-finance-smart-contracts")
+
+    def test_one_segment_url_is_unresolved_not_a_guess(self):
+        state, slug = source.classify_public_url(
+            "https://hackenproof.com/myetherwallet"
+        )
+        self.assertEqual(state, "UNRESOLVED_PROGRAM_SLUG")
+        self.assertIsNone(slug)
+
+    def test_foreign_or_malformed_rows_are_unresolved(self):
+        for url in (
+            "https://example.com/a/b",
+            "https://hackenproof.com/",
+            "",
+            None,
+            "https://hackenproof.com/a/b/c",
+        ):
+            state, slug = source.classify_public_url(url)
+            self.assertEqual(state, "UNRESOLVED_PROGRAM_SLUG", repr(url))
+            self.assertIsNone(slug)
+
+
+if __name__ == "__main__":
+    unittest.main()

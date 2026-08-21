@@ -1,0 +1,97 @@
+{
+  "audit_program": false,
+  "custom_blocks": [
+    {
+      "description": "Any activities conducted in a manner consistent with this policy will be considered authorized conduct and we will not initiate legal action against you. If legal action is initiated by a third party against you in connection with activities conducted under this policy, we will take steps to make it known that your actions were conducted in compliance with this policy.\r\n\r\nThank you for helping keep MyEtherWallet and our users safe!",
+      "id": "6a5a7e0140041c000de16f82",
+      "position": 0,
+      "title": "Safe Harbor"
+    },
+    {
+      "description": "## Getting Started\r\n\r\n* You can download MEW wallet Android App from the[ Google Play Store](https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://play.google.com/store/apps/details?id=com.myetherwallet.mewwallet&pli=1).\r\n* You can download our MEW wallet IOS App from the [iOS store](https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://hackenproof.com/redirect?url=https://apps.apple.com/app/id1464614025)\r\n* Current live version of MEW web: https://www.myetherwallet.com/\r\n* Code base of the current live version of MEW web can be found at: https://github.com/MyEtherWallet/MyEtherWallet\r\n\r\n## Wallet Creation\r\n\r\n* You will need to create a wallet for all products.\r\n* On MEW wallet app, the wallet will be created for you. Please use native wallet creation process, do not recover from other wallets.\r\n* To test myetherwallet.com you can use wallet creation feature, mew wallet, web3 extension wallet (like enkrypt) or download other mobile apps that are supported on access wallet page.",
+      "id": "6a5a7e0140041c000de16f83",
+      "position": 1,
+      "title": "Test Plan"
+    }
+  ],
+  "dual_defence": false,
+  "end_date": null,
+  "focus_area": "## IN-SCOPE – WEB VULNERABILITIES\r\nWe are interested in the following vulnerabilities:\r\n\r\n* Business logic issues\r\n* Payments manipulation\r\n* Remote code execution (RCE)\r\n* Injection vulnerabilities (SQL, XXE)\r\n* File inclusions (Local & Remote)\r\n* Access Control Issues (IDOR, Privilege Escalation, etc.)\r\n* Leakage of sensitive information\r\n* Server-Side Request Forgery (SSRF)\r\n* Cross-Site Request Forgery (CSRF)\r\n* Cross-Site Scripting (XSS)\r\n* Directory traversal\r\n* Other vulnerabilities with a clear potential loss\r\n\r\n## Out of scope vulnerabilities\r\nWhen reporting vulnerabilities, please consider (1) attack scenario / exploitability, and (2) security impact of the bug. The following issues are considered out of scope:\r\n\r\n* Clickjacking on pages with no sensitive actions\r\n* Cross-Site Request Forgery (CSRF) on unauthenticated forms or forms with no sensitive actions\r\n* Attacks requiring MITM or physical access to a user's device.\r\n* Previously known vulnerable libraries without a working Proof of Concept.\r\n* Comma Separated Values (CSV) injection without demonstrating a vulnerability.\r\n* Missing best practices in SSL/TLS configuration.\r\n* Any activity that could lead to the disruption of our service (DoS).\r\n* Content spoofing and text injection issues without showing an attack vector/without being able to modify HTML/CSS\r\n* Rate limiting or bruteforce issues on non-authentication endpoints\r\n* Missing best practices in Content Security Policy.\r\n* Missing HttpOnly or Secure flags on cookies\r\n* Missing email best practices (Invalid, incomplete or missing SPF/DKIM/DMARC records, etc.)\r\n* Vulnerabilities only affecting users of outdated or unpatched browsers [Less than 2 stable versions behind the latest released stable version]\r\n* Software version disclosure / Banner identification issues / Descriptive error messages or headers (e.g. stack traces, application or server errors).\r\n* Public Zero-day vulnerabilities that have had an official patch for less than 1 month will be awarded on a case by case basis.\r\n* Tabnabbing\r\n* Open redirect - unless an additional security impact can be demonstrated\r\n* Issues that require unlikely user interaction\r\n* Software bugs that have no security impact.\r\n* Public User data, such as, public address, balances, transaction information etc. stored unencrypted on external storage and private directory.\r\n* Runtime hacking exploits (exploits only possible in a jailbroken environment)\r\n* Require physical connection to the device with developer-level debugging tool.\r\n* Result in an application-level crash, or simply mention the possibility of MITM without an exploit.\r\n* Vulnerabilities on sites hosted by third parties unless they lead to a vulnerability on the app.\r\n* Known Bugs (ie: long token decimals in Enkrypt Browser Extension results in white space)\r\n* WebRTC protocol and implementation.\r\n* Socket.io protocol",
+  "labels": {
+    "languages": [],
+    "platforms": [],
+    "project_types": [
+      "Wallet"
+    ],
+    "types": [
+      "Web",
+      "apps"
+    ]
+  },
+  "poc_required": true,
+  "program": "myetherwallet",
+  "program_rules": "* Please provide detailed reports with reproducible steps. If the report is not detailed enough to reproduce the issue, the issue will not be eligible for a reward.\r\n* Submit one vulnerability per report, unless you need to chain vulnerabilities to provide impact.\r\n* When duplicates occur, we only award the first report that was received (provided that it can be fully reproduced).\r\n* Multiple vulnerabilities caused by one underlying issue will be awarded one bounty.\r\n* Social engineering (e.g. phishing, vishing, smishing) is prohibited.\r\n* Make a good faith effort to avoid privacy violations, destruction of data, and interruption or degradation of our service. Only interact with accounts you own or with explicit permission of the account holder.",
+  "published_date": "21 Jun 2023",
+  "rewards": {
+    "critical_max": 3000.0,
+    "critical_min": 3000.0,
+    "high_max": 1500.0,
+    "high_min": 1500.0,
+    "low_max": 350.0,
+    "low_min": 350.0,
+    "medium_max": 700.0,
+    "medium_min": 700.0
+  },
+  "scopes": [
+    {
+      "criticality": "Critical",
+      "out_of_scope": false,
+      "target": "app.myetherwallet.com",
+      "target_description": "https://app.myetherwallet.com/",
+      "title": "Web"
+    },
+    {
+      "criticality": "Critical",
+      "out_of_scope": false,
+      "target": "IOS App MEW wallet",
+      "target_description": "https://apps.apple.com/app/id1464614025",
+      "title": "iOS"
+    },
+    {
+      "criticality": "Critical",
+      "out_of_scope": false,
+      "target": "Android App MEW wallet",
+      "target_description": "https://play.google.com/store/apps/details?id=com.myetherwallet.mewwallet",
+      "title": "Android"
+    },
+    {
+      "criticality": "Critical",
+      "out_of_scope": false,
+      "target": "https://github.com/MyEtherWallet/MyEtherWallet/tree/feat/v7",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "criticality": "Critical",
+      "out_of_scope": false,
+      "target": "www.myetherwallet.com/wallet/access",
+      "target_description": "https://www.myetherwallet.com/wallet/access",
+      "title": "Web"
+    },
+    {
+      "criticality": "Critical",
+      "out_of_scope": true,
+      "target": "www.mewwallet.com",
+      "target_description": "https://www.mewwallet.com/",
+      "title": "Web"
+    }
+  ],
+  "start_date": "21 Jun 2023",
+  "state": "published",
+  "status": {
+    "downtime": null,
+    "name": "Active"
+  },
+  "title": "MyEtherWallet",
+  "unending_program": true
+}

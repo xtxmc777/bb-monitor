@@ -1,0 +1,57 @@
+{
+  "audit_program": false,
+  "custom_blocks": [],
+  "dual_defence": false,
+  "end_date": "09 Mar 2026",
+  "focus_area": "## IN-SCOPE: SMART CONTRACT VULNERABILITIES\r\nWe are looking for evidence and reasons for incorrect behavior of the smart contract, which could cause unintended functionality:\r\n\r\n* Stealing or loss of funds\r\n* Unauthorized transaction\r\n* Transaction manipulation\r\n* Attacks on logic (behavior of the code is different from the business description)\r\n* Reentrancy\r\n* Reordering\r\n* Over and underflows\r\n\r\n## OUT OF SCOPE: SMART CONTRACT VULNERABILITIES\r\n* Unexpected behavior/insolvency in one of underlying Borrowable smart contracts.\r\n* Temporary freezing of funds because of low liquidity (when everything is borrowed) is expected behavior and not a vulnerability.\r\n* Theoretical vulnerabilities without any proof or demonstration\r\n* Vulnerabilities which can be exploited through the front run attacks only\r\n* Old compiler version\r\n* The compiler version is not locked\r\n* Vulnerabilities in imported contracts\r\n* Code style guide violations\r\n* Redundant code\r\n* Gas optimizations\r\n* Best practice issues",
+  "labels": {
+    "languages": [
+      "Solidity"
+    ],
+    "platforms": [],
+    "project_types": [
+      "Lending"
+    ],
+    "types": [
+      "smart contract"
+    ]
+  },
+  "poc_required": false,
+  "program": "impermax-finance-smart-contracts",
+  "program_rules": "* Avoid using web application scanners for automatic vulnerability searching which generates massive traffic\r\n* Make every effort not to damage or restrict the availability of products, services, or infrastructure\r\n* Avoid compromising any personal data, interruption, or degradation of any service\r\n* Don’t access or modify other user data, localize all tests to your accounts\r\n* Perform testing only within the scope\r\n* Don’t exploit any DoS/DDoS vulnerabilities, social engineering attacks, or spam\r\n* Don’t spam forms or account creation flows using automated scanners\r\n* In case you find chain vulnerabilities we’ll pay only for vulnerability with the highest severity.\r\n* Don’t break any law and stay in the defined scope\r\n* Any details of found vulnerabilities must not be communicated to anyone who is not a HackenProof Team or an authorized employee of this Company without appropriate permission",
+  "published_date": "19 Jan 2024",
+  "rewards": {
+    "critical_max": 100000.0,
+    "critical_min": 50000.0,
+    "high_max": 20000.0,
+    "high_min": 20000.0,
+    "low_max": 500.0,
+    "low_min": 500.0,
+    "medium_max": 4000.0,
+    "medium_min": 4000.0
+  },
+  "scopes": [
+    {
+      "criticality": "Critical",
+      "out_of_scope": false,
+      "target": "https://github.com/Impermax-Finance/lending-vault/tree/main",
+      "target_description": "",
+      "title": "Smart Contract"
+    },
+    {
+      "criticality": "None",
+      "out_of_scope": true,
+      "target": "https://github.com/Impermax-Finance/lending-vault/tree/main/contracts/test",
+      "target_description": "",
+      "title": "Smart Contract"
+    }
+  ],
+  "start_date": "19 Jan 2024",
+  "state": "published",
+  "status": {
+    "downtime": 14164468.65366,
+    "name": "Completed"
+  },
+  "title": "Impermax Finance Smart Contracts",
+  "unending_program": false
+}
