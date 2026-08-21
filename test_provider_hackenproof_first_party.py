@@ -406,6 +406,23 @@ class Identity(unittest.TestCase):
         moved = by_target(source.build_program(document))["*.coin98.com"]
         self.assertNotEqual(before["record_id"], moved["record_id"])
 
+    def test_criticality_change_is_observable_without_a_new_target(self):
+        # record_id must stay target identity, so a tier edit cannot look like
+        # an added and a removed asset.  The change still has to be visible
+        # somewhere, or a provider-side reward change would be invisible.
+        document = load("coin98")
+        before = source.build_program(document)
+        document["scopes"][2]["criticality"] = "Medium"
+        after = source.build_program(document)
+        self.assertEqual(
+            [r["record_id"] for r in before["records"]],
+            [r["record_id"] for r in after["records"]],
+        )
+        self.assertNotEqual(before["semantic_sha256"], after["semantic_sha256"])
+        self.assertIn(
+            "Medium", {r["criticality"] for r in after["records"]}
+        )
+
     def test_replay_is_byte_and_digest_stable(self):
         for slug in ("coin98", "impermax-finance-smart-contracts", "myetherwallet"):
             first = source.build_program(load(slug))
@@ -486,14 +503,14 @@ class Transport(unittest.TestCase):
             if body.get("method") == "initialize":
                 return (
                     200,
-                    self.SESSION,
+                    {"Mcp-Session-Id": self.SESSION},
                     json.dumps(
                         {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {}}}
                     ).encode("utf-8"),
                 )
             if body.get("method") == "notifications/initialized":
-                return 202, None, b""
-            return 200, None, self._envelope(load("coin98"))
+                return 202, {}, b""
+            return 200, {}, self._envelope(load("coin98"))
 
         session = source.open_session(api_key=self.KEY, transport=transport)
         self.assertEqual(session, self.SESSION)
@@ -515,12 +532,12 @@ class Transport(unittest.TestCase):
             if body.get("method") == "initialize":
                 return (
                     200,
-                    self.SESSION,
+                    {"Mcp-Session-Id": self.SESSION},
                     json.dumps(
                         {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {}}}
                     ).encode("utf-8"),
                 )
-            return 400, None, b""
+            return 400, {}, b""
 
         with self.assertRaises(source.HackenProofSourceError):
             source.open_session(api_key=self.KEY, transport=transport)
@@ -529,7 +546,7 @@ class Transport(unittest.TestCase):
         def transport(body, *, api_key, session=None):
             return (
                 200,
-                None,
+                {},
                 json.dumps(
                     {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {}}}
                 ).encode("utf-8"),
@@ -553,7 +570,7 @@ class Transport(unittest.TestCase):
     def test_sse_framing_is_read(self):
         def transport(body, *, api_key, session=None):
             payload = self._envelope(load("myetherwallet")).decode("utf-8")
-            return 200, None, f"event: message\ndata: {payload}\n\n".encode("utf-8")
+            return 200, {}, f"event: message\ndata: {payload}\n\n".encode("utf-8")
 
         document = source.fetch_program_document(
             "myetherwallet",
@@ -588,7 +605,7 @@ class Transport(unittest.TestCase):
         for status, payload in cases:
 
             def transport(body, *, api_key, session=None, _s=status, _p=payload):
-                return _s, None, _p
+                return _s, {}, _p
 
             with self.assertRaises(source.HackenProofSourceError):
                 source.fetch_program_document(
@@ -610,6 +627,39 @@ class Transport(unittest.TestCase):
                     session=self.SESSION,
                     transport=transport,
                 )
+
+    def test_rate_limit_is_its_own_answer_with_a_bounded_hint(self):
+        def transport(body, *, api_key, session=None):
+            return 429, {"Retry-After": "7"}, b""
+
+        with self.assertRaises(source.HackenProofRateLimitError) as caught:
+            source.fetch_program_document(
+                "coin98", api_key=self.KEY, session=self.SESSION,
+                transport=transport,
+            )
+        self.assertEqual(caught.exception.retry_after, 7)
+
+    def test_unparseable_or_absurd_retry_after_is_bounded(self):
+        self.assertIsNone(source.retry_after_seconds({}))
+        self.assertIsNone(source.retry_after_seconds({"Retry-After": "Wed, 21 Oct"}))
+        self.assertIsNone(source.retry_after_seconds(None))
+        self.assertEqual(
+            source.retry_after_seconds({"Retry-After": "99999"}),
+            source.MAX_RETRY_AFTER_SECONDS,
+        )
+
+    def test_refused_credential_is_its_own_answer(self):
+        for status in (401, 403):
+            def transport(body, *, api_key, session=None, _s=status):
+                return _s, {}, b""
+
+            with self.assertRaises(source.HackenProofAuthError):
+                source.fetch_program_document(
+                    "coin98", api_key=self.KEY, session=self.SESSION,
+                    transport=transport,
+                )
+            with self.assertRaises(source.HackenProofAuthError):
+                source.open_session(api_key=self.KEY, transport=transport)
 
     def test_transport_failures_never_quote_the_credential(self):
         def transport(body, *, api_key, session=None):

@@ -62,6 +62,7 @@ import os
 import re
 import stat
 import sys
+import urllib.error
 import urllib.request
 
 PROVIDER = "hackenproof"
@@ -73,6 +74,12 @@ API_URL = "https://mcp.hackenproof.com/mcp"
 API_HOST = "mcp.hackenproof.com"
 API_KEY_HEADER = "X-Api-Key"
 SESSION_HEADER = "Mcp-Session-Id"
+RETRY_AFTER_HEADER = "Retry-After"
+READ_HEADERS = (SESSION_HEADER, RETRY_AFTER_HEADER)
+STATUS_OK = 200
+STATUS_RATE_LIMITED = 429
+STATUS_UNAUTHORIZED = (401, 403)
+MAX_RETRY_AFTER_SECONDS = 300
 PROTOCOL_VERSION = "2025-06-18"
 CLIENT_NAME = "bb-monitor-hackenproof-shadow"
 CLIENT_VERSION = "1"
@@ -227,6 +234,23 @@ class HackenProofSourceError(ValueError):
     """One closed failure type.  A failure is never an empty success."""
 
 
+class HackenProofRateLimitError(HackenProofSourceError):
+    """The provider asked us to wait.  Carries its own hint, bounded."""
+
+    def __init__(self, retry_after=None):
+        super().__init__("provider rate limited the request")
+        self.retry_after = retry_after
+
+
+class HackenProofAuthError(HackenProofSourceError):
+    """The credential or session was refused.
+
+    Separate from every other failure because the answer is different: one
+    programme can fail and the sweep goes on, but a refused credential means
+    every remaining request would be refused too, and retrying it is hammering.
+    """
+
+
 class HackenProofScopeContractError(ValueError):
     """Scope semantics are unreadable, so the programme is HELD.
 
@@ -296,6 +320,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _read_headers(response):
+    """Only the two response headers this module acts on."""
+
+    return {
+        name: response.headers.get(name)
+        for name in READ_HEADERS
+        if response.headers.get(name) is not None
+    }
+
+
 def _default_transport(body, *, api_key, session=None, timeout=TIMEOUT_SECONDS):
     headers = {
         "Accept": "application/json, text/event-stream",
@@ -309,12 +343,15 @@ def _default_transport(body, *, api_key, session=None, timeout=TIMEOUT_SECONDS):
         API_URL, data=_canonical_bytes(body), method="POST", headers=headers
     )
     opener = urllib.request.build_opener(_NoRedirect)
-    with opener.open(request, timeout=timeout) as response:
-        if response.geturl() != API_URL:
-            raise HackenProofSourceError("first-party request was redirected")
-        payload = response.read(MAX_RESPONSE_BYTES + 1)
-        returned = response.headers.get(SESSION_HEADER)
-        return response.status, returned, payload
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            if response.geturl() != API_URL:
+                raise HackenProofSourceError("first-party request was redirected")
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
+            return response.status, _read_headers(response), payload
+    except urllib.error.HTTPError as error:
+        # A 429 or a 401 is an answer with a header we need, not a dead socket.
+        return error.code, _read_headers(error), error.read(MAX_RESPONSE_BYTES + 1)
 
 
 def _post(body, *, api_key, session=None, transport=None, label):
@@ -363,8 +400,25 @@ def _decode_body(payload, *, label):
     return result
 
 
-def _check_status(status, *, label):
-    if isinstance(status, bool) or not isinstance(status, int) or status != 200:
+def retry_after_seconds(headers):
+    """Delta-seconds only, bounded.  An HTTP-date is treated as no hint."""
+
+    if not isinstance(headers, dict):
+        return None
+    raw = headers.get(RETRY_AFTER_HEADER)
+    if not isinstance(raw, str) or not raw.strip().isdigit():
+        return None
+    return min(int(raw.strip()), MAX_RETRY_AFTER_SECONDS)
+
+
+def _check_status(status, *, headers=None, label):
+    if isinstance(status, bool) or not isinstance(status, int):
+        raise HackenProofSourceError(f"{label} answered with an unexpected status")
+    if status == STATUS_RATE_LIMITED:
+        raise HackenProofRateLimitError(retry_after_seconds(headers))
+    if status in STATUS_UNAUTHORIZED:
+        raise HackenProofAuthError(f"{label} credential or session was refused")
+    if status != STATUS_OK:
         raise HackenProofSourceError(f"{label} answered with an unexpected status")
 
 
@@ -375,7 +429,7 @@ def open_session(*, api_key, transport=None):
     and never written to an artifact.
     """
 
-    status, session, payload = _post(
+    status, headers, payload = _post(
         {
             "jsonrpc": "2.0",
             "id": 1,
@@ -390,11 +444,12 @@ def open_session(*, api_key, transport=None):
         transport=transport,
         label="initialize",
     )
-    _check_status(status, label="initialize")
+    _check_status(status, headers=headers, label="initialize")
     _decode_body(payload, label="initialize")
+    session = (headers or {}).get(SESSION_HEADER)
     if not isinstance(session, str) or not SESSION_RE.match(session or ""):
         raise HackenProofSourceError("initialize returned no usable session")
-    status, _returned, _payload = _post(
+    status, headers, _payload = _post(
         {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
         api_key=api_key,
         session=session,
@@ -403,6 +458,10 @@ def open_session(*, api_key, transport=None):
     )
     # A notification has no result to read, so its status is the only evidence
     # the handshake completed.  Ignoring it would hide a half-open session.
+    if status == STATUS_RATE_LIMITED:
+        raise HackenProofRateLimitError(retry_after_seconds(headers))
+    if status in STATUS_UNAUTHORIZED:
+        raise HackenProofAuthError("initialized credential or session was refused")
     if isinstance(status, bool) or not isinstance(status, int) or not (
         200 <= status < 300
     ):
@@ -442,7 +501,7 @@ def fetch_program_document(slug, *, api_key, session, transport=None):
         raise HackenProofSourceError("program slug is invalid")
     if not isinstance(session, str) or not SESSION_RE.match(session or ""):
         raise HackenProofSourceError("session is invalid")
-    status, _returned, payload = _post(
+    status, headers, payload = _post(
         {
             "jsonrpc": "2.0",
             "id": 2,
@@ -454,7 +513,7 @@ def fetch_program_document(slug, *, api_key, session, transport=None):
         transport=transport,
         label="program",
     )
-    _check_status(status, label="program")
+    _check_status(status, headers=headers, label="program")
     result = _decode_body(payload, label="program")
     return _tool_document(result, label="program")
 
