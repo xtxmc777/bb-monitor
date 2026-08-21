@@ -47,6 +47,7 @@ import sys
 import time
 from pathlib import Path
 
+import provider_hackenproof_discovery as discovery
 import provider_hackenproof_first_party as adapter
 
 SWEEP_SCHEMA_VERSION = 1
@@ -506,7 +507,11 @@ class SafeArgumentParser(argparse.ArgumentParser):
 
 def build_parser():
     parser = SafeArgumentParser(add_help=False)
-    parser.add_argument("--partition", required=True)
+    # Production reads the accepted ProjectDiscovery view; --partition stays for
+    # fixtures and offline replay and is never the production path.
+    parser.add_argument("--store-root")
+    parser.add_argument("--proven-root")
+    parser.add_argument("--partition")
     parser.add_argument("--state-root")
     parser.add_argument("--discovery-only", action="store_true")
     return parser
@@ -515,15 +520,24 @@ def build_parser():
 def main(argv=None):
     try:
         args = build_parser().parse_args(argv)
-        discovery = discover(load_rows(args.partition))
+        if args.store_root:
+            # A discovery source that will not answer stops the sweep here,
+            # before a session is opened.  It is never an empty programme set.
+            found = discovery.discover(
+                args.store_root, proven_root=args.proven_root
+            )
+        elif args.partition:
+            found = discover(load_rows(args.partition))
+        else:
+            raise HackenProofSweepError("a sweep needs a discovery source")
         if args.discovery_only:
             print(
                 json.dumps(
                     {
-                        "exact": len(discovery["exact"]),
-                        "inputs": len(discovery["inputs"]),
-                        "provider_proven": len(discovery["provider_proven"]),
-                        "unresolved": discovery["unresolved"],
+                        "exact": len(found["exact"]),
+                        "inputs": len(found["inputs"]),
+                        "provider_proven": len(found["provider_proven"]),
+                        "unresolved": found["unresolved"],
                     },
                     sort_keys=True,
                 )
@@ -531,10 +545,13 @@ def main(argv=None):
             return 0
         if not args.state_root:
             raise HackenProofSweepError("a sweep needs a state root")
-        artifact = run_sweep(discovery, api_key=adapter.load_api_key())
+        artifact = run_sweep(found, api_key=adapter.load_api_key())
         write_sweep(args.state_root, artifact)
-    except (HackenProofSweepError, adapter.HackenProofSourceError, OSError,
-            ValueError) as exc:
+        if args.proven_root:
+            # Remember every slug the provider just answered for by name.
+            discovery.record_from_sweep(args.proven_root, artifact)
+    except (HackenProofSweepError, discovery.HackenProofDiscoveryError,
+            adapter.HackenProofSourceError, OSError, ValueError) as exc:
         print(f"HACKENPROOF_SWEEP: FAILED ({type(exc).__name__})", file=sys.stderr)
         return 3
     print(

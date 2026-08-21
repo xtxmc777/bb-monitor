@@ -1114,7 +1114,13 @@ class Secret(unittest.TestCase):
         for path in sorted(FIXTURES.glob("*.json")):
             document = json.loads(path.read_text(encoding="utf-8"))
             seen += 1
-            if "cases" in document:
+            if "programs" in document and "scopes" not in document:
+                # The accepted-catalogue partition: programme URLs and nothing
+                # else. Public data, no provider document, no scope.
+                for entry in document["programs"]:
+                    self.assertEqual(set(entry), {"program"})
+                    self.assertEqual(set(entry["program"]), {"program_url"})
+            elif "cases" in document:
                 # The taxonomy fixture: (title, target) pairs and nothing else.
                 for case in document["cases"]:
                     self.assertEqual(
@@ -1130,7 +1136,7 @@ class Secret(unittest.TestCase):
             serialized = json.dumps(document)
             for marker in ("X-Api-Key", "Mcp-Session-Id", "Authorization: "):
                 self.assertNotIn(marker, serialized, f"{path.name}:{marker}")
-        self.assertEqual(seen, 4)
+        self.assertEqual(seen, 5)
 
 
 class PublicDiscovery(unittest.TestCase):

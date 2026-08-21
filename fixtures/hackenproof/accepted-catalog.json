@@ -1,0 +1,489 @@
+{
+  "accepted_view_schema_version": 1,
+  "note": "The HackenProof partition of the accepted ProjectDiscovery view as it stood in production on 2026-08-21: only the programme URLs each row carries, in accepted-view shape. Public catalogue data, copied through the store contract, not re-fetched.",
+  "policy_version": 1,
+  "program_count": 95,
+  "programs": [
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/1inch/1inch-smart-contract"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/allbridge/allbridge"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/alphax/alphax-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/assetmantle/assetmantle"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/asymetrix"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/aurora"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bigone-global-exchange/bigone-global-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bingx/bingx-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitcastle/bitcastle-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitdelta/bitdelta-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitexen"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitforex/bitforex"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitkub/bitkub"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitmart-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitrue/bitrue"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/bitstorage-finance/bitstorage-web-and-api"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/blofin/blofin-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/blueberry-protocol-foundation/blueberry-protocol-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/btse/btse-bug-bounty-program"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/chainstack/chainstack"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/citex-exchange/citex-web-and-api"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/civic/civic-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/coin98/coin98"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/coingecko/coingecko"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/coinmetro/coinmetro-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/coinsbit/coinsbit"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/coinstore/coinstore"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/cointr-pro/cointr-pro-mobile-and-api"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/coinw/coinw-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/cryptology/cryptology"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/deepcoin/deepcoin-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/deltaprime/deltaprime-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/dex-trade/dex-trade"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/dexalot"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/dexe-protocol/dexe-protocol-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/difx/difx"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/dodoex"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/envelop/envelop-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/evaa"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/exmo/exmo"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/exzi/exzi-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/fastex/fastex-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/filmio"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/gate-dot-io/gate-dot-io-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/hacken/hackenproof"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/horizon-protocol/horizon-protocol-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/impermax-finance/impermax-finance-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/iotex/iotex"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/jojo/jojo-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/kinza/kinza-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/kolibrio/alfred-telegram-trading-bot"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/kucoin"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/kuna/kuna-crypto-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/latoken/latoken-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/lcx/lcx"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/letsexchange/letsexchange-web-and-api"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/metamask/metamask-validator-staking-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/metis/metis-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/myetherwallet"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/mysten-labs/sui-wallet"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/near"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/nicehash"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/okcoin/okcoin"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/okx-1/okx"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/oort/oort-protocol"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/p2b-exchange/p2b-exchange"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/pionex/pionex-app-and-api"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/plisio/plisio"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/pointpay/pointpay-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/poloniex/poloniex-web-and-api"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/polygon-technology/polygon-pos"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/probit-global/probit-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/pumb-dot-ua"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/router/router-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/shido/shido-network-protocol"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/smardex/smardex-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/smilee/smilee-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/sui/sui-protocol"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/superfluid/superfluid-super-token-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/ternoa"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/tetu/tetu-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/tickets-travel-network/tickets-travel-network-slash-updated-ui"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/tokenize-xchange/tokenize-xchange-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/ton-diamonds/ton-diamonds-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/toobit/toobit-web-and-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/trustee/trustee-plus-mobile"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/uacatsdivision"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/unicorn-ultra/u2staking-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/vaultka/vaultka-smart-contracts"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/vechain"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/vertex-protocol"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/whitebit/whitebit"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/whitemarket/whitemarket-web"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/xt/xt"
+      }
+    },
+    {
+      "program": {
+        "program_url": "https://hackenproof.com/zetachain"
+      }
+    }
+  ],
+  "source": {
+    "partition": "catalog",
+    "provider": "projectdiscovery/public-bugbounty-programs",
+    "source_id": "projectdiscovery:public-bugbounty-programs:catalog"
+  },
+  "source_key": "fd7f8fae29562bc4b0fe1cf1d05fb5c1fa7ce2f19df5f267ac0548729d0cee15"
+}
