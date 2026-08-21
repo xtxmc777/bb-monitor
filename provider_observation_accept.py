@@ -55,6 +55,7 @@ import sys
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
 RECEIPT_MODULE_PATH = REPOSITORY_ROOT / "provider_shadow_result_receipt.py"
+HOLDS_MODULE_PATH = REPOSITORY_ROOT / "provider_program_holds.py"
 
 ACCEPTED_VIEW_SCHEMA_VERSION = 1
 ACCEPTED_ROOT_SCHEMA_VERSION = 1
@@ -151,10 +152,62 @@ _receipt_helper = _load_repository_module(
     RECEIPT_MODULE_PATH, "provider_shadow_result_receipt_accept_private"
 )
 
+_holds = _load_repository_module(
+    HOLDS_MODULE_PATH, "provider_program_holds_accept_private"
+)
+
 ACCEPTED_VIEW_KIND = _store.ACCEPTED_VIEW_OBJECT_KIND
 
 
-def program_eligibility_for(observation):
+def _merge_declared_holds(eligibility, bundle, program_keys):
+    """Fold a source's own programme holds into eligibility v1.
+
+    The shape does not change -- ``held_programs`` already carries a key and a
+    reason-count map, and the counts are keyed by free-form reason strings -- so
+    no eligibility schema version moves and nothing already on disk is affected.
+
+    A declared hold for a programme that is also in the observation replaces
+    nothing: the reasons are merged, because a programme can be both quarantined
+    for a target and declared unsafe for its scope contract.
+    """
+
+    if bundle is None:
+        return eligibility
+    declared = _holds.reason_counts_of(bundle)
+    if not declared:
+        return eligibility
+    merged = {
+        entry["provider_program_key"]: dict(entry["reason_counts"])
+        for entry in eligibility["held_programs"]
+    }
+    for key, counts in declared.items():
+        target = merged.setdefault(key, {})
+        for reason, count in counts.items():
+            target[reason] = target.get(reason, 0) + count
+    held_keys = set(merged)
+    return {
+        # A held key outside the observation costs no eligible programme: it has
+        # no current version to take.
+        "eligible_program_count": len(set(program_keys) - held_keys),
+        "held_program_count": len(held_keys),
+        "held_programs": [
+            {
+                "provider_program_key": key,
+                "reason_counts": {
+                    reason: merged[key][reason] for reason in sorted(merged[key])
+                },
+            }
+            for key in sorted(merged)
+        ],
+        "program_eligibility_schema_version": PROGRAM_ELIGIBILITY_SCHEMA_VERSION,
+        "source_hold_required": eligibility["source_hold_required"],
+        "total_program_count": eligibility["total_program_count"],
+        "unattributable_reason_counts": eligibility["unattributable_reason_counts"],
+        "unattributable_record_count": eligibility["unattributable_record_count"],
+    }
+
+
+def program_eligibility_for(observation, *, bundle=None):
     """Compute eligibility v1 for either accepted observation contract.
 
     A normalized snapshot has no quarantine or conflict concept at all, so
@@ -165,17 +218,22 @@ def program_eligibility_for(observation):
     if "canonical_candidate" in observation:
         _receipt_helper._load_toolkit_api()
         try:
-            return _receipt_helper.build_program_eligibility(observation)
+            eligibility = _receipt_helper.build_program_eligibility(observation)
         except Exception as exc:
             raise ObservationAcceptError(
                 "observation does not yield program eligibility"
             ) from exc
+        keys = {
+            program["provider_program_key"]
+            for program in observation["canonical_candidate"]["programs"]
+        }
+        return _merge_declared_holds(eligibility, bundle, keys)
     if "programs" not in observation or "program_count" not in observation:
         raise ObservationAcceptError("observation contract is not acceptable")
     total = observation["program_count"]
     if total != len(observation["programs"]):
         raise ObservationAcceptError("snapshot program count mismatch")
-    return {
+    snapshot = {
         "eligible_program_count": total,
         "held_program_count": 0,
         "held_programs": [],
@@ -185,6 +243,11 @@ def program_eligibility_for(observation):
         "unattributable_reason_counts": {},
         "unattributable_record_count": 0,
     }
+    return _merge_declared_holds(
+        snapshot,
+        bundle,
+        {program["provider_program_key"] for program in observation["programs"]},
+    )
 
 
 def _expect_digest(value, *, label):
@@ -592,7 +655,8 @@ def _count_roots(parent_fd):
     return sum(1 for name in names if ROOT_NAME_RE.fullmatch(name))
 
 
-def accept_receipt(root, *, source_identity, receipt_id, _store_factory=None):
+def accept_receipt(root, *, source_identity, receipt_id, program_holds_root=None,
+                   _store_factory=None):
     """Promote one eligible observation into a persistent accepted view."""
 
     factory = (
@@ -610,7 +674,14 @@ def accept_receipt(root, *, source_identity, receipt_id, _store_factory=None):
                 source_identity, receipt_id
             )
             source_key = receipt["source_key"]
-            eligibility = program_eligibility_for(observation)
+            # Read, never taken from the caller: a run whose bundle was not
+            # durably written cannot advance an accepted root that depends on it.
+            bundle = None
+            if program_holds_root is not None:
+                bundle = _holds.read_bundle(
+                    program_holds_root, source_key, receipt["run_id"]
+                )
+            eligibility = program_eligibility_for(observation, bundle=bundle)
             if not isinstance(eligibility, dict):
                 raise ObservationAcceptError(
                     "receipt carries no program eligibility"
@@ -647,20 +718,39 @@ def accept_receipt(root, *, source_identity, receipt_id, _store_factory=None):
                 raise ObservationAcceptError(
                     "eligibility disagrees with the observation"
                 )
-            unknown = held_keys - set(programs)
+            previous_root = current_accepted_root(read_accepted_roots(store), source_key)
+            previous_view = (
+                read_accepted_view(store, previous_root["view"])
+                if previous_root is not None
+                else None
+            )
+            previous_keys = (
+                set()
+                if previous_view is None
+                else {entry["provider_program_key"] for entry in previous_view["programs"]}
+            )
+            if bundle is not None:
+                # The run's own identity set must cover what the run observed,
+                # or the bundle is describing a different run than this receipt.
+                declared = set(bundle["current_program_keys"])
+                if set(programs) - declared:
+                    raise ObservationAcceptError(
+                        "observation program is outside the declared run"
+                    )
+            # A programme may be held because this run saw it and could not read
+            # it, or because it is already accepted and this run says nothing
+            # about it.  A key that is neither is not a programme anybody proved
+            # exists, and no amount of declaring makes it one.
+            admissible = set(programs) | previous_keys
+            if bundle is not None:
+                admissible |= set(bundle["current_program_keys"])
+            unknown = held_keys - admissible
             if unknown:
                 raise ObservationAcceptError("held program is not in the source")
             eligible_keys = set(programs) - held_keys
             if len(eligible_keys) != eligibility["eligible_program_count"]:
                 raise ObservationAcceptError("eligibility eligible count mismatch")
 
-            roots = read_accepted_roots(store)
-            previous_root = current_accepted_root(roots, source_key)
-            previous_view = (
-                read_accepted_view(store, previous_root["view"])
-                if previous_root is not None
-                else None
-            )
             if previous_view is not None and (
                 previous_view["source_key"] != source_key
             ):
