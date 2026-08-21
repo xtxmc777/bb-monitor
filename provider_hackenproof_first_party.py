@@ -110,12 +110,21 @@ HOSTNAME_RE = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\.?$"
 )
 SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
-GITHUB_REPOSITORY_RE = re.compile(
-    r"^https://github\.com/[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}(?:/.*)?$"
-)
+ANY_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+REPOSITORY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+# The forges the toolkit's reviewed repository canonicalization knows.  Naming
+# any other host as a repository would claim a canonicalization that does not
+# exist for it.
+REPOSITORY_HOSTS = ("bitbucket.org", "github.com", "gitlab.com")
 STORE_URL_PREFIXES = (
     "https://apps.apple.com/",
     "https://play.google.com/",
+)
+# A block explorer address page.  Matched on the path shape rather than a host
+# allowlist, because a new chain brings a new explorer host every few months and
+# the shape is what carries the meaning.
+EXPLORER_ADDRESS_RE = re.compile(
+    r"^https?://[^/]+/address/0x[0-9a-fA-F]{40}(?:[/?#].*)?$", re.IGNORECASE
 )
 
 # Canonical asset types, a subset of the toolkit's closed vocabulary.  "product"
@@ -143,7 +152,22 @@ TITLE_WEB = "Web"
 TITLE_IOS = "iOS"
 TITLE_ANDROID = "Android"
 TITLE_SMART_CONTRACT = "Smart Contract"
-REVIEWED_TITLES = (TITLE_ANDROID, TITLE_IOS, TITLE_SMART_CONTRACT, TITLE_WEB)
+
+# Titles whose targets were inspected across the whole 62-programme shadow
+# sweep and found to be plain locators: a host, a wildcard, a forge repository
+# or a URL.  A title outside this set is still not guessed at.
+LOCATOR_TITLES = (
+    "API",
+    "Code",
+    "Infrastructure",
+    "Other",
+    "Protocol",
+    TITLE_SMART_CONTRACT,
+    TITLE_WEB,
+    "Web3",
+)
+MOBILE_TITLES = (TITLE_ANDROID, TITLE_IOS)
+REVIEWED_TITLES = tuple(sorted(LOCATOR_TITLES + MOBILE_TITLES))
 
 DECISION_CANDIDATE = "CANDIDATE"
 DECISION_HOLD = "HOLD"
@@ -249,6 +273,27 @@ class HackenProofAuthError(HackenProofSourceError):
     programme can fail and the sweep goes on, but a refused credential means
     every remaining request would be refused too, and retrying it is hammering.
     """
+
+
+class HackenProofStatusError(HackenProofSourceError):
+    """The provider answered with a status we do not accept."""
+
+
+class HackenProofProtocolError(HackenProofSourceError):
+    """The JSON-RPC / MCP envelope was not the shape the protocol promises."""
+
+
+class HackenProofToolError(HackenProofSourceError):
+    """The tool itself reported a failure.
+
+    Distinct from a protocol error because the transport worked and the server
+    answered: this is the provider declining the call, and it must never be
+    read as the programme being absent.
+    """
+
+
+class HackenProofTransportError(HackenProofSourceError):
+    """The request never produced an answer."""
 
 
 class HackenProofScopeContractError(ValueError):
@@ -363,7 +408,7 @@ def _post(body, *, api_key, session=None, transport=None, label):
     except HackenProofSourceError:
         raise
     except Exception as exc:
-        raise HackenProofSourceError(
+        raise HackenProofTransportError(
             f"{label} transport failed ({type(exc).__name__})"
         ) from None
 
@@ -372,13 +417,13 @@ def _decode_body(payload, *, label):
     """Read one JSON-RPC response, through SSE framing when it is used."""
 
     if not isinstance(payload, (bytes, bytearray)):
-        raise HackenProofSourceError(f"{label} response is not bytes")
+        raise HackenProofProtocolError(f"{label} response is not bytes")
     if len(payload) > MAX_RESPONSE_BYTES:
-        raise HackenProofSourceError(f"{label} response exceeds its bound")
+        raise HackenProofProtocolError(f"{label} response exceeds its bound")
     try:
         text = bytes(payload).decode("utf-8", errors="strict")
     except UnicodeError as exc:
-        raise HackenProofSourceError(f"{label} response is not utf-8") from exc
+        raise HackenProofProtocolError(f"{label} response is not utf-8") from exc
     stripped = text.lstrip()
     if stripped.startswith("event:") or stripped.startswith("data:"):
         text = "\n".join(
@@ -389,14 +434,16 @@ def _decode_body(payload, *, label):
     try:
         document = json.loads(text)
     except ValueError as exc:
-        raise HackenProofSourceError(f"{label} response is not strict JSON") from exc
+        raise HackenProofProtocolError(
+            f"{label} response is not strict JSON"
+        ) from exc
     if not isinstance(document, dict):
-        raise HackenProofSourceError(f"{label} response is not an object")
+        raise HackenProofProtocolError(f"{label} response is not an object")
     if "error" in document:
-        raise HackenProofSourceError(f"{label} answered with a JSON-RPC error")
+        raise HackenProofToolError(f"{label} answered with a JSON-RPC error")
     result = document.get("result")
     if not isinstance(result, dict):
-        raise HackenProofSourceError(f"{label} response has no result")
+        raise HackenProofProtocolError(f"{label} response has no result")
     return result
 
 
@@ -419,7 +466,7 @@ def _check_status(status, *, headers=None, label):
     if status in STATUS_UNAUTHORIZED:
         raise HackenProofAuthError(f"{label} credential or session was refused")
     if status != STATUS_OK:
-        raise HackenProofSourceError(f"{label} answered with an unexpected status")
+        raise HackenProofStatusError(f"{label} answered with an unexpected status")
 
 
 def open_session(*, api_key, transport=None):
@@ -473,22 +520,24 @@ def _tool_document(result, *, label):
     """The tool's payload is the JSON text it returned, not its envelope."""
 
     if result.get("isError"):
-        raise HackenProofSourceError(f"{label} tool reported an error")
+        raise HackenProofToolError(f"{label} tool reported an error")
     content = result.get("content")
     if not isinstance(content, list) or len(content) != 1:
-        raise HackenProofSourceError(f"{label} tool returned no single content")
+        raise HackenProofProtocolError(f"{label} tool returned no single content")
     item = content[0]
     if not isinstance(item, dict) or item.get("type") != "text":
-        raise HackenProofSourceError(f"{label} tool content is not text")
+        raise HackenProofProtocolError(f"{label} tool content is not text")
     text = item.get("text")
     if not isinstance(text, str) or len(text) > MAX_RESPONSE_BYTES:
-        raise HackenProofSourceError(f"{label} tool text is unusable")
+        raise HackenProofProtocolError(f"{label} tool text is unusable")
     try:
         document = json.loads(text)
     except ValueError as exc:
-        raise HackenProofSourceError(f"{label} tool text is not strict JSON") from exc
+        raise HackenProofProtocolError(
+            f"{label} tool text is not strict JSON"
+        ) from exc
     if not isinstance(document, dict):
-        raise HackenProofSourceError(f"{label} tool text is not an object")
+        raise HackenProofProtocolError(f"{label} tool text is not an object")
     return document
 
 
@@ -548,35 +597,86 @@ def _is_store_locator(value):
     return any(value.startswith(prefix) for prefix in STORE_URL_PREFIXES)
 
 
+def _is_repository(value):
+    """A forge URL naming exactly ``<owner>/<repo>`` and nothing deeper.
+
+    The toolkit's repository canonicalization keeps only the owner and the
+    repository, so a ``/tree/<branch>/<path>`` target cannot be called a
+    repository here: the subtree is the whole point of such a target, and the
+    canonical form would either refuse it or drop the part that distinguishes
+    an in-scope directory from an out-of-scope one inside the same repository.
+    Those stay URLs, where their identity survives intact.
+    """
+
+    if SCHEME_RE.match(value):
+        rest = value.split("://", 1)[1]
+    elif ANY_SCHEME_RE.match(value):
+        return False
+    else:
+        rest = value
+    host, _, path = rest.partition("/")
+    if host.lower() not in REPOSITORY_HOSTS:
+        return False
+    segments = [segment for segment in path.split("/") if segment]
+    if len(segments) != 2:
+        return False
+    owner, repository = segments
+    if repository.endswith(".git"):
+        repository = repository[: -len(".git")]
+    return bool(
+        REPOSITORY_SEGMENT_RE.match(owner)
+        and REPOSITORY_SEGMENT_RE.match(repository)
+    )
+
+
 def classify_target(title, target):
     """Map one provider target onto the canonical vocabulary, or to unknown.
+
+    Classification reads the value with surrounding whitespace removed; the raw
+    text is preserved untouched on the record.  A leading space is not part of
+    a URL's identity, and several programmes ship one.
 
     Only evidence-supported shapes are claimed.  Everything else is ``unknown``
     with the provider's own text kept beside it -- an unrecognised label costs
     one target's classification and nothing more.
     """
 
-    if title == TITLE_WEB:
-        if target.startswith("*.") and HOSTNAME_RE.match(target[2:]):
-            return ASSET_WILDCARD
-        if HOSTNAME_RE.match(target):
-            return ASSET_HOST
-        if _is_url(target):
-            return ASSET_URL
+    value = target.strip() if isinstance(target, str) else ""
+    if not value:
         return ASSET_UNKNOWN
-    if title in (TITLE_IOS, TITLE_ANDROID):
+    if title in MOBILE_TITLES:
         # The locator must be the target itself.  target_description often holds
         # a store URL for a prose target, but nothing proves the description is
         # the target rather than a note about it, so it is not promoted here.
-        if _is_store_locator(target):
+        if _is_store_locator(value):
             return ASSET_MOBILE_APP
         return ASSET_UNKNOWN
-    if title == TITLE_SMART_CONTRACT:
-        # Both observed smart-contract targets were repositories.  A blockchain
-        # address or network class is not claimed until one is actually seen.
-        if GITHUB_REPOSITORY_RE.match(target):
-            return ASSET_REPOSITORY
+    if title not in LOCATOR_TITLES:
         return ASSET_UNKNOWN
+    if EXPLORER_ADDRESS_RE.match(value):
+        # The provider's target is a contract deployed on a chain; the explorer
+        # URL is one way of writing it down.  The same address string appears
+        # under two different explorers naming two different contracts, so the
+        # identity is the pair and not the address, and certainly not the
+        # explorer host.  Calling it a URL would make the host part of the
+        # identity, so it stays unknown until the shared vocabulary can say
+        # what it is.
+        return ASSET_UNKNOWN
+    if _is_repository(value):
+        return ASSET_REPOSITORY
+    if value.startswith("*.") and HOSTNAME_RE.match(value[2:]):
+        return ASSET_WILDCARD
+    if HOSTNAME_RE.match(value):
+        return ASSET_HOST
+    if SCHEME_RE.match(value):
+        return ASSET_URL
+    if ANY_SCHEME_RE.match(value):
+        # ws://, wss:// and friends: the toolkit's URL canonicalization accepts
+        # http(s) only, so calling these URLs would name a type that cannot
+        # hold them.
+        return ASSET_UNKNOWN
+    if _is_url(value):
+        return ASSET_URL
     return ASSET_UNKNOWN
 
 

@@ -64,9 +64,52 @@ OUTCOME_HELD = "HOLD"
 OUTCOME_FETCH_FAILED = "FETCH_FAILED"
 OUTCOMES = (OUTCOME_CANDIDATE, OUTCOME_FETCH_FAILED, OUTCOME_HELD)
 
+# One closed vocabulary, each member provable from a distinct code path.  No
+# provider prose, no status line, no URL, no exception text ever reaches an
+# artifact: the reason is chosen from this tuple and nothing else is persisted.
+FAILURE_HTTP_STATUS = "http_status_error"
+FAILURE_MALFORMED_DOCUMENT = "malformed_document"
+FAILURE_PROGRAM_MISMATCH = "program_mismatch"
+FAILURE_PROTOCOL = "protocol_error"
 FAILURE_RATE_LIMITED = "rate_limited"
 FAILURE_READ_FAILED = "read_failed"
-FAILURE_REASONS = (FAILURE_RATE_LIMITED, FAILURE_READ_FAILED)
+FAILURE_TOOL = "tool_error"
+FAILURE_TRANSPORT = "transport_error"
+FAILURE_REASONS = (
+    FAILURE_HTTP_STATUS,
+    FAILURE_MALFORMED_DOCUMENT,
+    FAILURE_PROGRAM_MISMATCH,
+    FAILURE_PROTOCOL,
+    FAILURE_RATE_LIMITED,
+    FAILURE_READ_FAILED,
+    FAILURE_TOOL,
+    FAILURE_TRANSPORT,
+)
+
+# Most specific first.  A refused credential is absent on purpose: it aborts the
+# sweep rather than becoming one programme's reason, so it can never be counted
+# as this programme having a problem.
+FAILURE_BY_EXCEPTION = (
+    (adapter.HackenProofRateLimitError, FAILURE_RATE_LIMITED),
+    (adapter.HackenProofToolError, FAILURE_TOOL),
+    (adapter.HackenProofStatusError, FAILURE_HTTP_STATUS),
+    (adapter.HackenProofProtocolError, FAILURE_PROTOCOL),
+    (adapter.HackenProofTransportError, FAILURE_TRANSPORT),
+)
+
+
+def failure_reason_for(error):
+    """Classify one adapter failure, failing closed into the generic bucket.
+
+    An exception type nobody has reviewed must not invent a new reason code and
+    must not be reported as something more precise than it is.
+    """
+
+    for kind, reason in FAILURE_BY_EXCEPTION:
+        if isinstance(error, kind):
+            return reason
+    return FAILURE_READ_FAILED
+
 
 MAX_RETRIES = 2
 DEFAULT_RETRY_DELAY_SECONDS = 5
@@ -248,11 +291,13 @@ def read_one(slug, *, api_key, session, transport=None, sleep=time.sleep,
             sleep(min(delay, MAX_RETRY_DELAY_SECONDS))
             attempt += 1
             continue
-        except adapter.HackenProofSourceError:
-            # The message is not carried: it is built from exception types here,
-            # but nothing guarantees a future one stays free of request detail.
+        except adapter.HackenProofSourceError as error:
+            # Only the closed code travels.  The exception's own message is
+            # built here today, but nothing guarantees a future one stays free
+            # of request detail, so it is never persisted.
             return _summarize(
-                slug, OUTCOME_FETCH_FAILED, failure_reason=FAILURE_READ_FAILED
+                slug, OUTCOME_FETCH_FAILED,
+                failure_reason=failure_reason_for(error),
             )
         break
 
@@ -262,15 +307,18 @@ def read_one(slug, *, api_key, session, transport=None, sleep=time.sleep,
         # An unreadable document is not a HOLD: we could not read what the
         # provider meant, so we have not decided anything about its scope.
         return _summarize(
-            slug, OUTCOME_FETCH_FAILED, failure_reason=FAILURE_READ_FAILED
+            slug, OUTCOME_FETCH_FAILED,
+            failure_reason=FAILURE_MALFORMED_DOCUMENT,
         )
     if outcome["decision"] == adapter.DECISION_HOLD:
         return _summarize(slug, OUTCOME_HELD, hold_reason=outcome["hold_reason"])
     program = outcome["program"]
     if program["provider_program_key"] != slug:
         # The provider answered about a different programme than we asked for.
+        # Not "absent": we have no idea what happened to the one we asked about.
         return _summarize(
-            slug, OUTCOME_FETCH_FAILED, failure_reason=FAILURE_READ_FAILED
+            slug, OUTCOME_FETCH_FAILED,
+            failure_reason=FAILURE_PROGRAM_MISMATCH,
         )
     return _summarize(slug, OUTCOME_CANDIDATE, program=program)
 

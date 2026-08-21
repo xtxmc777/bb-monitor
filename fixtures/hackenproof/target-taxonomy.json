@@ -1,0 +1,461 @@
+{
+  "cases": [
+    {
+      "expected_asset_type": "host",
+      "program": "chainstack",
+      "target": "api.chainstack.com",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "host",
+      "program": "chainstack",
+      "target": "mcp.chainstack.com",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "host",
+      "program": "coingecko",
+      "target": "api.geckoterminal.com",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "bitrue",
+      "target": "https://github.com/Bitrue/bitrue-official-api-docs",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "citex-web-and-api",
+      "target": "https://github.com/CITEX-Global/CITEX-API ",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "citex-web-and-api",
+      "target": "https://github.com/CITEX-Global/RealTime-bitstamp",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "coinsbit",
+      "target": "API",
+      "target_description": "https://www.notion.so/API-COINSBIT-WS-API-COINSBIT-cf1044cff30646d49a0bab0e28f27a87",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "coinstore",
+      "target": "wss://ws-futures.coinstore.com/socket.io/",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "coinstore",
+      "target": "wss://ws.coinstore.com/s/ws",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "bigone-global-exchange",
+      "target": "https://api.big.one/",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "bingx-exchange",
+      "target": "https://bingx-api.github.io/docs/swap/introduce.html",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "bitstorage-web-and-api",
+      "target": "https://api.bitstorage.finance/",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "wildcard",
+      "program": "chainstack",
+      "target": "*.core.chainstack.com",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "wildcard",
+      "program": "chainstack",
+      "target": "*.p2pify.com",
+      "target_description": "",
+      "title": "API"
+    },
+    {
+      "expected_asset_type": "mobile_app",
+      "program": "bigone-global-exchange",
+      "target": "https://play.google.com/store/apps/details?id=one.big",
+      "target_description": "",
+      "title": "Android"
+    },
+    {
+      "expected_asset_type": "mobile_app",
+      "program": "bingx-exchange",
+      "target": "https://play.google.com/store/apps/details?id=pro.bingbon.app",
+      "target_description": "",
+      "title": "Android"
+    },
+    {
+      "expected_asset_type": "mobile_app",
+      "program": "blofin-web-and-mobile",
+      "target": "https://play.google.com/store/apps/details?id=com.blofin.android",
+      "target_description": "",
+      "title": "Android"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "bitkub",
+      "target": "Android App",
+      "target_description": "https://play.google.com/store/apps/details?id=com.bitkub",
+      "title": "Android"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "bitrue",
+      "target": "Android App",
+      "target_description": "https://play.google.com/store/apps/details?id=com.bitrue.currency.exchange&hl=en",
+      "title": "Android"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "coinsbit",
+      "target": "Android App",
+      "target_description": "https://play.google.com/store/apps/details?id=com.coinsbit.coinsbit ",
+      "title": "Android"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "allbridge",
+      "target": "https://docs.allbridge.io/allbridge-overview/bridge-contracts",
+      "target_description": "",
+      "title": "Code"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "chainstack",
+      "target": "int.chainstack.com and all subdomains",
+      "target_description": "",
+      "title": "Infrastructure"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "okx",
+      "target": "OKT Chain",
+      "target_description": "https://github.com/okx/exchain",
+      "title": "Infrastructure"
+    },
+    {
+      "expected_asset_type": "wildcard",
+      "program": "chainstack",
+      "target": "*.prod-networks.chainstack.com",
+      "target_description": "",
+      "title": "Infrastructure"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "assetmantle",
+      "target": "http://github.com/AssetMantle/modules",
+      "target_description": "",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "assetmantle",
+      "target": "http://github.com/AssetMantle/node",
+      "target_description": "",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "okx",
+      "target": "MacOS App",
+      "target_description": "https://www.okx.com/download",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "okx",
+      "target": "OKX Wallet Chrome Extension",
+      "target_description": "https://chrome.google.com/webstore/detail/okx-wallet/mcohilncbfahbmgdjkbpemcciiolgcge",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "okx",
+      "target": "OKX Wallet Edge Add-ons",
+      "target_description": "https://microsoftedge.microsoft.com/addons/detail/okx-wallet/pbpjkcldjiffchgbbndmhojiacbgflha",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "alfred-telegram-trading-bot",
+      "target": "https://t.me/AlfredTradesBot?start=hackenproof",
+      "target_description": "Telegram Bot",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "coin98",
+      "target": "https://chrome.coin98.com",
+      "target_description": "",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "okx",
+      "target": "https://github.com/okx/",
+      "target_description": "",
+      "title": "Other"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "oort-protocol",
+      "target": "https://github.com/oort-tech/Olympus",
+      "target_description": "",
+      "title": "Protocol"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "shido-network-protocol",
+      "target": "Shido Network - Beta Testnet",
+      "target_description": "",
+      "title": "Protocol"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "sui-protocol",
+      "target": "https://github.com/MystenLabs/seal/tree/main/crates/key-server",
+      "target_description": "",
+      "title": "Protocol"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "sui-protocol",
+      "target": "https://github.com/MystenLabs/sui/tree/main/bridge",
+      "target_description": "",
+      "title": "Protocol"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "sui-protocol",
+      "target": "https://github.com/MystenLabs/sui/tree/main/crates/sui-bridge",
+      "target_description": "",
+      "title": "Protocol"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "1inch-smart-contract",
+      "target": "https://github.com/1inch/cross-chain-swap",
+      "target_description": "",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "1inch-smart-contract",
+      "target": "https://github.com/1inch/delegating",
+      "target_description": "Delegating contracts",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "repository",
+      "program": "1inch-smart-contract",
+      "target": "https://github.com/1inch/farming",
+      "target_description": "Farming contracts",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "kinza-smart-contracts",
+      "target": "https://bscscan.com/address/0x625EdAB184b3B517654097875F1D8C9820163e31",
+      "target_description": "ACLManager",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "kinza-smart-contracts",
+      "target": "https://bscscan.com/address/0xA5776459837651ed4DE8Ed922e123D5898EfE5a2",
+      "target_description": "PoolConfigurator",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "kinza-smart-contracts",
+      "target": "https://bscscan.com/address/0xCa20a50ea454Bd9F37a895182ff3309F251Fd7cE",
+      "target_description": "PoolAddressesProvider",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "civic-smart-contracts",
+      "target": "https://github.com/identity-com/on-chain-identity-gateway/blob/main/ethereum/gatekeeper-cli/src/utils/oclif/flags.ts#L10",
+      "target_description": "Baked-in private keys for testing the CLIs are to be excluded.",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "civic-smart-contracts",
+      "target": "https://github.com/identity-com/on-chain-identity-gateway/blob/main/solana/gatekeeper-cli/src/util/test-gatekeeper-network.json",
+      "target_description": "Baked-in private keys for testing the CLIs are to be excluded.",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "civic-smart-contracts",
+      "target": "https://github.com/identity-com/on-chain-identity-gateway/blob/main/solana/gatekeeper-cli/src/util/test-gatekeeper.json",
+      "target_description": "Baked-in private keys for testing the CLIs are to be excluded.",
+      "title": "Smart Contract"
+    },
+    {
+      "expected_asset_type": "host",
+      "program": "bingx-exchange",
+      "target": "blog.bingx.com",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "host",
+      "program": "bingx-exchange",
+      "target": "pre.bingx.com",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "host",
+      "program": "bingx-exchange",
+      "target": "qa.bingx.com",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "chainstack",
+      "target": "chainstack.dev and all subdomains",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "chainstack",
+      "target": "chainstacklabs.com and all subdomains",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "chainstack",
+      "target": "dev.chainstack.com and all subdomains",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "allbridge",
+      "target": "https://app.allbridge.io",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "alphax-exchange",
+      "target": "https://agent.alphax.com",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "alphax-exchange",
+      "target": "https://alphax.com/",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "wildcard",
+      "program": "bigone-global-exchange",
+      "target": "*.big.one",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "wildcard",
+      "program": "bigone-global-exchange",
+      "target": "*.bigone.com",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "wildcard",
+      "program": "bingx-exchange",
+      "target": "*.bingx.com",
+      "target_description": "",
+      "title": "Web"
+    },
+    {
+      "expected_asset_type": "url",
+      "program": "p2b-exchange",
+      "target": "https://p2pb2b.com/blog/",
+      "target_description": "",
+      "title": "Web3"
+    },
+    {
+      "expected_asset_type": "mobile_app",
+      "program": "bigone-global-exchange",
+      "target": "https://apps.apple.com/us/app/bigone/id1485385044",
+      "target_description": "",
+      "title": "iOS"
+    },
+    {
+      "expected_asset_type": "mobile_app",
+      "program": "bingx-exchange",
+      "target": "https://apps.apple.com/us/app/bingbon-global/id1500217666?ls=1",
+      "target_description": "",
+      "title": "iOS"
+    },
+    {
+      "expected_asset_type": "mobile_app",
+      "program": "blofin-web-and-mobile",
+      "target": "https://apps.apple.com/tt/app/blofin/id1616804346",
+      "target_description": "",
+      "title": "iOS"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "bitforex",
+      "target": "https://m.bitforex.com/en/download",
+      "target_description": "https://m.bitforex.com/en/download",
+      "title": "iOS"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "bitkub",
+      "target": "iOS App",
+      "target_description": "https://apps.apple.com/th/app/bitkub-buy-sell-bitcoin",
+      "title": "iOS"
+    },
+    {
+      "expected_asset_type": "unknown",
+      "program": "bitrue",
+      "target": "iOS App",
+      "target_description": "https://apps.apple.com/us/app/bitrue/id1435877386",
+      "title": "iOS"
+    }
+  ],
+  "note": "Real (title, target) pairs observed in the 62-programme authenticated shadow sweep, with the asset type the reviewed rules assign. Evidence, not invention: every row was returned by the provider.",
+  "taxonomy_fixture_version": 1
+}

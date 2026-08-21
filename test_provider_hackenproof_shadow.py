@@ -213,7 +213,9 @@ class Outcomes(unittest.TestCase):
             by_key["impermax-finance-smart-contracts"]["failure_reason"]
         )
         self.assertEqual(by_key["myetherwallet"]["outcome"], "FETCH_FAILED")
-        self.assertEqual(by_key["myetherwallet"]["failure_reason"], "read_failed")
+        self.assertEqual(
+            by_key["myetherwallet"]["failure_reason"], "http_status_error"
+        )
         self.assertIsNone(by_key["myetherwallet"]["hold_reason"])
         self.assertEqual(artifact["candidate"], 1)
         self.assertEqual(artifact["held"], 1)
@@ -222,7 +224,9 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(
             artifact["hold_reason_counts"], {"scope_out_of_scope_missing": 1}
         )
-        self.assertEqual(artifact["failure_reason_counts"], {"read_failed": 1})
+        self.assertEqual(
+            artifact["failure_reason_counts"], {"http_status_error": 1}
+        )
 
     def test_a_hold_does_not_end_the_sweep(self):
         held = load("coin98")
@@ -274,7 +278,9 @@ class Outcomes(unittest.TestCase):
             self._discovery("coin98"), api_key=KEY, transport=recorder.transport
         )
         self.assertEqual(artifact["fetch_failed"], 1)
-        self.assertEqual(artifact["programs"][0]["failure_reason"], "read_failed")
+        self.assertEqual(
+            artifact["programs"][0]["failure_reason"], "program_mismatch"
+        )
 
     def test_unknown_target_types_are_counted_and_still_a_candidate(self):
         document = load("coin98")
@@ -293,9 +299,11 @@ class Outcomes(unittest.TestCase):
         )
         self.assertEqual(artifact["candidate"], 1)
         self.assertEqual(artifact["held"], 0)
-        self.assertEqual(artifact["unknown_asset_type"], 2)
+        # coin98's own "Other" target is now a url; only the unreviewed title
+        # is left unclassified.
+        self.assertEqual(artifact["unknown_asset_type"], 1)
         self.assertEqual(
-            artifact["normalized_asset_type_counts"]["unknown"], 2
+            artifact["normalized_asset_type_counts"]["unknown"], 1
         )
         self.assertEqual(artifact["raw_target_type_counts"]["Blockchain Network"], 1)
 
@@ -312,6 +320,150 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(
             summary["semantic_sha256"], summary["program"]["semantic_sha256"]
         )
+
+
+class FailureTaxonomy(unittest.TestCase):
+    """Every reachable class is generated from its own code path."""
+
+    def _discovery(self, *slugs):
+        return {"exact": sorted(slugs), "inputs": sorted(slugs),
+                "provider_proven": [], "unresolved": 0}
+
+    def _reason(self, answer, *, sleep=None):
+        recorder = Recorder({"coin98": answer})
+        artifact = sweep.run_sweep(
+            self._discovery("coin98"), api_key=KEY,
+            transport=recorder.transport,
+            sleep=sleep or recorder.sleep,
+        )
+        self.assertEqual(artifact["fetch_failed"], 1)
+        return artifact["programs"][0]["failure_reason"]
+
+    def test_http_status_error(self):
+        for status in (500, 502, 404, 400):
+            self.assertEqual(
+                self._reason((status, {}, b"")), "http_status_error", status
+            )
+
+    def test_rate_limited(self):
+        self.assertEqual(self._reason((429, {}, b"")), "rate_limited")
+
+    def test_tool_error_from_an_error_flag(self):
+        payload = json.dumps(
+            {"jsonrpc": "2.0", "id": 2,
+             "result": {"content": [], "isError": True}}
+        ).encode("utf-8")
+        self.assertEqual(self._reason((200, {}, payload)), "tool_error")
+
+    def test_tool_error_from_a_jsonrpc_error_member(self):
+        payload = json.dumps(
+            {"jsonrpc": "2.0", "id": 2, "error": {"code": -32602}}
+        ).encode("utf-8")
+        self.assertEqual(self._reason((200, {}, payload)), "tool_error")
+
+    def test_protocol_error(self):
+        for payload in (
+            b"not json",
+            json.dumps({"jsonrpc": "2.0", "id": 2}).encode("utf-8"),
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 2,
+                 "result": {"content": [{"type": "image"}], "isError": False}}
+            ).encode("utf-8"),
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 2,
+                 "result": {"content": [{"type": "text", "text": "[]"}],
+                            "isError": False}}
+            ).encode("utf-8"),
+        ):
+            self.assertEqual(self._reason((200, {}, payload)), "protocol_error")
+
+    def test_transport_error(self):
+        def transport(body, *, api_key, session=None):
+            if body.get("method") in ("initialize", "notifications/initialized"):
+                return (200, {"Mcp-Session-Id": SESSION},
+                        initialize_reply() if body.get("id") else b"")
+            raise TimeoutError("socket went away")
+
+        artifact = sweep.run_sweep(
+            self._discovery("coin98"), api_key=KEY, transport=transport
+        )
+        self.assertEqual(
+            artifact["programs"][0]["failure_reason"], "transport_error"
+        )
+
+    def test_program_mismatch_means_a_different_document(self):
+        recorder = Recorder({"coin98": ok(load("myetherwallet"))})
+        artifact = sweep.run_sweep(
+            self._discovery("coin98"), api_key=KEY, transport=recorder.transport
+        )
+        row = artifact["programs"][0]
+        self.assertEqual(row["failure_reason"], "program_mismatch")
+        self.assertEqual(row["outcome"], "FETCH_FAILED")
+        # Not "absent": we learned nothing about the programme we asked for.
+        self.assertIsNone(row["program"])
+
+    def test_malformed_document(self):
+        self.assertEqual(
+            self._reason(ok({"program": "coin98", "title": "Coin98"})),
+            "malformed_document",
+        )
+        broken = load("coin98")
+        broken["status"] = []
+        self.assertEqual(self._reason(ok(broken)), "malformed_document")
+
+    def test_an_unreviewed_failure_fails_closed_into_the_generic_class(self):
+        class Novel(adapter.HackenProofSourceError):
+            """A future adapter failure nobody has classified yet."""
+
+        self.assertEqual(
+            sweep.failure_reason_for(Novel("something new")), "read_failed"
+        )
+        self.assertEqual(
+            sweep.failure_reason_for(adapter.HackenProofSourceError("bare")),
+            "read_failed",
+        )
+        self.assertIn("read_failed", sweep.FAILURE_REASONS)
+
+    def test_a_refused_credential_is_never_a_programme_reason(self):
+        # It aborts the sweep instead, so it can never be counted against one
+        # programme.  The vocabulary therefore has no auth code at all.
+        self.assertNotIn("auth_error", sweep.FAILURE_REASONS)
+        self.assertNotIn(
+            adapter.HackenProofAuthError,
+            [kind for kind, _ in sweep.FAILURE_BY_EXCEPTION],
+        )
+
+    def test_only_closed_codes_reach_a_persisted_artifact(self):
+        answers = {
+            "a-status": (500, {}, b""),
+            "b-tool": (200, {}, json.dumps(
+                {"jsonrpc": "2.0", "id": 2,
+                 "result": {"content": [], "isError": True}}).encode("utf-8")),
+            "c-protocol": (200, {}, b"not json"),
+            "d-rate": (429, {}, b""),
+            "e-mismatch": ok(load("myetherwallet")),
+            "coin98": ok(load("coin98")),
+        }
+        recorder = Recorder(answers)
+        artifact = sweep.run_sweep(
+            self._discovery(*answers), api_key=KEY,
+            transport=recorder.transport, sleep=recorder.sleep,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sweep.write_sweep(tmp, artifact)
+            text = sweep.artifact_path(tmp).read_text(encoding="utf-8")
+        self.assertEqual(
+            artifact["failure_reason_counts"],
+            {"http_status_error": 1, "program_mismatch": 1,
+             "protocol_error": 1, "rate_limited": 1, "tool_error": 1},
+        )
+        self.assertEqual(artifact["candidate"], 1)
+        for row in artifact["programs"]:
+            self.assertIn(row["failure_reason"], (None,) + sweep.FAILURE_REASONS)
+        # No provider prose, status line, URL or exception text is persisted.
+        for leak in ("not json", "socket", "Traceback", "500", "-32602",
+                     "HackenProof", "https://mcp."):
+            self.assertNotIn(leak, text, leak)
 
 
 class RateLimit(unittest.TestCase):

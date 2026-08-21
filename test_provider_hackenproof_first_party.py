@@ -90,14 +90,24 @@ class CapturedScope(unittest.TestCase):
             "mobile_app",
         )
 
-    def test_smart_contract_repository_is_not_a_blockchain_address(self):
+    def test_smart_contract_subtrees_stay_urls_not_repositories(self):
+        # Corrected after inspecting the toolkit's repository canonicalization:
+        # it keeps <owner>/<repo> and nothing deeper, so calling a /tree/ target
+        # a repository would drop the very path that separates the in-scope
+        # directory from the out-of-scope one inside the same repository.
         program = source.build_program(load("impermax-finance-smart-contracts"))
         records = by_target(program)
         self.assertEqual(len(records), 2)
         for record in records.values():
-            self.assertEqual(record["asset_type"], "repository")
+            self.assertEqual(record["asset_type"], "url")
         self.assertNotIn(
             "smart_contract", {r["asset_type"] for r in program["records"]}
+        )
+        self.assertEqual(
+            source.classify_target(
+                "Smart Contract", "https://github.com/Impermax-Finance/lending-vault"
+            ),
+            "repository",
         )
         self.assertEqual(
             records["https://github.com/Impermax-Finance/lending-vault/tree/main"][
@@ -197,15 +207,142 @@ class OpenTitleTaxonomy(unittest.TestCase):
             "unknown",
         )
         self.assertEqual(
-            source.classify_target("Other", "https://chrome.example.com"), "unknown"
+            source.classify_target("Web", "chainstack.dev and all subdomains"),
+            "unknown",
+        )
+        self.assertEqual(source.classify_target("API", "APIs"), "unknown")
+        # A reviewed title with a real locator is classified by the locator.
+        self.assertEqual(
+            source.classify_target("Other", "https://chrome.example.com"), "url"
         )
 
     def test_reviewed_titles_are_the_only_claimed_mappings(self):
+        # The ten titles the 62-programme sweep actually returned, and no more.
         self.assertEqual(
-            source.REVIEWED_TITLES, ("Android", "iOS", "Smart Contract", "Web")
+            source.REVIEWED_TITLES,
+            ("API", "Android", "Code", "Infrastructure", "Other", "Protocol",
+             "Smart Contract", "Web", "Web3", "iOS"),
         )
         self.assertNotIn("smart_contract", source.ASSET_TYPES)
-        self.assertNotIn("blockchain", source.ASSET_TYPES)
+        self.assertNotIn("blockchain_address", source.ASSET_TYPES)
+        for unreviewed in ("IoT Device", "Hardware", "", "Blockchain Network"):
+            self.assertEqual(
+                source.classify_target(unreviewed, "example.com"), "unknown",
+                unreviewed,
+            )
+
+
+class TargetTaxonomy(unittest.TestCase):
+    """Every rule is pinned by a target the provider actually returned."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(FIXTURES / "target-taxonomy.json", "rb") as handle:
+            cls.fixture = json.loads(handle.read().decode("utf-8"))
+        cls.cases = cls.fixture["cases"]
+
+    def test_every_recorded_case_classifies_as_reviewed(self):
+        self.assertEqual(len(self.cases), 65)
+        for case in self.cases:
+            self.assertEqual(
+                source.classify_target(case["title"], case["target"]),
+                case["expected_asset_type"],
+                f'{case["program"]} {case["title"]!r} {case["target"][:60]!r}',
+            )
+
+    def test_the_fixture_covers_every_observed_title(self):
+        titles = {case["title"] for case in self.cases}
+        self.assertEqual(titles, set(source.REVIEWED_TITLES))
+        types = {case["expected_asset_type"] for case in self.cases}
+        self.assertEqual(
+            types,
+            {"host", "mobile_app", "repository", "unknown", "url", "wildcard"},
+        )
+
+    def test_explorer_addresses_stay_unknown_under_every_title(self):
+        # The identity is (chain, address).  The same address string appears on
+        # two explorers naming two different contracts, so the explorer host
+        # cannot be folded into the identity by calling this a url.
+        address = "https://bscscan.com/address/0x41A00e3FbE7F479A99bA6822704d9c5dEB611F22"
+        arbitrum = "https://arbiscan.io/address/0x41A00e3FbE7F479A99bA6822704d9c5dEB611F22"
+        for title in source.REVIEWED_TITLES:
+            self.assertEqual(
+                source.classify_target(title, address), "unknown", title
+            )
+            self.assertEqual(
+                source.classify_target(title, arbitrum), "unknown", title
+            )
+        self.assertEqual(
+            source.classify_target(
+                "Smart Contract",
+                "https://etherscan.io/address/"
+                "0xdc71affc862fceb6ad32be58e098423a7727bebd#code",
+            ),
+            "unknown",
+        )
+        self.assertNotIn("blockchain_address", source.ASSET_TYPES)
+        self.assertNotIn("smart_contract", source.ASSET_TYPES)
+
+    def test_repository_is_only_an_exact_owner_and_repo(self):
+        self.assertEqual(
+            source.classify_target("API", "https://github.com/Bitrue/bitrue-official-api-docs"),
+            "repository",
+        )
+        self.assertEqual(
+            source.classify_target("Other", "http://github.com/AssetMantle/node"),
+            "repository",
+        )
+        # Deeper than <owner>/<repo>: the subtree is the target, so it stays a
+        # URL where the path survives.
+        self.assertEqual(
+            source.classify_target(
+                "Protocol",
+                "https://github.com/MystenLabs/sui/tree/main/crates/sui-bridge",
+            ),
+            "url",
+        )
+        # An organisation page names no repository.
+        self.assertEqual(
+            source.classify_target("Other", "https://github.com/okx/"), "url"
+        )
+        # A forge we have no reviewed canonicalization for is not a repository.
+        self.assertEqual(
+            source.classify_target("API", "https://example.com/owner/repo"), "url"
+        )
+
+    def test_non_http_schemes_never_become_urls(self):
+        for value in (
+            "wss://ws.coinstore.com/s/ws",
+            "wss://ws-futures.coinstore.com/socket.io/",
+            "ftp://files.example.com/pub",
+        ):
+            self.assertEqual(source.classify_target("API", value), "unknown", value)
+
+    def test_prose_never_becomes_a_locator(self):
+        for title, value in (
+            ("Web", "chainstack.dev and all subdomains"),
+            ("Web", "staging*.chainstack.com and all subdomains"),
+            ("Web", "Main website"),
+            ("Infrastructure", "int.chainstack.com and all subdomains"),
+            ("API", "API"),
+            ("iOS", "iOS App"),
+            ("Android", "Android App"),
+            ("Other", "OKX Wallet Chrome Extension"),
+            ("Protocol", "Shido Network - Beta Testnet"),
+        ):
+            self.assertEqual(
+                source.classify_target(title, value), "unknown", f"{title} {value}"
+            )
+
+    def test_surrounding_whitespace_is_ignored_for_classification_only(self):
+        padded = "https://github.com/CITEX-Global/CITEX-API "
+        self.assertEqual(source.classify_target("API", padded), "repository")
+        document = load("coin98")
+        document["scopes"][2]["target"] = " *.coin98.com "
+        record = by_target(source.build_program(document))[" *.coin98.com "]
+        self.assertEqual(record["asset_type"], "wildcard")
+        # The raw value is kept exactly as the provider wrote it.
+        self.assertEqual(record["raw_target"], " *.coin98.com ")
 
 
 class ScopeContract(unittest.TestCase):
@@ -726,15 +863,27 @@ class Secret(unittest.TestCase):
                 self.assertNotIn(marker, lowered, f"{slug}:{marker}")
 
     def test_fixtures_carry_no_credential_or_session_material(self):
+        seen = 0
         for path in sorted(FIXTURES.glob("*.json")):
             document = json.loads(path.read_text(encoding="utf-8"))
-            # Scope evidence only: the credential and the session id live in
-            # request headers and never in a programme document.
-            for key in ("scopes", "program", "title", "state", "status"):
-                self.assertIn(key, document, path.name)
+            seen += 1
+            if "cases" in document:
+                # The taxonomy fixture: (title, target) pairs and nothing else.
+                for case in document["cases"]:
+                    self.assertEqual(
+                        set(case),
+                        {"expected_asset_type", "program", "target",
+                         "target_description", "title"},
+                    )
+            else:
+                # Scope evidence only: the credential and the session id live in
+                # request headers and never in a programme document.
+                for key in ("scopes", "program", "title", "state", "status"):
+                    self.assertIn(key, document, path.name)
             serialized = json.dumps(document)
             for marker in ("X-Api-Key", "Mcp-Session-Id", "Authorization: "):
                 self.assertNotIn(marker, serialized, f"{path.name}:{marker}")
+        self.assertEqual(seen, 4)
 
 
 class PublicDiscovery(unittest.TestCase):
