@@ -13,6 +13,7 @@ not resolvable the store cannot be built at all, so the store-backed cases skip
 rather than pretend.
 """
 
+import collections
 import copy
 import json
 import os
@@ -20,10 +21,12 @@ import pathlib
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 import provider_hackenproof_accept as acc
 import provider_hackenproof_first_party as adapter
 import provider_hackenproof_shadow as shadow
+import provider_program_holds as holds
 
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "hackenproof"
 
@@ -119,9 +122,10 @@ class Canonicalization(unittest.TestCase):
         cls.canonical, _r, cls.base, _s = acc.toolkit_api(cls.store_module)
 
     def _inputs(self, sweep):
-        return acc.build_inputs(
+        programs, records, reclassified, rejected, _quarantine = acc.build_inputs(
             sweep, canonical=self.canonical, base=self.base
         )
+        return programs, records, reclassified, rejected
 
     def test_mobile_app_uses_the_toolkit_form(self):
         _p, records, _r, rejected = self._inputs(sweep_of(candidate(load("coin98"))))
@@ -251,14 +255,61 @@ class AcceptanceScenarios(unittest.TestCase):
         acc.toolkit_api(cls.store_module)
 
     def setUp(self):
-        self.root = tempfile.mkdtemp(prefix="hp-accept-", dir=os.path.expanduser("~"))
-        os.chmod(self.root, 0o700)
-        self.addCleanup(shutil.rmtree, self.root, True)
+        base = tempfile.mkdtemp(prefix="hp-accept-", dir=os.path.expanduser("~"))
+        os.chmod(base, 0o700)
+        self.addCleanup(shutil.rmtree, base, True)
+        self.root = os.path.join(base, "store")
+        self.holds = os.path.join(base, "holds")
+        for path in (self.root, self.holds):
+            os.mkdir(path, 0o700)
+
+    def _accept_with_existing_bundle(self, sweep, run_id):
+        """Acceptance driven straight from a bundle already on disk.
+
+        accept_sweep writes its own bundle, which is right for a provider and
+        wrong for pinning what acceptance does with a bundle it did not write.
+        """
+
+        import provider_observation_accept as accept
+        import provider_shadow_store_observation as putter
+
+        observation = acc.build_observation(
+            sweep, fetched_at="2026-08-21T10:00:00Z",
+            store_module=self.store_module,
+        )
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as directory:
+            path = os.path.join(directory, "observation.json")
+            handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(shadow._canonical_bytes(observation))
+            code = putter.main([
+                "put", "--store-root", self.root, "--run-id", run_id,
+                "--toolkit-head", putter.TOOLKIT_HEAD,
+                "--raw-byte-count", str(len(shadow._canonical_bytes(sweep))),
+                "--expected-object-kind", acc.OBJECT_KIND,
+                "--expected-provider", acc.PROVIDER,
+                "--expected-source-id", acc.SOURCE_ID,
+                "--expected-partition", acc.PARTITION,
+                path,
+            ])
+        self.assertEqual(code, 0)
+        _keys, source_key = acc.previously_accepted_keys(
+            self.root, store_module=self.store_module
+        )
+        return accept.accept_receipt(
+            self.root,
+            source_identity={
+                "partition": acc.PARTITION, "provider": acc.PROVIDER,
+                "source_id": acc.SOURCE_ID,
+            },
+            receipt_id=self.store_module._receipt_id(source_key, run_id),
+            program_holds_root=self.holds,
+        )
 
     def _accept(self, sweep, run_id):
         return acc.accept_sweep(
             self.root, sweep, fetched_at="2026-08-21T10:00:00Z", run_id=run_id,
-            store_module=self.store_module,
+            program_holds_root=self.holds, store_module=self.store_module,
         )
 
     def _view(self):
@@ -361,12 +412,12 @@ class AcceptanceScenarios(unittest.TestCase):
         # Coverage gap only: nothing was read, so nothing can have been removed.
         self.assertEqual(self._view()["program_count"], 1)
 
-    def test_a_later_fetch_failure_refuses_rather_than_removing(self):
-        self._accept(
+    def test_a_later_fetch_failure_carries_the_programme_forward(self):
+        first = self._accept(
             sweep_of(candidate(load("coin98")), candidate(load("myetherwallet"))),
             "run-1",
         )
-        before = self._view()
+        before = self._records("hackenproof:myetherwallet")
         ack = self._accept(
             sweep_of(
                 candidate(load("coin98")),
@@ -375,18 +426,18 @@ class AcceptanceScenarios(unittest.TestCase):
             ),
             "run-2",
         )
-        self.assertEqual(ack["status"], acc.ACCEPT_REFUSED_CARRY_FORWARD)
-        self.assertEqual(ack["blocked_program_keys"], ["hackenproof:myetherwallet"])
-        # Nothing moved: the previous accepted view is exactly where it was.
-        self.assertEqual(self._view(), before)
-        self.assertEqual(len(self._records("hackenproof:myetherwallet")), 6)
+        # Nothing about the accepted state moved, so no generation was minted.
+        self.assertEqual(ack["status"], "UNCHANGED")
+        self.assertEqual(ack["generation"], first["generation"])
+        self.assertEqual(self._records("hackenproof:myetherwallet"), before)
+        self.assertEqual(len(self._records("hackenproof:coin98")), 7)
 
-    def test_a_later_hold_refuses_rather_than_removing(self):
-        self._accept(
+    def test_a_later_hold_carries_the_programme_forward(self):
+        first = self._accept(
             sweep_of(candidate(load("coin98")), candidate(load("myetherwallet"))),
             "run-1",
         )
-        before = self._view()
+        before = self._records("hackenproof:myetherwallet")
         ack = self._accept(
             sweep_of(
                 candidate(load("coin98")),
@@ -395,14 +446,93 @@ class AcceptanceScenarios(unittest.TestCase):
             ),
             "run-2",
         )
-        self.assertEqual(ack["status"], acc.ACCEPT_REFUSED_CARRY_FORWARD)
-        self.assertEqual(self._view(), before)
-        self.assertEqual(len(self._records("hackenproof:myetherwallet")), 6)
+        self.assertEqual(ack["status"], "UNCHANGED")
+        self.assertEqual(ack["generation"], first["generation"])
+        self.assertEqual(self._records("hackenproof:myetherwallet"), before)
+
+    def test_the_two_hold_reasons_are_distinct_in_the_bundle(self):
+        self._accept(
+            sweep_of(
+                candidate(load("coin98")),
+                summarize("okcoin", shadow.OUTCOME_FETCH_FAILED,
+                          failure_reason="tool_error"),
+                summarize("difx", shadow.OUTCOME_HELD,
+                          hold_reason="scope_status_conflict"),
+            ),
+            "run-1",
+        )
+        _keys, source_key = acc.previously_accepted_keys(
+            self.root, store_module=self.store_module
+        )
+        bundle = holds.read_bundle(self.holds, source_key, "run-1")
+        self.assertEqual(len(bundle["current_program_keys"]), 3)
+        self.assertEqual(
+            {row["provider_program_key"]: (row["reason_code"], row["subreason"])
+             for row in bundle["holds"]},
+            {
+                "hackenproof:okcoin":
+                    ("program_unavailable", "provider_declined"),
+                "hackenproof:difx":
+                    ("program_contract_unsafe", "scope_status_conflict"),
+            },
+        )
+        # Different reasons, identical effect on the accepted view.
+        self.assertIsNone(self._records("hackenproof:okcoin"))
+        self.assertIsNone(self._records("hackenproof:difx"))
+
+    def test_a_hold_for_an_unproven_key_is_refused(self):
+        sweep = sweep_of(candidate(load("coin98")))
+        _keys, source_key = acc.previously_accepted_keys(
+            self.root, store_module=self.store_module
+        )
+        forged = holds.build_bundle(
+            source_key=source_key, run_id="run-1",
+            current_program_keys=["hackenproof:coin98"],
+            holds=[{"provider_program_key": "hackenproof:never-seen",
+                    "reason_code": "program_unavailable",
+                    "subreason": "provider_declined"}],
+        )
+        holds.write_bundle(self.holds, forged)
+        with self.assertRaises(Exception) as caught:
+            self._accept_with_existing_bundle(sweep, "run-1")
+        self.assertIn("held program is not in the source", str(caught.exception))
+        self.assertIsNone(self._view())
+
+    def test_an_observation_outside_the_declared_run_is_refused(self):
+        sweep = sweep_of(candidate(load("coin98")), candidate(load("myetherwallet")))
+        _keys, source_key = acc.previously_accepted_keys(
+            self.root, store_module=self.store_module
+        )
+        narrow = holds.build_bundle(
+            source_key=source_key, run_id="run-1",
+            current_program_keys=["hackenproof:coin98"], holds=[],
+        )
+        holds.write_bundle(self.holds, narrow)
+        with self.assertRaises(Exception) as caught:
+            self._accept_with_existing_bundle(sweep, "run-1")
+        self.assertIn("outside the declared run", str(caught.exception))
+        self.assertIsNone(self._view())
+
+    def test_a_missing_bundle_leaves_the_old_behaviour_untouched(self):
+        # No bundle at all: eligibility, view and root are whatever the
+        # quarantine/conflict path alone produced, exactly as before.
+        sweep = sweep_of(candidate(load("coin98")))
+        observation = acc.build_observation(
+            sweep, fetched_at="2026-08-21T10:00:00Z",
+            store_module=self.store_module,
+        )
+        accept = __import__("provider_observation_accept")
+        with_bundle = accept.program_eligibility_for(observation, bundle=None)
+        self.assertEqual(with_bundle["held_program_count"], 0)
+        self.assertEqual(with_bundle["eligible_program_count"], 1)
+        self.assertEqual(
+            with_bundle, accept.program_eligibility_for(observation)
+        )
 
     def test_recovery_with_the_same_content_adds_nothing(self):
         sweep = sweep_of(candidate(load("coin98")), candidate(load("myetherwallet")))
         first = self._accept(sweep, "run-1")
-        blocked = self._accept(
+        held = self._accept(
             sweep_of(
                 candidate(load("coin98")),
                 summarize("myetherwallet", shadow.OUTCOME_FETCH_FAILED,
@@ -410,7 +540,7 @@ class AcceptanceScenarios(unittest.TestCase):
             ),
             "run-2",
         )
-        self.assertEqual(blocked["status"], acc.ACCEPT_REFUSED_CARRY_FORWARD)
+        self.assertEqual(held["status"], "UNCHANGED")
         recovered = self._accept(copy.deepcopy(sweep), "run-3")
         self.assertEqual(recovered["status"], "UNCHANGED")
         self.assertEqual(recovered["generation"], first["generation"])
@@ -443,11 +573,174 @@ class AcceptanceScenarios(unittest.TestCase):
         self.assertEqual(after["www.mewwallet.com"], "in_scope")
         self.assertEqual(len(self._records("hackenproof:coin98")), 7)
 
+    def test_a_source_wide_hold_still_wins(self):
+        # An unattributable problem holds the whole source, and a programme
+        # bundle must not be able to talk it back down to programme level.
+        import provider_observation_accept as accept
+
+        sweep = sweep_of(candidate(load("coin98")))
+        observation = acc.build_observation(
+            sweep, fetched_at="2026-08-21T10:00:00Z",
+            store_module=self.store_module,
+        )
+        _keys, source_key = acc.previously_accepted_keys(
+            self.root, store_module=self.store_module
+        )
+        bundle = holds.build_bundle(
+            source_key=source_key, run_id="run-1",
+            current_program_keys=["hackenproof:coin98", "hackenproof:okcoin"],
+            holds=[{"provider_program_key": "hackenproof:okcoin",
+                    "reason_code": "program_unavailable",
+                    "subreason": "provider_declined"}],
+        )
+        merged = accept.program_eligibility_for(observation, bundle=bundle)
+        self.assertEqual(merged["held_program_count"], 1)
+        self.assertFalse(merged["source_hold_required"])
+        held = dict(merged)
+        held["source_hold_required"] = True
+        with unittest.mock.patch.object(
+            accept, "program_eligibility_for", return_value=held
+        ):
+            ack = self._accept(sweep, "run-1")
+        self.assertEqual(ack["status"], "SOURCE_HELD")
+        self.assertIsNone(ack["generation"])
+
+    def test_first_seen_unavailable_needs_no_previous_view(self):
+        ack = self._accept(
+            sweep_of(
+                candidate(load("coin98")),
+                summarize("okcoin", shadow.OUTCOME_FETCH_FAILED,
+                          failure_reason="tool_error"),
+                summarize("difx", shadow.OUTCOME_FETCH_FAILED,
+                          failure_reason="http_status_error"),
+            ),
+            "run-1",
+        )
+        self.assertEqual(ack["status"], "ACCEPTED")
+        self.assertEqual(ack["accepted_program_count"], 1)
+        for key in ("hackenproof:okcoin", "hackenproof:difx"):
+            self.assertIsNone(self._records(key))
+        self.assertEqual(self._view()["program_count"], 1)
+
     def test_no_credential_reaches_the_accepted_view(self):
         self._accept(sweep_of(candidate(load("coin98"))), "run-1")
         serialized = json.dumps(self._view(), sort_keys=True).lower()
         for marker in ("x-api-key", "mcp-session", "authorization", "bearer ",
                        "mcp.hackenproof.com"):
+            self.assertNotIn(marker, serialized, marker)
+
+
+SWEEP = pathlib.Path(
+    "/home/mich45/.local/state/bb-monitor/hackenproof-shadow/v1/sweep.json"
+)
+
+
+@unittest.skipUnless(
+    toolkit_available() and SWEEP.exists(), "sweep artifact or toolkit pin absent"
+)
+class RealSweep(unittest.TestCase):
+    """The persisted 78-programme sweep, accepted end to end."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store_module = acc._load_store()
+        cls.sweep = json.loads(SWEEP.read_text(encoding="utf-8"))
+
+    def setUp(self):
+        base = tempfile.mkdtemp(prefix="hp-real-", dir=os.path.expanduser("~"))
+        os.chmod(base, 0o700)
+        self.addCleanup(shutil.rmtree, base, True)
+        self.root = os.path.join(base, "store")
+        self.holds = os.path.join(base, "holds")
+        for path in (self.root, self.holds):
+            os.mkdir(path, 0o700)
+
+    def _accept(self, sweep, run_id):
+        return acc.accept_sweep(
+            self.root, sweep, fetched_at="2026-08-21T10:00:00Z", run_id=run_id,
+            program_holds_root=self.holds, store_module=self.store_module,
+        )
+
+    def _view(self):
+        import provider_observation_accept as accept
+
+        store = self.store_module.FilesystemObservationStore(self.root)
+        _keys, source_key = acc.previously_accepted_keys(
+            self.root, store_module=self.store_module
+        )
+        current = accept.current_accepted_root(
+            accept.read_accepted_roots(store), source_key
+        )
+        return accept.read_accepted_view(store, current["view"]), current
+
+    def test_the_whole_sweep_accepts_without_a_single_removal(self):
+        ack = self._accept(self.sweep, "hp-1")
+        self.assertEqual(ack["status"], "ACCEPTED")
+        self.assertEqual(ack["accepted_program_count"], 58)
+        view, root = self._view()
+        self.assertEqual(root["held_program_count"], 20)
+        records = [row["record"] for entry in view["programs"]
+                   for row in entry["records"]]
+        self.assertEqual(len(records), 292)
+        self.assertEqual(
+            collections.Counter(row["scope_status"] for row in records),
+            {"in_scope": 219, "out_of_scope": 73},
+        )
+        self.assertEqual(
+            dict(collections.Counter(row["asset_type"] for row in records)),
+            {"host": 71, "url": 100, "mobile_app": 37, "wildcard": 26,
+             "repository": 17, "unknown": 41},
+        )
+
+    def test_sixteen_unavailable_programmes_are_held_with_zero_records(self):
+        self._accept(self.sweep, "hp-1")
+        view, _root = self._view()
+        accepted = {entry["provider_program_key"] for entry in view["programs"]}
+        unavailable = {
+            acc.program_key_for(row["provider_program_key"])
+            for row in self.sweep["programs"] if row["outcome"] != "CANDIDATE"
+        }
+        self.assertEqual(len(unavailable), 16)
+        self.assertEqual(unavailable & accepted, set())
+        _keys, source_key = acc.previously_accepted_keys(
+            self.root, store_module=self.store_module
+        )
+        bundle = holds.read_bundle(self.holds, source_key, "hp-1")
+        self.assertEqual(len(bundle["current_program_keys"]), 78)
+        self.assertEqual(holds.held_keys_of(bundle), unavailable)
+
+    def test_the_four_blockchain_programmes_are_held_by_quarantine(self):
+        self._accept(self.sweep, "hp-1")
+        view, _root = self._view()
+        accepted = {entry["provider_program_key"] for entry in view["programs"]}
+        blocked = {
+            "hackenproof:kinza-smart-contracts",
+            "hackenproof:metamask-validator-staking-smart-contracts",
+            "hackenproof:smardex-smart-contracts",
+            "hackenproof:tetu-smart-contracts",
+        }
+        self.assertEqual(blocked & accepted, set())
+        # Holding them withholds every record they own, not only the addresses.
+        withheld = sum(
+            len(row["program"]["records"]) for row in self.sweep["programs"]
+            if row["program"]
+            and acc.program_key_for(row["provider_program_key"]) in blocked
+        )
+        self.assertEqual(withheld, 56)
+
+    def test_a_second_identical_acceptance_changes_nothing(self):
+        first = self._accept(self.sweep, "hp-1")
+        second = self._accept(copy.deepcopy(self.sweep), "hp-2")
+        self.assertEqual(second["status"], "UNCHANGED")
+        self.assertEqual(second["generation"], first["generation"])
+        self.assertEqual(second["accepted_root_id"], first["accepted_root_id"])
+
+    def test_no_credential_or_provider_prose_reaches_the_accepted_view(self):
+        self._accept(self.sweep, "hp-1")
+        view, _root = self._view()
+        serialized = json.dumps(view, sort_keys=True).lower()
+        for marker in ("x-api-key", "mcp-session", "authorization", "bearer ",
+                       "mcp.hackenproof.com", "404, message", "not found"):
             self.assertNotIn(marker, serialized, marker)
 
 

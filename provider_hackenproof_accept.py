@@ -45,6 +45,7 @@ from pathlib import Path
 
 import provider_hackenproof_first_party as adapter
 import provider_hackenproof_shadow as shadow
+import provider_program_holds as holds
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 STORE_MODULE_PATH = REPOSITORY_ROOT / "provider_observation_store.py"
@@ -64,6 +65,15 @@ SCOPE_AUTHORITY = "hackenproof-first-party-mcp-get-program-info"
 DISCOVERY_SOURCE = "projectdiscovery:hackenproof-partition"
 
 OBJECT_KIND = "provider_normalization_result_v1"
+
+# The reviewed record-local reject family, used for what it says: a target whose
+# representation the canonical vocabulary cannot hold.  An explorer address
+# carried as free text is redacted by the store's scrubber, so no supported
+# representation exists for it today -- and holding its programme is the honest
+# consequence, not a workaround.
+QUARANTINE_REASON = "provider_target_canonicalization_rejected"
+QUARANTINE_SUBREASON = "unsupported_target_representation"
+QUARANTINE_RECORD_KIND = "quarantined_scope_observation"
 
 
 class HackenProofAcceptError(ValueError):
@@ -265,6 +275,7 @@ def build_inputs(sweep, *, canonical, base, discovery_urls=None):
     seen_membership = set()
     reclassified = []
     rejected = {}
+    quarantine_records = []
     for row in sweep["programs"]:
         if row["outcome"] != shadow.OUTCOME_CANDIDATE:
             continue
@@ -310,6 +321,22 @@ def build_inputs(sweep, *, canonical, base, discovery_urls=None):
                 rejected.setdefault(rejected_reason, []).append(
                     (key, annotated["raw_target"])
                 )
+                quarantine_records.append(
+                    {
+                        "occurrence_count": 1,
+                        "provider_asset_type": annotated["provider_title"],
+                        "provider_program_key": key,
+                        "provider_provenance": _record_provenance(
+                            program, annotated, discovery_url=url, base=base
+                        ),
+                        "raw_value": annotated["raw_target"],
+                        "reason_code": QUARANTINE_REASON,
+                        "record_kind": QUARANTINE_RECORD_KIND,
+                        "scope_status": annotated["scope_status"],
+                        "structural_class": None,
+                        "subreason": QUARANTINE_SUBREASON,
+                    }
+                )
                 continue
             membership = (key, annotated["asset_type"], canonical_value)
             if membership in seen_membership:
@@ -349,7 +376,7 @@ def build_inputs(sweep, *, canonical, base, discovery_urls=None):
                     ],
                 }
             )
-    return programs, candidate_records, reclassified, rejected
+    return programs, candidate_records, reclassified, rejected, quarantine_records
 
 
 def build_observation(sweep, *, fetched_at, discovery_urls=None,
@@ -363,19 +390,10 @@ def build_observation(sweep, *, fetched_at, discovery_urls=None,
 
     store_module = store_module if store_module is not None else _load_store()
     canonical, result, base, _snapshot = toolkit_api(store_module)
-    programs, candidate_records, _reclassified, rejected = build_inputs(
+    (programs, candidate_records, _reclassified, _rejected,
+     quarantine_records) = build_inputs(
         sweep, canonical=canonical, base=base, discovery_urls=discovery_urls
     )
-    if rejected:
-        # Never silently: a record the store cannot hold without changing what
-        # it means is a blocker to report, not a row to quietly leave out.
-        raise HackenProofAcceptError(
-            "targets cannot be canonicalized without losing identity: "
-            + json.dumps(
-                {reason: len(rows) for reason, rows in sorted(rejected.items())},
-                sort_keys=True,
-            )
-        )
     raw_text = shadow._canonical_bytes(sweep).decode("utf-8")
     try:
         return result.build_normalization_result(
@@ -389,15 +407,16 @@ def build_observation(sweep, *, fetched_at, discovery_urls=None,
             fetched_at=fetched_at,
             programs=programs,
             candidate_records=candidate_records,
-            quarantine_records=[],
+            quarantine_records=quarantine_records,
             conflict_groups=[],
             # The contract requires the raw counts to equal the candidate
             # counts: it has no way to say "the feed had more programmes than
             # these".  What the sweep saw beyond them is reported by the sweep,
             # not smuggled in here.
             raw_program_count=len(programs),
-            raw_scope_observation_count=sum(
-                len(entry["source_observations"]) for entry in candidate_records
+            raw_scope_observation_count=(
+                sum(len(entry["source_observations"]) for entry in candidate_records)
+                + sum(record["occurrence_count"] for record in quarantine_records)
             ),
         )
     except Exception as exc:
@@ -426,6 +445,60 @@ def previously_accepted_keys(store_root, *, store_module=None):
     return {entry["provider_program_key"] for entry in view["programs"]}, source_key
 
 
+SUBREASON_BY_FAILURE = {
+    "tool_error": holds.SUBREASON_PROVIDER_DECLINED,
+    "http_status_error": holds.SUBREASON_PROVIDER_UNREACHABLE,
+    "protocol_error": holds.SUBREASON_PROVIDER_UNREACHABLE,
+    "transport_error": holds.SUBREASON_PROVIDER_UNREACHABLE,
+    "rate_limited": holds.SUBREASON_PROVIDER_UNREACHABLE,
+    "program_mismatch": holds.SUBREASON_PROVIDER_DECLINED,
+    "malformed_document": holds.SUBREASON_PROVIDER_DECLINED,
+    "read_failed": holds.SUBREASON_PROVIDER_UNREACHABLE,
+}
+SUBREASON_BY_HOLD = {
+    "scope_out_of_scope_missing": holds.SUBREASON_SCOPE_FIELD_MISSING,
+    "scope_out_of_scope_not_boolean": holds.SUBREASON_SCOPE_FIELD_NOT_BOOLEAN,
+    "scope_status_conflict": holds.SUBREASON_SCOPE_STATUS_CONFLICT,
+}
+
+
+def hold_bundle_for(sweep, *, source_key, run_id):
+    """Declare, for this run, every programme identity and every hold.
+
+    ``current_program_keys`` is every slug the sweep actually asked the provider
+    about -- candidates and failures alike -- because a programme we could not
+    read is still a programme this run knows exists.  It is what lets a
+    first-seen unavailable programme be held rather than silently absent.
+    """
+
+    current = []
+    declared = []
+    for row in sweep["programs"]:
+        key = program_key_for(row["provider_program_key"])
+        current.append(key)
+        if row["outcome"] == shadow.OUTCOME_CANDIDATE:
+            continue
+        if row["outcome"] == shadow.OUTCOME_HELD:
+            subreason = SUBREASON_BY_HOLD.get(row["hold_reason"])
+            reason = holds.REASON_PROGRAM_CONTRACT_UNSAFE
+        else:
+            subreason = SUBREASON_BY_FAILURE.get(row["failure_reason"])
+            reason = holds.REASON_PROGRAM_UNAVAILABLE
+        if subreason is None:
+            raise HackenProofAcceptError("sweep outcome has no reviewed subreason")
+        declared.append(
+            {
+                "provider_program_key": key,
+                "reason_code": reason,
+                "subreason": subreason,
+            }
+        )
+    return holds.build_bundle(
+        source_key=source_key, run_id=run_id,
+        current_program_keys=current, holds=declared,
+    )
+
+
 def carry_forward_blocked(store_root, sweep, *, store_module=None):
     """Programmes that were accepted before and cannot be read now.
 
@@ -441,20 +514,22 @@ def carry_forward_blocked(store_root, sweep, *, store_module=None):
     return sorted(accepted & set(unavailable_programme_keys(sweep)))
 
 
-def accept_sweep(store_root, sweep, *, fetched_at, run_id, discovery_urls=None,
-                 store_module=None):
-    """observation -> store -> receipt -> acceptance, using the existing path.
+def accept_sweep(store_root, sweep, *, fetched_at, run_id, program_holds_root,
+                 discovery_urls=None, store_module=None):
+    """observation -> hold bundle -> store -> receipt -> acceptance.
 
-    Refuses instead of removing: see :func:`carry_forward_blocked`.
+    Every programme the sweep could not read is declared held for this run, so
+    its previously accepted records are carried forward and a programme seen for
+    the first time contributes nothing and removes nothing.
     """
 
     store_module = store_module if store_module is not None else _load_store()
-    blocked = carry_forward_blocked(store_root, sweep, store_module=store_module)
-    if blocked:
-        return {
-            "blocked_program_keys": blocked,
-            "status": ACCEPT_REFUSED_CARRY_FORWARD,
-        }
+    _accepted, source_key = previously_accepted_keys(
+        store_root, store_module=store_module
+    )
+    # Durable before acceptance: if this write fails, no accepted root moves.
+    bundle = hold_bundle_for(sweep, source_key=source_key, run_id=run_id)
+    holds.write_bundle(program_holds_root, bundle)
     observation = build_observation(
         sweep, fetched_at=fetched_at, discovery_urls=discovery_urls,
         store_module=store_module,
@@ -492,6 +567,7 @@ def accept_sweep(store_root, sweep, *, fetched_at, run_id, discovery_urls=None,
             "partition": PARTITION, "provider": PROVIDER, "source_id": SOURCE_ID,
         },
         receipt_id=receipt_id,
+        program_holds_root=program_holds_root,
     )
 
 
