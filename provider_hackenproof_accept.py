@@ -27,7 +27,9 @@ a network target.  Nothing is dropped to make the adapter look tidy.
 The clock enters here and nowhere earlier.  The sweep artifact is clock-free so
 that two observations of the same provider state are byte-identical; the
 observation contract needs a ``fetched_at``, so acceptance takes it as an
-argument from the caller that actually did the reading.
+argument from the caller that actually did the reading.  The production command
+derives it from the artifact's mtime rather than its own clock -- see
+``fetched_at_for`` -- which keeps a replay of the same artifact byte-identical.
 
 What this module does NOT do is decide the fate of a programme the sweep could
 not read.  That question is answered by the acceptance policy, and the policy
@@ -41,6 +43,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import provider_hackenproof_first_party as adapter
@@ -78,6 +81,33 @@ QUARANTINE_RECORD_KIND = "quarantined_scope_observation"
 
 class HackenProofAcceptError(ValueError):
     """One closed failure type for the acceptance adapter."""
+
+
+# Closed startup stages, so an operator reading a failed unit learns where it
+# stopped without any exception text reaching the journal.
+STAGE_ACCEPTANCE = "acceptance_failed"
+STAGE_ARGUMENTS = "arguments_invalid"
+STAGE_PROVENANCE = "sweep_provenance_mismatch"
+STAGE_SOURCE_KEY = "source_key_mismatch"
+STAGE_SWEEP = "sweep_unreadable"
+STAGES = (
+    STAGE_ACCEPTANCE,
+    STAGE_ARGUMENTS,
+    STAGE_PROVENANCE,
+    STAGE_SOURCE_KEY,
+    STAGE_SWEEP,
+)
+
+
+class StageError(HackenProofAcceptError):
+    """A failure the operator may see, named from a closed set."""
+
+    def __init__(self, stage):
+        if stage not in STAGES:
+            raise HackenProofAcceptError("acceptance stage is not reviewed")
+        super().__init__("hackenproof acceptance stopped")
+        self.stage = stage
+
 
 
 def _load_store():
@@ -573,42 +603,151 @@ def accept_sweep(store_root, sweep, *, fetched_at, run_id, program_holds_root,
 
 class SafeArgumentParser(argparse.ArgumentParser):
     def error(self, message):
-        raise HackenProofAcceptError("hackenproof acceptance arguments are invalid")
+        raise StageError(STAGE_ARGUMENTS)
 
 
 def build_parser():
+    """Two offline commands: build one observation, or accept one sweep."""
+
     parser = SafeArgumentParser(add_help=False)
-    parser.add_argument("--sweep", required=True)
-    parser.add_argument("--fetched-at", required=True)
-    parser.add_argument("--out", required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    observe = commands.add_parser("observe", add_help=False)
+    observe.add_argument("--sweep", required=True)
+    observe.add_argument("--fetched-at", required=True)
+    observe.add_argument("--out", required=True)
+
+    accept = commands.add_parser("accept", add_help=False)
+    accept.add_argument("--sweep", required=True)
+    accept.add_argument("--store-root", required=True)
+    accept.add_argument("--program-holds-root", required=True)
+    accept.add_argument("--expect-source-key", required=True)
+    accept.add_argument("--run-id")
     return parser
 
 
+def fetched_at_for(path):
+    """When the sweep durably recorded what it had just read.
+
+    The sweep is deliberately clock-free, so the moment cannot come from the
+    artifact's content, and taking acceptance's own clock would date the fetch
+    to whenever acceptance happened to run.  The artifact's mtime is both closer
+    to the truth and a property of the data: the same artifact always yields the
+    same observation, so a replay changes nothing.
+    """
+
+    try:
+        moment = time.gmtime(os.stat(path).st_mtime)
+    except OSError as exc:
+        raise StageError(STAGE_SWEEP) from exc
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", moment)
+
+
+def production_run_id():
+    """The project's existing run identity, not a second convention.
+
+    ``provider_shadow_cycle`` already decides what a run is called for every
+    other lane, and ``program_hold_bundle_v1`` accepts that shape, so there is
+    nothing here to invent.
+    """
+
+    cycle = importlib.import_module("provider_shadow_cycle")
+    run_id = cycle.new_run_id()
+    if not holds.RUN_ID_RE.match(run_id or ""):
+        raise StageError(STAGE_ARGUMENTS)
+    return run_id
+
+
+def verify_source(sweep, expected_source_key, *, store_module):
+    """Refuse a sweep that describes any source but the reviewed one.
+
+    The service is bound to one source key.  A sweep naming another provider,
+    or an identity that no longer hashes to the reviewed key, must never reach
+    acceptance -- it would write into a lineage nobody reviewed.
+    """
+
+    if not isinstance(sweep, dict):
+        raise StageError(STAGE_PROVENANCE)
+    if sweep.get("provider") != adapter.PROVIDER:
+        raise StageError(STAGE_PROVENANCE)
+    if sweep.get("source") != adapter.SOURCE:
+        raise StageError(STAGE_PROVENANCE)
+    source_key = store_module._source_key(
+        {"partition": PARTITION, "provider": PROVIDER, "source_id": SOURCE_ID}
+    )
+    if not isinstance(expected_source_key, str) or source_key != expected_source_key:
+        raise StageError(STAGE_SOURCE_KEY)
+    return source_key
+
+
+def _read_sweep(path):
+    try:
+        with open(path, "rb") as handle:
+            return json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise StageError(STAGE_SWEEP) from exc
+
+
+def _observe(args):
+    sweep = _read_sweep(args.sweep)
+    observation = build_observation(sweep, fetched_at=args.fetched_at)
+    Path(args.out).write_bytes(shadow._canonical_bytes(observation))
+    return {
+        "candidate_records": observation["canonical_candidate"]["record_count"],
+        "programs": observation["canonical_candidate"]["program_count"],
+        "unavailable": len(unavailable_programme_keys(sweep)),
+    }
+
+
+def _accept(args):
+    sweep = _read_sweep(args.sweep)
+    store_module = _load_store()
+    source_key = verify_source(
+        sweep, args.expect_source_key, store_module=store_module
+    )
+    run_id = args.run_id or production_run_id()
+    if not holds.RUN_ID_RE.match(run_id or ""):
+        raise StageError(STAGE_ARGUMENTS)
+    try:
+        result = accept_sweep(
+            args.store_root, sweep,
+            fetched_at=fetched_at_for(args.sweep),
+            run_id=run_id,
+            program_holds_root=args.program_holds_root,
+            store_module=store_module,
+        )
+    except StageError:
+        raise
+    except (HackenProofAcceptError, OSError, ValueError) as exc:
+        raise StageError(STAGE_ACCEPTANCE) from exc
+    return {
+        "accepted_program_count": result.get("accepted_program_count"),
+        "accepted_root_id": result.get("accepted_root_id"),
+        "generation": result.get("generation"),
+        "run_id": run_id,
+        "source_key": source_key,
+        "status": result["status"],
+    }
+
+
+ACCEPT_EXIT_OK = ("ACCEPTED", "UNCHANGED")
+
+
 def main(argv=None):
-    """Build one observation from a persisted sweep.  Fetches nothing."""
+    """Offline only.  Fetches nothing, and never opens a socket."""
 
     try:
         args = build_parser().parse_args(argv)
-        with open(args.sweep, "rb") as handle:
-            sweep = json.loads(handle.read().decode("utf-8"))
-        observation = build_observation(sweep, fetched_at=args.fetched_at)
-        payload = shadow._canonical_bytes(observation)
-        Path(args.out).write_bytes(payload)
-    except (HackenProofAcceptError, OSError, ValueError) as exc:
-        print(f"HACKENPROOF_ACCEPT: FAILED ({type(exc).__name__})", file=sys.stderr)
+        summary = _accept(args) if args.command == "accept" else _observe(args)
+    except StageError as exc:
+        print(f"HACKENPROOF_ACCEPT: FAILED ({exc.stage})", file=sys.stderr)
         return 3
-    print(
-        json.dumps(
-            {
-                "candidate_records": observation["canonical_candidate"][
-                    "record_count"
-                ],
-                "programs": observation["canonical_candidate"]["program_count"],
-                "unavailable": len(unavailable_programme_keys(sweep)),
-            },
-            sort_keys=True,
-        )
-    )
+    except (HackenProofAcceptError, OSError, ValueError):
+        print(f"HACKENPROOF_ACCEPT: FAILED ({STAGE_ACCEPTANCE})", file=sys.stderr)
+        return 3
+    print(json.dumps(summary, sort_keys=True))
+    if "status" in summary and summary["status"] not in ACCEPT_EXIT_OK:
+        return 4
     return 0
 
 

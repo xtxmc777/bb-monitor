@@ -14,12 +14,15 @@ rather than pretend.
 """
 
 import collections
+import contextlib
 import copy
+import io
 import json
 import os
 import pathlib
 import shutil
 import tempfile
+import time
 import unittest
 import unittest.mock
 
@@ -742,6 +745,206 @@ class RealSweep(unittest.TestCase):
         for marker in ("x-api-key", "mcp-session", "authorization", "bearer ",
                        "mcp.hackenproof.com", "404, message", "not found"):
             self.assertNotIn(marker, serialized, marker)
+
+
+def _summaries(stream):
+    """The command's own lines.
+
+    ``accept_sweep`` runs the reviewed store putter, which prints its own
+    persistence ack, so stdout carries more than this command wrote.
+    """
+
+    rows = [json.loads(line) for line in stream.getvalue().splitlines()]
+    return [row for row in rows if "status" in row]
+
+
+class ProductionCommand(unittest.TestCase):
+    """The acceptance CLI, on the parts that need no store."""
+
+    def test_the_stage_vocabulary_is_closed(self):
+        self.assertEqual(
+            acc.STAGES,
+            (
+                "acceptance_failed",
+                "arguments_invalid",
+                "sweep_provenance_mismatch",
+                "source_key_mismatch",
+                "sweep_unreadable",
+            ),
+        )
+        with self.assertRaises(acc.HackenProofAcceptError):
+            acc.StageError("something_else")
+
+    def test_bad_arguments_never_reach_a_store(self):
+        for argv in ([], ["accept"], ["observe"], ["fly"], ["accept", "--sweep", "x"]):
+            with self.assertRaises(acc.StageError, msg=argv) as caught:
+                acc.build_parser().parse_args(argv)
+            self.assertEqual(caught.exception.stage, "arguments_invalid")
+
+    def test_the_run_id_is_the_projects_own(self):
+        """Not a HackenProof convention: the shadow cycle's, unchanged."""
+
+        import provider_shadow_cycle as cycle
+
+        self.assertEqual(
+            cycle.new_run_id(clock=lambda: 1_755_000_000), "2025-08-12T12-00-00Z"
+        )
+        run_id = acc.production_run_id()
+        self.assertTrue(holds.RUN_ID_RE.match(run_id))
+        # Parsing under the shared format is what makes it the shared identity.
+        time.strptime(run_id, cycle.RUN_ID_FORMAT)
+
+    def test_fetched_at_comes_from_the_artifact_not_the_clock(self):
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as directory:
+            path = os.path.join(directory, "sweep.json")
+            with open(path, "wb") as handle:
+                handle.write(b"{}")
+            os.utime(path, (1_755_000_000, 1_755_000_000))
+            first = acc.fetched_at_for(path)
+            self.assertEqual(first, "2025-08-12T12:00:00Z")
+            self.assertEqual(acc.fetched_at_for(path), first)
+        with self.assertRaises(acc.StageError) as caught:
+            acc.fetched_at_for(os.path.join(directory, "gone.json"))
+        self.assertEqual(caught.exception.stage, "sweep_unreadable")
+
+    def test_an_unreadable_sweep_stops_at_its_own_stage(self):
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as directory:
+            path = os.path.join(directory, "sweep.json")
+            with open(path, "wb") as handle:
+                handle.write(b"not json")
+            with self.assertRaises(acc.StageError) as caught:
+                acc._read_sweep(path)
+            self.assertEqual(caught.exception.stage, "sweep_unreadable")
+
+
+@unittest.skipUnless(toolkit_available(), "pinned toolkit is not resolvable")
+class SourceBinding(unittest.TestCase):
+    """Acceptance is bound to one reviewed source key and refuses the rest."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store_module = acc._load_store()
+        cls.source_key = cls.store_module._source_key({
+            "partition": acc.PARTITION,
+            "provider": acc.PROVIDER,
+            "source_id": acc.SOURCE_ID,
+        })
+
+    def test_the_reviewed_identity_still_hashes_to_the_deployed_key(self):
+        self.assertEqual(
+            self.source_key,
+            "6dab2c9bcbfec23c28c2b4ca8a3d5ad387c8a46b20b86faf9c9e7fc274f8d7fd",
+        )
+        self.assertEqual(
+            acc.verify_source(
+                sweep_of(), self.source_key, store_module=self.store_module
+            ),
+            self.source_key,
+        )
+
+    def test_a_sweep_from_another_source_is_refused(self):
+        for mutation in ({"provider": "intigriti"}, {"source": "elsewhere"}):
+            sweep = dict(sweep_of(), **mutation)
+            with self.assertRaises(acc.StageError, msg=mutation) as caught:
+                acc.verify_source(
+                    sweep, self.source_key, store_module=self.store_module
+                )
+            self.assertEqual(caught.exception.stage, "sweep_provenance_mismatch")
+
+    def test_a_key_the_service_was_not_bound_to_is_refused(self):
+        for expected in (None, "", "f" * 64, self.source_key[:-1] + "0"):
+            with self.assertRaises(acc.StageError, msg=expected) as caught:
+                acc.verify_source(
+                    sweep_of(), expected, store_module=self.store_module
+                )
+            self.assertEqual(caught.exception.stage, "source_key_mismatch")
+
+
+@unittest.skipUnless(toolkit_available(), "pinned toolkit is not resolvable")
+class ProductionAcceptance(unittest.TestCase):
+    """One sweep through the real command, twice."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store_module = acc._load_store()
+        acc.toolkit_api(cls.store_module)
+        cls.source_key = cls.store_module._source_key({
+            "partition": acc.PARTITION,
+            "provider": acc.PROVIDER,
+            "source_id": acc.SOURCE_ID,
+        })
+
+    def setUp(self):
+        base = tempfile.mkdtemp(prefix="hp-cli-", dir=os.path.expanduser("~"))
+        os.chmod(base, 0o700)
+        self.addCleanup(shutil.rmtree, base, True)
+        self.root = os.path.join(base, "store")
+        self.holds = os.path.join(base, "holds")
+        for path in (self.root, self.holds):
+            os.mkdir(path, 0o700)
+        self.sweep = os.path.join(base, "sweep.json")
+        handle = os.open(self.sweep, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(shadow._canonical_bytes(
+                sweep_of(candidate(load("myetherwallet")))
+            ))
+
+    def _argv(self, run_id):
+        return [
+            "accept", "--sweep", self.sweep, "--store-root", self.root,
+            "--program-holds-root", self.holds,
+            "--expect-source-key", self.source_key, "--run-id", run_id,
+        ]
+
+    def test_a_first_acceptance_advances_and_a_replay_does_not(self):
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            self.assertEqual(acc.main(self._argv("run-one")), 0)
+            self.assertEqual(acc.main(self._argv("run-two")), 0)
+        first, second = _summaries(stream)
+        self.assertEqual(first["status"], "ACCEPTED")
+        self.assertEqual(first["generation"], 1)
+        self.assertEqual(second["status"], "UNCHANGED")
+        self.assertEqual(second["generation"], 1)
+        self.assertEqual(first["source_key"], self.source_key)
+        bundle = holds.read_bundle(self.holds, self.source_key, "run-one")
+        self.assertEqual(bundle["run_id"], "run-one")
+        self.assertEqual(bundle["current_program_keys"], ["hackenproof:myetherwallet"])
+
+    def test_a_sweep_bound_to_another_key_writes_nothing(self):
+        argv = self._argv("run-one")
+        argv[argv.index("--expect-source-key") + 1] = "a" * 64
+        stream, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors):
+            self.assertEqual(acc.main(argv), 3)
+        self.assertEqual(stream.getvalue(), "")
+        self.assertIn("source_key_mismatch", errors.getvalue())
+        self.assertEqual(os.listdir(self.holds), [])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_the_run_id_defaults_to_the_shared_convention(self):
+        argv = self._argv("unused")
+        del argv[argv.index("--run-id"):]
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            self.assertEqual(acc.main(argv), 0)
+        summary, = _summaries(stream)
+        self.assertTrue(holds.RUN_ID_RE.match(summary["run_id"]))
+        self.assertIsNotNone(
+            holds.read_bundle(self.holds, self.source_key, summary["run_id"])
+        )
+
+    def test_the_observe_command_still_builds_an_observation(self):
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as directory:
+            out = os.path.join(directory, "observation.json")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = acc.main([
+                    "observe", "--sweep", self.sweep,
+                    "--fetched-at", "2026-08-21T10:00:00Z", "--out", out,
+                ])
+            self.assertEqual(code, 0)
+            document = json.loads(open(out, "rb").read().decode("utf-8"))
+            self.assertEqual(document["result_kind"], "provider_normalization_result")
 
 
 if __name__ == "__main__":
